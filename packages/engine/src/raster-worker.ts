@@ -1233,6 +1233,8 @@ let sharedModuleUsed = false;
 
 /** set where WebAssembly is off: PDFium runs from this plain-JS build */
 let pdfiumJsUrl: string | undefined;
+/** PDFium pre-instantiated during standby warmup before any document arrived */
+let warmed: { wasmUrl: string; pdfiumJsUrl: string | undefined; ready: Promise<Pdfium> } | null = null;
 
 /** The JS build's exports stand in for a wasm instance; the glue only reads `exports`. */
 async function instantiatePdfiumJs(url: string, imports: WebAssembly.Imports): Promise<WebAssembly.Instance> {
@@ -1242,13 +1244,13 @@ async function instantiatePdfiumJs(url: string, imports: WebAssembly.Imports): P
 	return { exports: asmFunc(imports) } as WebAssembly.Instance;
 }
 
-function loadPdfium(wasmUrl: string, compiled?: WebAssembly.Module): Promise<Pdfium> {
+function loadPdfium(wasmUrl: string, compiled?: WebAssembly.Module, jsUrl: string | undefined = pdfiumJsUrl): Promise<Pdfium> {
 	return new Promise<Pdfium>((resolve, reject) => {
 		init({
 			instantiateWasm(imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) {
 				(async () => {
-					if (pdfiumJsUrl) {
-						receive(await instantiatePdfiumJs(pdfiumJsUrl, imports), undefined as unknown as WebAssembly.Module);
+					if (jsUrl) {
+						receive(await instantiatePdfiumJs(jsUrl, imports), undefined as unknown as WebAssembly.Module);
 						return;
 					}
 					const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled);
@@ -1350,8 +1352,19 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 	try {
 		const t0 = performance.now();
 		if (msg.lowMemory) memoryCap = LOW_MEMORY_PAGES;
-		P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module);
-		P.PDFiumExt_Init();
+		const prewarmed = warmed && !memoryCap && warmed.wasmUrl === msg.wasmUrl && warmed.pdfiumJsUrl === msg.pdfiumJsUrl ? warmed : null;
+		warmed = null;
+		if (prewarmed) {
+			try {
+				P = await prewarmed.ready;
+			} catch {
+				P = await loadPdfium(msg.wasmUrl, msg.module, msg.pdfiumJsUrl);
+				P.PDFiumExt_Init();
+			}
+		} else {
+			P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module, msg.pdfiumJsUrl);
+			P.PDFiumExt_Init();
+		}
 		wasmMs = performance.now() - t0;
 		wasmShared = sharedModuleUsed;
 	} catch (err) {
@@ -1403,6 +1416,20 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 	if (m.t === "block") {
 		if (!cache) early.push([m.start, m.data]);
 		else if (source?.kind === "url") cache.seed(m.start, m.data);
+		return;
+	}
+	if (m.t === "warmup") {
+		if (port || warmed) return;
+		const url = m.wasmUrl;
+		const jsUrl = m.pdfiumJsUrl;
+		wasmUrl = url;
+		pdfiumJsUrl = jsUrl;
+		const ready = loadPdfium(url, m.module, jsUrl).then((instance) => {
+			instance.PDFiumExt_Init();
+			return instance;
+		});
+		ready.catch(() => {});
+		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready };
 		return;
 	}
 	if (m.t !== "init") return;

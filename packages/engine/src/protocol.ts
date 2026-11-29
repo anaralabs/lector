@@ -55,6 +55,8 @@ export type DocSource =
 export type SizeHint = { all: true } | { all: false; pages: number[]; fraction?: number; /** read all pages upfront when pageCount <= maxAll */ maxAll?: number };
 
 export type ToRaster =
+	/** pre-instantiate PDFium in an idle standby worker before any document arrives */
+	| { t: "warmup"; wasmUrl: string; pdfiumJsUrl?: string; module?: WebAssembly.Module }
 	/** sizes: omitted for all but one worker (sizes are read as pages are used there) */
 	/** lowMemory: cap PDFium's memory lower (a retry after the browser could not reserve it) */
 	/** eagerTile: render this page's base tile immediately after `opened` without waiting for a core round-trip */

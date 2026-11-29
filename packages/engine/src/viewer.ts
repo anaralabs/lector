@@ -27,7 +27,7 @@ import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
-import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
+import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rasterWorkerCount } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
@@ -36,6 +36,7 @@ import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
 import type { Rect, TextPoint } from "./text";
 import { TextLayer, type TextLayerLine } from "./text-layer";
+import { type StandbyKey, StandbyWorkerPool, type WorkerKind } from "./worker-pool";
 import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./worker-start";
 
 export interface ViewerOptions extends Partial<CoreOptions> {
@@ -1235,14 +1236,84 @@ const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Pa
 const compiled = new Map<string, Promise<WebAssembly.Module | undefined>>();
 /** raster workers of every open viewer in this page */
 let livePdfiumWorkers = 0;
+const standbyPool = new StandbyWorkerPool();
 
-/**
- * Compiles pdfium.wasm once per page and URL; every raster worker of every
- * viewer instantiates that module instead of downloading and compiling its own.
- * Call it early (e.g. on hover) to take the compile off the open path.
- */
-export function preloadPdfium(wasmUrl: string): Promise<WebAssembly.Module | undefined> {
-	if (typeof WebAssembly !== "object") return Promise.resolve(undefined);
+export interface WarmupWorkersOptions {
+	/** URL of `pdfium.wasm` (also precompiles it via `preloadPdfium` when WebAssembly is available) */
+	wasmUrl: string;
+	/** URL of `pdfium.asm.js`, used where WebAssembly is off */
+	pdfiumJsUrl?: string;
+	/** URLs of the bundled worker scripts, matching the options passed to `createViewer` */
+	workerUrls?: { raster: string; core: string };
+	/** worker factory, matching the exact function passed to `createViewer` */
+	createWorker?: CreateWorker;
+	/** whether to also warm a standby compositor worker (default: when OffscreenCanvas compositing is supported) */
+	offscreen?: boolean;
+	/** compositor mode (default: `"auto"`), used to check whether OffscreenCanvas compositing will be used */
+	compositor?: CoreOptions["compositor"];
+	/** evict unclaimed standby workers after this many ms (default: 60_000) */
+	idleMs?: number;
+}
+
+function createEngineWorker(
+	kind: WorkerKind,
+	name: string,
+	workerType: WorkerType,
+	workerUrl: string | undefined,
+	createWorker: CreateWorker | undefined,
+	attempt = 0,
+): Worker {
+	if (!workerUrl) {
+		// Literal `new Worker(new URL(...))` so bundlers emit the worker chunks.
+		return workerType === "module"
+			? kind === "raster"
+				? new Worker(new URL("./raster-worker.ts", import.meta.url), { type: "module", name })
+				: new Worker(new URL("./core-worker.ts", import.meta.url), { type: "module", name })
+			: kind === "raster"
+				? new Worker(new URL("./raster-worker.ts", import.meta.url), { name })
+				: new Worker(new URL("./core-worker.ts", import.meta.url), { name });
+	}
+	const href = retryUrl(new URL(workerUrl, location.href), attempt);
+	return createWorker ? createWorker(href, name, { type: workerType }) : new Worker(href, { type: workerType, name });
+}
+
+function standbyKey(
+	kind: WorkerKind,
+	workerType: WorkerType,
+	workerUrl: string | undefined,
+	createWorker: CreateWorker | undefined,
+	wasmUrl?: string,
+	pdfiumJsUrl?: string,
+): StandbyKey {
+	const url = workerUrl ? new URL(workerUrl, location.href).href : null;
+	return {
+		kind,
+		url,
+		workerType,
+		createWorker: url ? createWorker : undefined,
+		...(kind === "raster" && { wasmUrl, pdfiumJsUrl }),
+	};
+}
+
+function warmRasterWorker(worker: Worker, wasmUrl: string, pdfiumJsUrl: string | undefined, isActive: () => boolean): void {
+	const pdfium = pdfiumJsUrl ? Promise.resolve(undefined) : compilePdfium(wasmUrl);
+	void pdfium.then((module) => {
+		if (!isActive()) return;
+		const msg: ToRaster = { t: "warmup", wasmUrl, ...(pdfiumJsUrl && { pdfiumJsUrl }) };
+		try {
+			worker.postMessage(module ? { ...msg, module } : msg);
+		} catch {
+			try {
+				worker.postMessage(msg);
+			} catch {
+				// worker already terminated
+			}
+		}
+	});
+}
+
+function compilePdfium(wasmUrl: string): Promise<WebAssembly.Module | undefined> {
+	if (typeof WebAssembly !== "object" || typeof location === "undefined") return Promise.resolve(undefined);
 	const url = new URL(wasmUrl, location.href).href;
 	let module = compiled.get(url);
 	if (!module) {
@@ -1263,6 +1334,60 @@ export function preloadPdfium(wasmUrl: string): Promise<WebAssembly.Module | und
 		compiled.set(url, module);
 	}
 	return module;
+}
+
+/**
+ * Compiles pdfium.wasm once per page and URL; every raster worker of every
+ * viewer instantiates that module instead of downloading and compiling its own.
+ * Call it early (e.g. on hover) to take the compile off the open path.
+ * Pass optional worker options to also pre-spawn a clean standby worker pair.
+ */
+export function preloadPdfium(wasmUrl: string, options?: Omit<WarmupWorkersOptions, "wasmUrl">): Promise<WebAssembly.Module | undefined> {
+	const module = compilePdfium(wasmUrl);
+	if (options) warmupWorkers({ wasmUrl, ...options });
+	return module;
+}
+
+/**
+ * Pre-spawns at most one clean, never-used standby raster worker (with PDFium
+ * pre-instantiated) and one standby compositor worker so the next `createViewer`
+ * claims them without waiting for worker boot. Unclaimed workers are terminated
+ * automatically after `idleMs` (default 60s).
+ */
+export function warmupWorkers(options: WarmupWorkersOptions): void {
+	if (typeof Worker === "undefined" || typeof location === "undefined") return;
+	const support = getEngineSupport();
+	if (!support.supported) return;
+	const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
+	const wasmUrl = new URL(options.wasmUrl, location.href).href;
+	const pdfiumJsUrl = support.pdfium === "js" && options.pdfiumJsUrl ? new URL(options.pdfiumJsUrl, location.href).href : undefined;
+	const compositor = !options.compositor || options.compositor === "auto" ? support.compositor : options.compositor;
+	const wantOffscreen = (options.offscreen ?? true) && support.offscreenBy[compositor];
+	if (support.pdfium === "wasm") void compilePdfium(wasmUrl);
+	if ((support.pdfium === "wasm" || pdfiumJsUrl) && livePdfiumWorkers < PAGE_PDFIUM_BUDGET) {
+		const key = standbyKey("raster", workerType, options.workerUrls?.raster, options.createWorker, wasmUrl, pdfiumJsUrl);
+		standbyPool.warm(
+			key,
+			() => createEngineWorker("raster", "lector-raster-0", workerType, options.workerUrls?.raster, options.createWorker),
+			{
+				idleMs: options.idleMs,
+				onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, isActive),
+			},
+		);
+	}
+	if (wantOffscreen) {
+		const key = standbyKey("core", workerType, options.workerUrls?.core, options.createWorker);
+		standbyPool.warm(
+			key,
+			() => createEngineWorker("core", "lector-compositor", workerType, options.workerUrls?.core, options.createWorker),
+			{ idleMs: options.idleMs },
+		);
+	}
+}
+
+/** Terminates any unclaimed standby workers created by `warmupWorkers` and cancels pending replenishments. */
+export function disposeWarmWorkers(): void {
+	standbyPool.dispose();
 }
 
 /** A URL, the file's bytes, or a promise of either (e.g. a download the host started before the viewer). */
@@ -1448,24 +1573,18 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 
 	function build(): Viewer {
 		const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
-		const spawn = (kind: "raster" | "core", name: string, onmessage: (ev: MessageEvent) => void, onLoadFailed: (ev: ErrorEvent) => void) => {
-			const url = workerUrls?.[kind];
-			// Literal `new Worker(new URL(...))` so bundlers emit the worker chunks.
-			const bundled = () =>
-				workerType === "module"
-					? kind === "raster"
-						? new Worker(new URL("./raster-worker.ts", import.meta.url), { type: "module", name })
-						: new Worker(new URL("./core-worker.ts", import.meta.url), { type: "module", name })
-					: kind === "raster"
-						? new Worker(new URL("./raster-worker.ts", import.meta.url), { name })
-						: new Worker(new URL("./core-worker.ts", import.meta.url), { name });
-			const create = (attempt: number) => {
-				if (!url) return bundled();
-				const href = retryUrl(new URL(url, location.href), attempt);
-				return createWorker ? createWorker(href, name, { type: workerType }) : new Worker(href, { type: workerType, name });
-			};
+		const rasterKey = standbyKey("raster", workerType, workerUrls?.raster, createWorker, wasmUrl, pdfiumJsUrl);
+		const coreKey = standbyKey("core", workerType, workerUrls?.core, createWorker);
+		const spawn = (kind: WorkerKind, name: string, onmessage: (ev: MessageEvent) => void, onLoadFailed: (ev: ErrorEvent) => void, allowStandby = false) => {
+			let adopted: { worker: Worker; booted: boolean } | undefined;
+			if (allowStandby) {
+				const key = kind === "raster" ? rasterKey : coreKey;
+				const claimed = standbyPool.claim(key);
+				if (claimed) adopted = { worker: claimed.worker, booted: claimed.booted };
+			}
 			return startWorker({
-				create,
+				create: (attempt) => createEngineWorker(kind, name, workerType, workerUrls?.[kind], createWorker, attempt),
+				adopted,
 				onmessage,
 				stopped: () => destroyed,
 				onLoadFailed,
@@ -1774,7 +1893,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		let coreBootMs = 0;
 		let glInitMs = 0;
 		void pdfium.then(() => {
-			wasmWaitMs = epochNow() - buildAt;
+			wasmWaitMs = Math.max(0, epochNow() - buildAt);
 		});
 		for (let i = 0; i < n; i++) {
 			const channel = new MessageChannel();
@@ -1851,12 +1970,12 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			maybeClearSharedSeeds();
 		};
 		const spawnRaster = (k: number) => {
-			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true));
+			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true), k === 0);
 			rasterWorkers.push(current);
 			void booted.then((worker) => {
 				if (destroyed) return;
 				const i = lanesTaken++;
-				if (i === 0) workerBootMs = epochNow() - buildAt;
+				if (i === 0) workerBootMs = Math.max(0, epochNow() - buildAt);
 				laneWorkers[i] = current;
 				initLane(worker, i, lanePorts[i]!);
 			});
@@ -2108,6 +2227,30 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						const load: CoreEvent = { type: "load", timings: loadTimings };
 						queueMicrotask(() => host(() => onEvent(load)));
 					}
+					// Replenish at most one standby pair in the background after first paint (only if this config is still active in the pool).
+					const replenishRaster = standbyPool.shouldReplenish(rasterKey);
+					if (replenishRaster) {
+						standbyPool.scheduleReplenish(
+							rasterKey,
+							() => createEngineWorker("raster", "lector-raster-0", workerType, workerUrls?.raster, createWorker),
+							{
+								idleMs: replenishRaster.idleMs,
+								canWarm: () => livePdfiumWorkers < PAGE_PDFIUM_BUDGET && standbyPool.shouldReplenish(rasterKey) !== null,
+								onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, isActive),
+							},
+						);
+					}
+					const replenishCore = offscreenNow ? standbyPool.shouldReplenish(coreKey) : null;
+					if (replenishCore) {
+						standbyPool.scheduleReplenish(
+							coreKey,
+							() => createEngineWorker("core", "lector-compositor", workerType, workerUrls?.core, createWorker),
+							{
+								idleMs: replenishCore.idleMs,
+								canWarm: () => standbyPool.shouldReplenish(coreKey) !== null,
+							},
+						);
+					}
 				}
 			} else if (e.type === "sharp" && e.cause === "load") {
 				triggerAutoFetch();
@@ -2229,6 +2372,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					}
 					for (const msg of pendingInput.splice(0)) replayInput(core!, msg);
 				},
+				true,
 			);
 			cleanups.push(() => {
 				if (!offscreenNow) return;
@@ -2243,7 +2387,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			};
 			spawned.booted.then((w) => {
 				if (destroyed) return;
-				coreBootMs = epochNow() - buildAt;
+				coreBootMs = Math.max(0, epochNow() - buildAt);
 				worker = w;
 				w.postMessage({ t: "init", canvas: offscreen, ports: corePorts, options: coreOptions, debug, software }, [offscreen, ...corePorts]);
 				for (const msg of pendingInput.splice(0)) toWorker(msg);

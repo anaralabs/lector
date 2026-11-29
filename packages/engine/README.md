@@ -277,6 +277,7 @@ const { bitmap, page, rect, scale } = await renderer.render(url, {
 
 ### Other exports
 
+- `preloadPdfium(wasmUrl, options?)`, `warmupWorkers(options)`, `disposeWarmWorkers()`: precompile `pdfium.wasm` once per page, optionally pre-spawn one clean standby `raster` (with PDFium pre-instantiated) and `core` worker pair so `createViewer` skips worker boot, and automatically replenish one fresh standby pair in the background after paint (idle-evicted after 60s; never recycled across documents).
 - `isEngineSupported()`, `getEngineSupport()`, also available alone from `@anaralabs/lector-engine/support`.
 - `defaultOptions`.
 - `toneMap(rgb, paper, ink, gamma?)`: the dark-mode page colour mapping. `markColor(rgba, paper?)`: the opaque fill the compositor paints for a highlight or selection colour in light mode, or in dark mode when you pass `paper`. Hosts can use these to match swatches and legends.
