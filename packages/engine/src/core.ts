@@ -2213,11 +2213,14 @@ export class ViewerCore {
 				};
 			};
 			if (nextPage >= 0 && q.length > 1) {
-				// Emit complete page-local matches before awaiting an unloaded next page so early/trailing hits aren't delayed behind slow range/scan loads.
-				if (onProgress && !this.texts.has(nextPage) && hay.text.length > 0) {
-					const local = matchPage(hay.text, hay.text.length, q, maxDistance, distance);
-					if (local.exact.length || local.fuzzy.length) {
-						const pExact: SearchHit[] = [];
+				// Emit accumulated + complete page-local matches before awaiting an unloaded next page so earlier/cross-page/trailing hits aren't delayed behind slow range/scan loads.
+				if (onProgress && !this.texts.has(nextPage)) {
+					const pExact: SearchHit[] = [];
+					const pFuzzy: SearchHit[] = [];
+					let pExactCount = 0;
+					let pFuzzyCount = 0;
+					if (hay.text.length > 0) {
+						const local = matchPage(hay.text, hay.text.length, q, maxDistance, distance);
 						let lastS = "";
 						for (const m of local.exact) {
 							const hit = toHit(m);
@@ -2225,33 +2228,35 @@ export class ViewerCore {
 							const sp = `${hit.index}:${hit.length}`;
 							if (sp === lastS) continue;
 							lastS = sp;
+							pExactCount++;
 							if (pExact.length < limit) pExact.push(hit);
 						}
-						const pFuzzy: SearchHit[] = [];
 						for (const m of local.fuzzy) {
-							const hit = toHit(m);
-							if (hit) insertRanked(pFuzzy, hit, limit);
+							pFuzzyCount++;
+							if (pFuzzy.length < limit || m.score > (pFuzzy[limit - 1]?.score ?? Infinity)) {
+								const hit = toHit(m);
+								if (hit) insertRanked(pFuzzy, hit, limit);
+							}
 						}
-						const pTotal = pExact.length + pFuzzy.length;
-						const totalNow = exactCount + fuzzyCount + pTotal;
-						if (pTotal > 0 && totalNow > sentTotal) {
-							const previewExact = [...exact, ...pExact];
-							const previewFuzzy = [...fuzzyHits];
-							for (const h of pFuzzy) insertRanked(previewFuzzy, h, limit);
-							const { exactLimit, fuzzyLimit } = distance
-								? splitLimit(exactCount + pExact.length, fuzzyCount + pFuzzy.length, limit)
-								: { exactLimit: limit, fuzzyLimit: 0 };
-							sentTotal = totalNow;
-							lastProgress = performance.now();
-							onProgress({
-								exactMatches: previewExact.slice(0, exactLimit),
-								fuzzyMatches: previewFuzzy.slice(0, fuzzyLimit),
-								hasMoreResults: totalNow > limit,
-								pagesSearched: i,
-								pageCount: pages.length,
-								done: false,
-							});
-						}
+					}
+					const totalNow = exactCount + fuzzyCount + pExactCount + pFuzzyCount;
+					if (totalNow > sentTotal) {
+						const previewExact = [...exact, ...pExact];
+						const previewFuzzy = [...fuzzyHits];
+						for (const h of pFuzzy) insertRanked(previewFuzzy, h, limit);
+						const { exactLimit, fuzzyLimit } = distance
+							? splitLimit(exactCount + pExactCount, fuzzyCount + pFuzzyCount, limit)
+							: { exactLimit: limit, fuzzyLimit: 0 };
+						sentTotal = totalNow;
+						lastProgress = performance.now();
+						onProgress({
+							exactMatches: previewExact.slice(0, exactLimit),
+							fuzzyMatches: previewFuzzy.slice(0, fuzzyLimit),
+							hasMoreResults: totalNow > limit,
+							pagesSearched: i,
+							pageCount: pages.length,
+							done: false,
+						});
 					}
 				}
 				const nt = await this.loadText(nextPage);

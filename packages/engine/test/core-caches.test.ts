@@ -288,6 +288,63 @@ test("search emits page-0 hits immediately even while page 1 is still loading, a
 	}
 });
 
+test("search flushes confirmed cross-page hits before awaiting an unloaded later page even when current page has no local hit", async () => {
+	const { port, events, core, ask } = makeCore(3);
+	try {
+		const encode = (s: string) => new Uint32Array([...s].map((c) => c.codePointAt(0)!));
+		const textsByPage = ["red fox red", "fox", "tail"];
+		const searchPromise = ask(500, { type: "search-results", query: "red fox", progress: true });
+		const held: Extract<ToRaster, { t: "text" }>[] = [];
+		const replyText = (msg: Extract<ToRaster, { t: "text" }>) => {
+			const s = textsByPage[msg.page] ?? "";
+			port.reply({
+				t: "text",
+				id: msg.id,
+				page: msg.page,
+				codes: encode(s),
+				boxes: new Float32Array(s.length * 4),
+				links: [],
+				images: new Float32Array(0),
+				scans: 0,
+				size: { w: 612, h: 792 },
+				widgets: [],
+				ms: 1,
+				heap: 0,
+			});
+		};
+		const pump = (allowUpTo: number) => {
+			while (port.sent.length) {
+				const msg = port.sent.shift()!;
+				if (msg.t === "text") {
+					if (msg.page <= allowUpTo) replyText(msg);
+					else held.push(msg);
+				} else if (msg.t === "tile") {
+					port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
+				}
+			}
+		};
+		// Deliver pages 0 and 1 (creating a cross-page "red fox" hit spanning p0->p1) while holding page 2.
+		for (let i = 0; i < 6; i++) {
+			pump(1);
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		const progress = events.filter((e) => e.type === "search-progress") as Extract<CoreEvent, { type: "search-progress" }>[];
+		assert.ok(progress.length >= 1, "emitted search progress before page 2 arrived");
+		assert.equal(progress.at(-1)!.results.exactMatches.length, 2, "both page-0 local and p0->p1 cross-page hit flushed while page 2 is held");
+
+		// Unblock page 2 to finish cleanly.
+		for (let i = 0; i < 6; i++) {
+			pump(99);
+			while (held.length) replyText(held.shift()!);
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		const finalRes = (await searchPromise) as { exactMatches: unknown[] };
+		assert.equal(finalRes.exactMatches.length, 2);
+	} finally {
+		core.dispose();
+	}
+});
+
 test("cancelling an in-progress selectAll(document) via clearSelection releases the pin immediately while a page is still pending", async () => {
 	const { port, core } = makeCore(10, { textureBudgetMB: 128 });
 	try {
