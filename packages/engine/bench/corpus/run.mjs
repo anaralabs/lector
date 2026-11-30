@@ -208,8 +208,13 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
 		.catch(() => chromium.launch({ headless: true, args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--ignore-certificate-errors"] }));
 
 	const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: 2, ignoreHTTPSErrors: true });
+	let pageCrashed = false;
 	const openFreshPage = async () => {
 		const p = await ctx.newPage();
+		pageCrashed = false;
+		p.on("crash", () => {
+			pageCrashed = true;
+		});
 		await setNet(0, 0);
 		await p.goto(`${base}/harness.html`);
 		await p.evaluate(() => window.__preload());
@@ -246,6 +251,10 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
 					ok: r.errors.length === 0 && r.pageFailed.length === 0 && !r.pageTextError && !r.searchError,
 					...r,
 				};
+				if (pageCrashed || page.isClosed() || /timeout/i.test(r.pageTextError ?? "") || /timeout/i.test(r.searchError ?? "")) {
+					await page.close().catch(() => {});
+					page = await openFreshPage();
+				}
 			} catch (err) {
 				const msg = String(err?.message ?? err);
 				row = {
@@ -263,17 +272,17 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
 					fatal: msg,
 				};
 				// Recover from renderer crash, closed target, or timeout (closing the page drops any dangling workers/sockets before waitIdle).
-				if (page.isClosed() || /timeout|Target crashed|Target closed|Target page.*closed|Session closed/i.test(msg)) {
+				if (pageCrashed || page.isClosed() || /timeout|Page crashed|Target crashed|Target closed|Target page.*closed|Session closed/i.test(msg)) {
 					await page.close().catch(() => {});
 					page = await openFreshPage();
 				}
 			}
 			results.push(row);
 			outStream.write(`${JSON.stringify(row)}\n`);
-			const fp = row.loadTimings?.firstPaintMs?.toFixed?.(0) ?? row.fatal ?? "err";
+			const fp = row.loadTimings?.firstPaintMs !== undefined ? `${row.loadTimings.firstPaintMs.toFixed(0)}ms` : (row.fatal ?? "err");
 			const errCount = (row.errors?.length ?? (row.ok ? 0 : 1)) + (row.pageTextError ? 1 : 0) + (row.searchError ? 1 : 0);
 			console.log(
-				`[${i + 1}/${records.length}] ${mode.padEnd(5)} ${rec.bucket.padEnd(15)} ${rec.sizeBucket.padEnd(7)} ${String(rec.pages).padStart(4)}pg scan=${rec.isScan ? "Y" : "N"} ocr=${rec.hasOcrText ? "Y" : "N"}  ok=${row.ok ? "Y" : "N"}  fp=${fp}ms  worker=${row.maxWorkerMB ?? "-"}MB  err=${errCount}  pfail=${row.pageFailed?.length ?? 0}`,
+				`[${i + 1}/${records.length}] ${mode.padEnd(5)} ${rec.bucket.padEnd(15)} ${rec.sizeBucket.padEnd(7)} ${String(rec.pages).padStart(4)}pg scan=${rec.isScan ? "Y" : "N"} ocr=${rec.hasOcrText ? "Y" : "N"}  ok=${row.ok ? "Y" : "N"}  fp=${fp}  worker=${row.maxWorkerMB ?? "-"}MB  err=${errCount}  pfail=${row.pageFailed?.length ?? 0}`,
 			);
 		}
 	}

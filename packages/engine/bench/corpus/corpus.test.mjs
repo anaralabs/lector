@@ -101,11 +101,19 @@ test("inspectRawBytes detects classic xref tables > 64 KiB before EOF, xref stre
 		writeFileSync(streamPath, streamPdf, "latin1");
 		assert.equal(inspectRawBytes(streamPath, Buffer.byteLength(streamPdf, "latin1")).xrefKind, "stream");
 
-		// 3. Hybrid xref with /XRefStm in trailer.
-		const hybridPdf = `${head}xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R /XRefStm 1234 >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+		// 3. Hybrid xref with /XRefStm in trailer + indirect /Prev 12 0 R (must not set hasPrev).
+		const hybridPdf = `${head}xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R /Prev 12 0 R /XRefStm 1234 >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
 		const hybridPath = join(dir, "hybrid.pdf");
 		writeFileSync(hybridPath, hybridPdf, "latin1");
-		assert.equal(inspectRawBytes(hybridPath, Buffer.byteLength(hybridPdf, "latin1")).xrefKind, "hybrid");
+		const hybridMeta = inspectRawBytes(hybridPath, Buffer.byteLength(hybridPdf, "latin1"));
+		assert.equal(hybridMeta.xrefKind, "hybrid");
+		assert.equal(hybridMeta.hasPrev, false, "indirect /Prev 12 0 R must not set hasPrev");
+
+		// 4. Incremental trailer with real integer /Prev offset.
+		const prevPdf = `${head}xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R /Prev 12345 >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+		const prevPath = join(dir, "prev.pdf");
+		writeFileSync(prevPath, prevPdf, "latin1");
+		assert.equal(inspectRawBytes(prevPath, Buffer.byteLength(prevPdf, "latin1")).hasPrev, true);
 
 		assert.equal(sizeBucket(100), "<1MiB");
 		assert.equal(sizeBucket(2 * 1024 * 1024), "1-8MiB");
