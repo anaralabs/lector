@@ -13,8 +13,8 @@ import { ContextRecovery } from "./context-loss";
 import type { Compositor, CompositorKind } from "./gl";
 import { anchoredY, buildLayout, estimateSizes } from "./layout";
 import { uploadRank } from "./upload-rank";
-import type { DocumentInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
-import { RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
+import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
+import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
 import { boundedDistance, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
 import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
@@ -305,6 +305,10 @@ export interface Stats {
 	workers: number;
 	/** PDFium memory across raster workers (WASM heaps + block caches) */
 	workerMB: number;
+	/** PDFium WASM linear memory across raster workers */
+	workerWasmMB?: number;
+	/** block cache memory across raster workers */
+	workerCacheMB?: number;
 	compositor: CompositorKind;
 	/** lowest device pixels per CSS pixel drawn in the window (below the DPR while the 2D compositor moves at low resolution) */
 	rasterScale: number;
@@ -345,7 +349,7 @@ export type CoreEvent =
 	/** estimated page sizes resolved (range loading); the camera kept the content in view where it was */
 	| { type: "layout"; pages: PageSize[]; layout: Rect[]; complete: boolean }
 	/** the first page bitmap reached the screen (once per document) */
-	| { type: "painted"; page: number; timing?: { firstTileAt: number; paintedAt: number; cacheHits: number } }
+	| { type: "painted"; page: number; timing?: { firstTileAt: number; paintedAt: number; cacheHits: number; firstTileRasterMs?: number } }
 	/** `fitWidth`: fit-width mode (kept for compatibility); `fit`: the sticky fit mode, if any */
 	| { type: "view"; zoom: number; page: number; pageCount: number; fitWidth: boolean; fit: "width" | "page" | null }
 	| { type: "camera"; camera: Camera; moving: boolean }
@@ -378,11 +382,11 @@ export type CoreEvent =
 	| { type: "flight"; id: number; landed: boolean; cause?: FlightCause; coverage: number; waitMs: number; durationMs: number }
 	| { type: "stats"; stats: Stats }
 	/**
-	 * The view became sharp after a zoom or a jump: every visible page is drawn
-	 * at the target scale. `ms` counts from the last zoom step, or from the
-	 * moment a jump landed.
+	 * The view became sharp after a load, zoom or jump: every visible page is drawn
+	 * at the target scale. `ms` counts from document open (`load`), the last zoom step,
+	 * or from the moment a jump landed.
 	 */
-	| { type: "sharp"; cause: "zoom" | "jump"; ms: number }
+	| { type: "sharp"; cause: "zoom" | "jump" | "load"; ms: number }
 	/** emitted by the viewer once, right after the first `painted` */
 	| { type: "load"; timings: LoadTimings }
 	/** `code`/`phase` say what failed and when (see ErrorCode, ErrorPhase) */
@@ -433,6 +437,16 @@ export interface LoadTimings extends Partial<OpenTiming> {
 	kbBeforePaint: number;
 	/** `createViewer` until the first PDF response headers (0 for in-memory sources) */
 	ttfbMs: number;
+	/** `getEngineSupport()` probe duration (0 when already cached) */
+	supportProbeMs?: number;
+	/** synchronous `new Blob([bytes])` wrap duration for in-memory sources */
+	blobWrapMs?: number;
+	/** spawning the compositor worker until its script ran (0 on main thread) */
+	coreBootMs?: number;
+	/** creating the compositor (WebGL2/2D context + shaders) */
+	glInitMs?: number;
+	/** worker-side PDFium raster duration of the first tile */
+	firstTileRasterMs?: number;
 }
 
 /** frames later than this were suspended (hidden tab), not slow */
@@ -583,6 +597,8 @@ export class ViewerCore {
 
 	private tiles = new Map<string, Tile>();
 	private tilesByPage = new Map<number, Set<Tile>>();
+	/** tiles with !tex && !arrived && !failed && !loading, so plan() cleans up in O(placeholders) instead of O(all tiles) */
+	private placeholders = new Set<Tile>();
 	private arrived: { tile: Tile; pixels: Uint8Array | ImageBitmap; baked?: boolean }[] = [];
 	private cache: TileCache | null = null;
 	private targetScale = 1;
@@ -590,15 +606,22 @@ export class ViewerCore {
 	private lastMoveAt = -1e9;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
+	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
+	private recycleTimer: ReturnType<typeof setTimeout> | null = null;
+	private static readonly WASM_RECYCLE_BYTES = 256 * 1024 * 1024;
 	private motion!: MotionPolicy;
 	private minDrawnDpr = Infinity;
 	private settleTimer: ReturnType<typeof setTimeout> | null = null;
 
 	private texts = new Map<number, PageText>();
+	/** page ranges currently being loaded for selection, pinned against text LRU eviction */
+	private pinnedTextRanges = new Set<{ gen: number; lo: number; hi: number }>();
 	/** page -> priority of its queued text job */
 	private textPending = new Map<number, number>();
 	/** raster image boxes per page (l, t, r, b in points), kept in original colours in dark mode */
 	private images = new Map<number, Float32Array>();
+	private imagesLoaded = new Set<number>();
+	private imagesPending = new Set<number>();
 	private links = new Map<number, Link[]>();
 	private widgets = new Map<number, FormWidget[]>();
 	/** edited regions: tiles over them are keyed by edit version, so they re-render */
@@ -640,6 +663,7 @@ export class ViewerCore {
 	private hovered: string | null = null;
 
 	private highlights: Highlight[] = [];
+	private highlightsByPage = new Map<number, Highlight[]>();
 	/** when each highlight id first appeared (for the fade-in) */
 	private born = new Map<string, number>();
 	private pulses = new Map<string, { kind: PulseKind; start: number; dur: number }>();
@@ -689,28 +713,39 @@ export class ViewerCore {
 	/** shortest recent continuous frame interval: the display's refresh interval */
 	private vsync = 1000 / 60;
 	private firstTileAt = 0;
+	private firstTileRasterMs = 0;
+	private eagerKey: string | null = null;
 	private cacheHits = 0;
-	private sharpWait: { cause: "zoom" | "jump"; since: number } | null = null;
+	private sharpWait: { cause: "zoom" | "jump" | "load"; since: number } | null = null;
 	private lastView: { zoom: number; page: number; fit: Fit } = { zoom: 0, page: -1, fit: false };
+
+	private emit: (e: CoreEvent) => void;
+	private raf: (cb: (t: number) => void) => void;
+	private software: boolean;
 
 	constructor(
 		canvas: HTMLCanvasElement | OffscreenCanvas,
 		ports: MessagePort[],
-		private emit: (e: CoreEvent) => void,
-		private raf: (cb: (t: number) => void) => void,
+		emit: (e: CoreEvent) => void,
+		raf: (cb: (t: number) => void) => void,
 		options: Partial<CoreOptions> = {},
 		/** no GPU behind the browser (software GL or no WebGL2): `adaptive: "auto"` starts at low-resolution motion */
-		private software = false,
+		software = false,
 	) {
+		this.emit = emit;
+		this.raf = raf;
+		this.software = software;
 		this.opts = { ...defaultOptions, ...options };
 		this.motion = new MotionPolicy(this.opts.adaptive, software);
 		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback);
 		this.pool = new RasterPool(ports);
-		this.pool.onOpened = (pageCount, sizes, info, timing) => this.opened(pageCount, sizes, info, timing);
+		this.pool.onOpened = (pageCount, sizes, info, timing, eager) => this.opened(pageCount, sizes, info, timing, eager);
+		this.pool.onEagerTile = (res) => this.onEagerTile(res);
 		this.pool.onError = (message, code, phase, detail) => this.emit({ type: "error", message, code, phase, ...(detail && { detail }) });
 		this.pool.onPageFailed = (page, failure) => this.emit({ type: "page-failed", page, ...failure });
 		this.pool.onRestart = (index, lowMemory) => this.emit({ type: "raster-worker", index, action: "restart", lowMemory });
 		this.pool.onRetire = (index) => this.emit({ type: "raster-worker", index, action: "retire", lowMemory: false });
+		this.pool.onIdle = () => this.scheduleRecycle();
 		this.bindCompositor();
 		if (this.opts.compositor !== "auto" && this.gl.kind !== this.opts.compositor) queueMicrotask(() => this.emit({ type: "compositor", kind: this.gl.kind, reason: "unavailable" }));
 	}
@@ -726,7 +761,13 @@ export class ViewerCore {
 		if (this.disposed) return;
 		const next = this.recovery.swap(canvas, (c) => new Canvas2DCompositor(c, true));
 		if (!next) return;
-		for (const tile of this.tiles.values()) tile.tex = null;
+		for (const tile of this.tiles.values()) {
+			if (tile.tex) {
+				if (this.gl.kind === "canvas2d") this.gl.free(tile.tex, tile.w, tile.h);
+				tile.tex = null;
+				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
+			}
+		}
 		this.gl.dispose();
 		this.gl = next;
 		this.bindCompositor();
@@ -737,9 +778,43 @@ export class ViewerCore {
 		this.emit({ type: "compositor", kind: "canvas2d", reason: "context-lost" });
 	}
 
-	/** The page was hidden or shown: a lost canvas is only replaced while visible. */
+	/** The page was hidden or shown: a lost canvas is only replaced while visible, and offscreen memory is shed after 15s hidden. */
 	setHidden(hidden: boolean) {
 		this.recovery.setHidden(hidden);
+		if (this.hiddenTimer) {
+			clearTimeout(this.hiddenTimer);
+			this.hiddenTimer = null;
+		}
+		if (hidden && !this.disposed) {
+			this.hiddenTimer = setTimeout(() => {
+				this.hiddenTimer = null;
+				if (!this.disposed) this.shedHiddenMemory();
+			}, 15_000);
+		}
+	}
+
+	private scheduleRecycle() {
+		if (this.recycleTimer || this.disposed) return;
+		if (this.pool.wasmHeapBytes <= ViewerCore.WASM_RECYCLE_BYTES) return;
+		this.recycleTimer = setTimeout(() => {
+			this.recycleTimer = null;
+			if (this.disposed || this.pool.pending > 0 || this.animating) return;
+			const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
+			this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, false);
+		}, 10_000);
+	}
+
+	private shedHiddenMemory() {
+		const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
+		for (const tile of [...this.tiles.values()]) {
+			if (tile.tex && !visible.has(tile.page)) this.dropTile(tile);
+		}
+		this.gl.trim?.();
+		for (const [page, text] of this.texts) {
+			if (!visible.has(page)) text.trimDerived();
+		}
+		this.pool.trim();
+		this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, true);
 	}
 
 	/** The fresh raster worker's port for a `raster-worker` restart. */
@@ -769,8 +844,8 @@ export class ViewerCore {
 		this.pending = null;
 		this.dragging = false;
 		this.velocity = { x: 0, y: 0 };
-		for (const timer of [this.settleTimer, this.moveTimer, this.idleTimer, this.cacheTimer, this.press?.timer]) if (timer) clearTimeout(timer);
-		this.settleTimer = this.moveTimer = this.idleTimer = this.cacheTimer = null;
+		for (const timer of [this.settleTimer, this.moveTimer, this.hiddenTimer, this.recycleTimer, this.idleTimer, this.cacheTimer, this.press?.timer]) if (timer) clearTimeout(timer);
+		this.settleTimer = this.moveTimer = this.hiddenTimer = this.recycleTimer = this.idleTimer = this.cacheTimer = null;
 		this.press = null;
 		this.recovery.dispose();
 		this.cache?.dispose();
@@ -779,10 +854,18 @@ export class ViewerCore {
 		for (const tile of this.tiles.values()) if (tile.tex) this.gl.free(tile.tex, tile.w, tile.h);
 		this.tiles.clear();
 		this.tilesByPage.clear();
-		for (const { pixels } of this.arrived) this.release(pixels);
+		this.placeholders.clear();
+		for (const { pixels } of this.arrived) this.release(pixels, true);
 		this.arrived = [];
 		this.texts.clear();
+		this.pinnedTextRanges.clear();
+		this.images.clear();
+		this.imagesLoaded.clear();
+		this.imagesPending.clear();
+		this.highlightsByPage.clear();
 		this.textWaiters.clear();
+		this.annotations.clear();
+		this.figures.clear();
 		this.gl.dispose();
 		this.emit = () => {};
 	}
@@ -790,14 +873,20 @@ export class ViewerCore {
 	/** Every texture died with the old context: tiles are fetched again; pixels waiting for upload are kept. */
 	private contextRestored() {
 		if (this.disposed) return;
-		for (const tile of this.tiles.values()) tile.tex = null;
+		for (const tile of this.tiles.values()) {
+			if (tile.tex) {
+				if (this.gl.kind === "canvas2d") this.gl.free(tile.tex, tile.w, tile.h);
+				tile.tex = null;
+				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
+			}
+		}
 		this.requestFrame();
 		this.emit({ type: "restored" });
 	}
 
 	// ---------------------------------------------------------------- setup
 
-	private opened(pageCount: number, entries: SizeEntry[], info: DocumentInfo, timing?: OpenTiming) {
+	private opened(pageCount: number, entries: SizeEntry[], info: DocumentInfo, timing?: OpenTiming, eager?: EagerTileInfo) {
 		const known: (PageSize | null)[] = new Array(pageCount).fill(null);
 		for (const [i, w, h] of entries) if (i >= 0 && i < pageCount) known[i] = { w, h };
 		const { sizes, estimated } = estimateSizes(known);
@@ -806,7 +895,80 @@ export class ViewerCore {
 		this.unknown = estimated.filter(Boolean).length;
 		this.relayout();
 		this.emit({ type: "ready", pages: this.pages.map((p) => ({ ...p })), layout: this.layout.map((r) => ({ ...r })), info, complete: this.unknown === 0, timing });
+		if (pageCount === 0) {
+			if (!this.painted) {
+				this.painted = true;
+				const now = epochNow();
+				this.emit({ type: "painted", page: 0, timing: { firstTileAt: now, paintedAt: now, cacheHits: 0, firstTileRasterMs: 0 } });
+			}
+			return;
+		}
+		if (eager && !this.cache && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page >= 0 && eager.page < this.pages.length && !this.estimated[eager.page]) {
+			const key = this.tileKey(eager.page, eager.scale, 0, 0);
+			if (!this.tiles.has(key)) {
+				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: true, lastUsed: 0, lastWanted: this.frameId };
+				this.tiles.set(key, tile);
+				let set = this.tilesByPage.get(eager.page);
+				if (!set) this.tilesByPage.set(eager.page, (set = new Set()));
+				set.add(tile);
+				this.eagerKey = key;
+			}
+		}
+		this.sharpWait = { cause: "load", since: performance.now() };
 		this.initCamera();
+		// Plan immediately on open instead of waiting one rAF (8-16ms) before dispatching initial tiles.
+		if (this.canAim() && !this.gl.lost) this.plan(performance.now());
+		this.requestFrame();
+	}
+
+	private onEagerTile(res: EagerTileResult) {
+		const key = this.eagerKey;
+		this.eagerKey = null;
+		const pixels = res.bitmap ?? (res.buf ? new Uint8Array(res.buf) : null);
+		if (
+			this.disposed ||
+			res.failed ||
+			!pixels ||
+			res.page < 0 ||
+			res.page >= this.pages.length ||
+			this.estimated[res.page] ||
+			this.dirt.edited(res.page) ||
+			!!res.baked !== (this.gl.kind === "canvas2d") ||
+			(res.bakeTag ?? "") !== this.bakeTag()
+		) {
+			if (pixels) this.release(pixels, true);
+			if (key) {
+				const tile = this.tiles.get(key);
+				if (tile) {
+					tile.loading = false;
+					if (!tile.tex && !tile.arrived && !tile.failed) this.placeholders.add(tile);
+				}
+			}
+			if (!this.disposed) this.requestFrame();
+			return;
+		}
+		const targetKey = key ?? this.tileKey(res.page, res.scale, 0, 0);
+		let tile = this.tiles.get(targetKey);
+		if (!tile) {
+			tile = { key: targetKey, page: res.page, scale: res.scale, x: 0, y: 0, w: res.w, h: res.h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId };
+			this.tiles.set(targetKey, tile);
+			let set = this.tilesByPage.get(res.page);
+			if (!set) this.tilesByPage.set(res.page, (set = new Set()));
+			set.add(tile);
+		}
+		tile.loading = false;
+		this.placeholders.delete(tile);
+		if (tile.tex || tile.arrived) {
+			this.release(pixels, true);
+			return;
+		}
+		this.tileMs.push(res.ms);
+		this.firstTileAt ||= epochNow();
+		this.firstTileRasterMs ||= res.ms;
+		if (this.tileLog.length < 5000) this.tileLog.push({ page: res.page, base: true, ms: res.ms, waitMs: res.ms });
+		tile.arrived = true;
+		if (res.bitmap && res.baked) this.gl.warm?.(res.bitmap);
+		this.arrived.push({ tile, pixels, baked: !!res.baked });
 		this.requestFrame();
 	}
 
@@ -1628,9 +1790,11 @@ export class ViewerCore {
 	}
 
 	private highlightAt(page: number, x: number, y: number) {
-		for (let i = this.highlights.length - 1; i >= 0; i--) {
-			const h = this.highlights[i]!;
-			if (h.page !== page || h.interactive === false) continue;
+		const list = this.highlightsByPage.get(page);
+		if (!list) return null;
+		for (let i = list.length - 1; i >= 0; i--) {
+			const h = list[i]!;
+			if (h.interactive === false) continue;
 			for (const q of h.rects) if (x >= q.x && x <= q.x + q.w && y >= q.y && y <= q.y + q.h) return h;
 		}
 		return null;
@@ -1720,19 +1884,26 @@ export class ViewerCore {
 			return;
 		}
 		const last = this.pages.length - 1;
-		const texts = await Promise.all(this.pages.map((_, i) => this.loadText(i)));
-		if (gen !== this.selGen) return;
-		this.handles = false;
-		this.selFlow = null;
-		this.selAnchor = [
-			{ page: 0, index: 0 },
-			{ page: 0, index: 0 },
-		];
-		this.setRange([
-			{ page: 0, index: 0 },
-			{ page: last, index: texts[last]!.length },
-		]);
-		this.emitSelection(true);
+		const pin = { gen, lo: 0, hi: last };
+		this.pinnedTextRanges.add(pin);
+		try {
+			const texts = await Promise.all(this.pages.map((_, i) => this.loadText(i)));
+			if (gen !== this.selGen) return;
+			this.handles = false;
+			this.selFlow = null;
+			this.selAnchor = [
+				{ page: 0, index: 0 },
+				{ page: 0, index: 0 },
+			];
+			this.setRange([
+				{ page: 0, index: 0 },
+				{ page: last, index: texts[last]!.length },
+			]);
+			this.emitSelection(true);
+		} finally {
+			this.pinnedTextRanges.delete(pin);
+			this.trimTexts(-1);
+		}
 	}
 
 	command(cmd: Command) {
@@ -1803,6 +1974,12 @@ export class ViewerCore {
 				// A finished flash keeps its highlight hidden until the host removes it.
 				for (const [id, p] of this.pulses) if (!born.has(id) && now - p.start > p.dur) this.pulses.delete(id);
 				this.highlights = cmd.items;
+				this.highlightsByPage.clear();
+				for (const h of cmd.items) {
+					let list = this.highlightsByPage.get(h.page);
+					if (!list) this.highlightsByPage.set(h.page, (list = []));
+					list.push(h);
+				}
 				this.requestFrame();
 				return;
 			}
@@ -1938,7 +2115,16 @@ export class ViewerCore {
 	private outline: Promise<OutlineItem[]> | null = null;
 	private annotations = new Map<number, Promise<PdfAnnotation[]>>();
 	private figures = new Map<number, Promise<PageFigure[]>>();
-	private thumbs = new Map<string, Promise<{ buf: ArrayBuffer; w: number; h: number } | null>>();
+	private thumbs = new Map<string, { promise: Promise<{ buf: ArrayBuffer; w: number; h: number } | null>; waiters: number }>();
+
+	private trimSettledCache<T>(map: Map<number, Promise<T>>, prefix: string, limit: number) {
+		if (map.size <= limit) return;
+		for (const page of map.keys()) {
+			if (map.size <= limit) return;
+			if (this.pool.has(`${prefix}:${page}`)) continue;
+			map.delete(page);
+		}
+	}
 
 	private cancelled = new Set<number>();
 
@@ -1980,6 +2166,7 @@ export class ViewerCore {
 		if (!q) return result(true);
 		const AHEAD = 6;
 		let lastProgress = performance.now();
+		let sentTotal = 0;
 		let slice = performance.now();
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
@@ -1993,13 +2180,6 @@ export class ViewerCore {
 			let combined = hay.text;
 			let sep = 0;
 			let next: { text: PageText; map: Int32Array } | null = null;
-			if (nextPage >= 0 && q.length > 1) {
-				const nt = await this.loadText(nextPage);
-				const nh = nt.haystack(fold);
-				sep = hay.text.endsWith(" ") || !hay.text ? 0 : 1;
-				combined = hay.text + (sep ? " " : "") + nh.text.slice(0, q.length * 2);
-				next = { text: nt, map: nh.map };
-			}
 			const toHit = (m: RawMatch): SearchHit | null => {
 				const pageLen = hay.text.length;
 				if (!pageLen) return null;
@@ -2032,6 +2212,59 @@ export class ViewerCore {
 					parts,
 				};
 			};
+			if (nextPage >= 0 && q.length > 1) {
+				// Emit accumulated + complete page-local matches before awaiting an unloaded next page so earlier/cross-page/trailing hits aren't delayed behind slow range/scan loads.
+				if (onProgress && !this.texts.has(nextPage)) {
+					const pExact: SearchHit[] = [];
+					const pFuzzy: SearchHit[] = [];
+					let pExactCount = 0;
+					let pFuzzyCount = 0;
+					if (hay.text.length > 0) {
+						const local = matchPage(hay.text, hay.text.length, q, maxDistance, distance);
+						let lastS = "";
+						for (const m of local.exact) {
+							const hit = toHit(m);
+							if (!hit) continue;
+							const sp = `${hit.index}:${hit.length}`;
+							if (sp === lastS) continue;
+							lastS = sp;
+							pExactCount++;
+							if (pExact.length < limit) pExact.push(hit);
+						}
+						for (const m of local.fuzzy) {
+							pFuzzyCount++;
+							if (pFuzzy.length < limit || m.score > (pFuzzy[limit - 1]?.score ?? Infinity)) {
+								const hit = toHit(m);
+								if (hit) insertRanked(pFuzzy, hit, limit);
+							}
+						}
+					}
+					const totalNow = exactCount + fuzzyCount + pExactCount + pFuzzyCount;
+					if (totalNow > sentTotal) {
+						const previewExact = [...exact, ...pExact];
+						const previewFuzzy = [...fuzzyHits];
+						for (const h of pFuzzy) insertRanked(previewFuzzy, h, limit);
+						const { exactLimit, fuzzyLimit } = distance
+							? splitLimit(exactCount + pExactCount, fuzzyCount + pFuzzyCount, limit)
+							: { exactLimit: limit, fuzzyLimit: 0 };
+						sentTotal = totalNow;
+						lastProgress = performance.now();
+						onProgress({
+							exactMatches: previewExact.slice(0, exactLimit),
+							fuzzyMatches: previewFuzzy.slice(0, fuzzyLimit),
+							hasMoreResults: totalNow > limit,
+							pagesSearched: i,
+							pageCount: pages.length,
+							done: false,
+						});
+					}
+				}
+				const nt = await this.loadText(nextPage);
+				const nh = nt.haystack(fold);
+				sep = hay.text.endsWith(" ") || !hay.text ? 0 : 1;
+				combined = hay.text + (sep ? " " : "") + nh.text.slice(0, q.length * 2);
+				next = { text: nt, map: nh.map };
+			}
 			const found = matchPage(combined, hay.text.length, q, maxDistance, distance);
 			let lastSpan = "";
 			for (const m of found.exact) {
@@ -2058,12 +2291,16 @@ export class ViewerCore {
 				break;
 			}
 			const now = performance.now();
-			if (onProgress && (now - lastProgress > 50 || found.exact.length || found.fuzzy.length)) {
+			const totalHits = exactCount + fuzzyCount;
+			const hasNewHits = totalHits > sentTotal;
+			const nextUnloaded = i + 1 < pages.length && !this.texts.has(pages[i + 1]!);
+			if (onProgress && ((hasNewHits && (sentTotal === 0 || nextUnloaded)) || now - lastProgress >= 60)) {
 				lastProgress = now;
+				sentTotal = totalHits;
 				onProgress(result(false));
 			}
-			// Yield so frames (main-thread compositor) and input keep flowing.
-			if (now - slice > 8) {
+			// Yield frequently while animating so 120Hz scroll/zoom never drops frames during search.
+			if (now - slice > (this.animating ? 3 : 8)) {
 				await new Promise((r) => setTimeout(r, 0));
 				slice = performance.now();
 			}
@@ -2099,42 +2336,61 @@ export class ViewerCore {
 				// Concurrent requests for one thumbnail share a job (the pool keeps one
 				// callback per key). Callers only read the pixels.
 				const key = `thumb:${req.page}:${w}`;
-				let job = this.thumbs.get(key);
-				if (!job) {
-					job = new Promise((resolve) => {
+				let entry = this.thumbs.get(key);
+				if (!entry) {
+					const promise = new Promise<{ buf: ArrayBuffer; w: number; h: number } | null>((resolve) => {
 						this.pool.request(key, 600 + req.page, { t: "tile", page: req.page, scale, x: 0, y: 0, w, h }, (res) => {
 							this.thumbs.delete(key);
 							resolve(res.t === "tile" && res.buf ? { buf: res.buf, w: res.w, h: res.h } : null);
 						});
 						this.pool.pump();
 					});
-					this.thumbs.set(key, job);
+					entry = { promise, waiters: 0 };
+					this.thumbs.set(key, entry);
 				}
-				return job;
+				entry.waiters++;
+				const res = await entry.promise;
+				if (!res) return null;
+				// Concurrent callers share one raster job: clone the buffer so transferring one response does not detach another's.
+				return entry.waiters > 1 ? { buf: res.buf.slice(0), w: res.w, h: res.h } : res;
 			}
 			case "save-document":
 				return new Uint8Array(await this.pool.save());
 			case "annotations": {
 				if (!Number.isInteger(req.page) || req.page < 0 || req.page >= this.pages.length) throw new Error(`no page ${req.page}`);
 				let job = this.annotations.get(req.page);
-				if (!job) {
+				if (job) {
+					this.annotations.delete(req.page);
+					this.annotations.set(req.page, job);
+				} else {
 					job = new Promise((resolve) => {
-						this.pool.request(`annots:${req.page}`, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => resolve(res.t === "annots" ? res.items : []));
+						this.pool.request(`annots:${req.page}`, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => {
+							resolve(res.t === "annots" ? res.items : []);
+							this.trimSettledCache(this.annotations, "annots", 64);
+						});
 						this.pool.pump();
 					});
 					this.annotations.set(req.page, job);
+					this.trimSettledCache(this.annotations, "annots", 64);
 				}
 				return job;
 			}
 			case "figures": {
 				if (!Number.isInteger(req.page) || req.page < 0 || req.page >= this.pages.length) throw new Error(`no page ${req.page}`);
 				let job = this.figures.get(req.page);
-				if (!job) {
+				if (job) {
+					this.figures.delete(req.page);
+					this.figures.set(req.page, job);
+				} else {
 					job = new Promise((resolve) => {
-						this.pool.request(`figures:${req.page}`, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => resolve(res.t === "figures" ? res.items : []));
+						this.pool.request(`figures:${req.page}`, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => {
+							resolve(res.t === "figures" ? res.items : []);
+							this.trimSettledCache(this.figures, "figures", 64);
+						});
 						this.pool.pump();
 					});
 					this.figures.set(req.page, job);
+					this.trimSettledCache(this.figures, "figures", 64);
 				}
 				return job;
 			}
@@ -2260,17 +2516,24 @@ export class ViewerCore {
 		const s0 = Math.max(0, Math.min(last, s.page));
 		const e0 = Math.max(0, Math.min(last, e.page));
 		const gen = ++this.selGen;
-		const texts = await Promise.all(Array.from({ length: e0 - s0 + 1 }, (_, i) => this.loadText(s0 + i)));
-		if (gen !== this.selGen) return;
-		const clamp = (p: number, i: number) => Math.max(0, Math.min(texts[p - s0]!.length, i));
-		const start = { page: s0, index: clamp(s0, s.index) };
-		const end = { page: e0, index: clamp(e0, e.index) };
-		this.handles = false;
-		this.selFlow = null;
-		this.selAnchor = [start, start];
-		// Recompute rects even if the range is unchanged (text may have loaded since).
-		this.setRange(comparePoints(start, end) === 0 ? null : [start, end], true);
-		this.emitSelection(true);
+		const pin = { gen, lo: s0, hi: e0 };
+		this.pinnedTextRanges.add(pin);
+		try {
+			const texts = await Promise.all(Array.from({ length: e0 - s0 + 1 }, (_, i) => this.loadText(s0 + i)));
+			if (gen !== this.selGen) return;
+			const clamp = (p: number, i: number) => Math.max(0, Math.min(texts[p - s0]!.length, i));
+			const start = { page: s0, index: clamp(s0, s.index) };
+			const end = { page: e0, index: clamp(e0, e.index) };
+			this.handles = false;
+			this.selFlow = null;
+			this.selAnchor = [start, start];
+			// Recompute rects even if the range is unchanged (text may have loaded since).
+			this.setRange(comparePoints(start, end) === 0 ? null : [start, end], true);
+			this.emitSelection(true);
+		} finally {
+			this.pinnedTextRanges.delete(pin);
+			this.trimTexts(-1);
+		}
 	}
 
 	/** Programmatic selection of chars [from, to) on one page (text must be loaded). */
@@ -2293,6 +2556,7 @@ export class ViewerCore {
 		const same =
 			range && this.selRange && comparePoints(range[0], this.selRange[0]) === 0 && comparePoints(range[1], this.selRange[1]) === 0;
 		if (!force && (same || (!range && !this.selRange))) return;
+		const prevRange = this.selRange;
 		this.selRange = range;
 		this.selRects = [];
 		if (range) {
@@ -2305,6 +2569,7 @@ export class ViewerCore {
 				this.selRects.push({ page, rects: this.selPieces(page, text, from, to).flatMap(([a, z]) => text.rects(a, z)) });
 			}
 		}
+		if (prevRange && (!range || range[0].page > prevRange[0].page || range[1].page < prevRange[1].page)) this.trimTexts(-1);
 		this.requestFrame();
 	}
 
@@ -2334,6 +2599,7 @@ export class ViewerCore {
 		this.touchSelect = false;
 		this.handles = false;
 		this.setRange(null);
+		if (this.pinnedTextRanges.size) this.trimTexts(-1);
 		if (had) this.emitSelection(true);
 	}
 
@@ -2405,23 +2671,93 @@ export class ViewerCore {
 		this.emit({ type: "cursor", cursor: c });
 	}
 
+	private textBudgetBytes() {
+		return (this.opts.textureBudgetMB <= 128 ? 12 : 24) * 1024 * 1024;
+	}
+
+	private storeText(page: number, text: PageText) {
+		this.texts.delete(page);
+		this.texts.set(page, text);
+		this.trimTexts(page);
+	}
+
+	private trimTexts(keepPage: number) {
+		const budget = this.textBudgetBytes();
+		let total = 0;
+		for (const t of this.texts.values()) total += t.byteSize();
+		if (total <= budget) return;
+		const canAim = this.canAim();
+		const cur = canAim ? this.currentPage() : keepPage;
+		const visible = canAim ? new Set(this.pagesIn(this.viewRect())) : null;
+		const pinned = (p: number) => {
+			if (p === keepPage || Math.abs(p - cur) <= 2 || visible?.has(p)) return true;
+			if (this.selRange && p >= this.selRange[0].page && p <= this.selRange[1].page) return true;
+			for (const r of this.pinnedTextRanges) if (r.gen === this.selGen && p >= r.lo && p <= r.hi) return true;
+			return false;
+		};
+		// Pass 1: drop derived search haystacks and layout caches on offscreen pages.
+		for (const [p, t] of this.texts) {
+			if (total <= budget) return;
+			if (pinned(p)) continue;
+			const before = t.byteSize();
+			t.trimDerived();
+			total -= before - t.byteSize();
+		}
+		// Pass 2: evict oldest offscreen PageText objects (re-extracted on demand if visited again).
+		for (const [p, t] of [...this.texts]) {
+			if (total <= budget * 0.8) return;
+			if (pinned(p)) continue;
+			this.texts.delete(p);
+			total -= t.byteSize();
+		}
+	}
+
+	private requestImages(page: number, priority: number) {
+		if (!this.opts.dark || this.imagesLoaded.has(page) || this.imagesPending.has(page)) return;
+		this.imagesPending.add(page);
+		this.pool.request(`images:${page}`, priority, { t: "images", page }, (res) => {
+			this.imagesPending.delete(page);
+			if (res.t === "error") {
+				// Prevent infinite re-request loops if image extraction fails on this page.
+				this.imagesLoaded.add(page);
+				return;
+			}
+			if (res.t !== "images") return;
+			const r = res as ImagesResult;
+			this.imagesLoaded.add(page);
+			if (r.images.length) {
+				this.images.set(page, r.images);
+				if (this.opts.dark) this.requestFrame();
+			}
+		});
+		this.pool.pump();
+	}
+
 	private requestText(page: number, priority: number) {
-		if (this.texts.has(page)) return;
+		if (this.texts.has(page)) {
+			// Refresh LRU order on active use.
+			const hit = this.texts.get(page)!;
+			this.texts.delete(page);
+			this.texts.set(page, hit);
+			return;
+		}
+		// Only visible/near pages (priority < 100) need dark-mode photo boxes; document-wide search (priority >= 500) must never decode offscreen scan bitmaps.
+		const wantImages = this.opts.dark && priority < 100 && !this.imagesLoaded.has(page);
 		const queued = this.textPending.get(page);
 		if (queued !== undefined && queued <= priority) return;
 		this.textPending.set(page, priority);
 		if (queued !== undefined) {
 			// already requested: only raise its priority (a press is waiting on it)
-			this.pool.request(`text:${page}`, priority, { t: "text", page }, () => {});
+			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, () => {});
 			this.pool.pump();
 			return;
 		}
-		this.pool.request(`text:${page}`, priority, { t: "text", page }, (res) => {
+		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, (res) => {
 			this.textPending.delete(page);
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.
 				if (res.t === "error") {
-					this.texts.set(page, new PageText(new Uint32Array(0), new Float32Array(0)));
+					this.storeText(page, new PageText(new Uint32Array(0), new Float32Array(0)));
 					for (const fn of this.textWaiters.get(page) ?? []) fn();
 					this.textWaiters.delete(page);
 					this.textArrived(page);
@@ -2430,12 +2766,18 @@ export class ViewerCore {
 			}
 			const r = res as TextResult;
 			if (this.estimated[page]) this.applySizes([[page, r.size.w, r.size.h]]);
-			this.texts.set(page, new PageText(r.codes, r.boxes, r.size.h));
+			this.storeText(page, new PageText(r.codes, r.boxes, r.size.h));
 			this.links.set(page, r.links);
 			if (r.widgets?.length) this.widgetsArrived(page, r.widgets);
-			if (r.images.length) {
-				this.images.set(page, r.images);
-				if (this.opts.dark) this.requestFrame();
+			if (wantImages || r.images.length) {
+				this.imagesLoaded.add(page);
+				if (r.images.length) {
+					this.images.set(page, r.images);
+					if (this.opts.dark) this.requestFrame();
+				}
+			} else if (this.opts.dark && !this.imagesLoaded.has(page) && this.canAim() && this.pagesIn(this.viewRect()).includes(page)) {
+				// Dark mode was toggled on while a light-mode or search text job was in flight: trigger plan() to fetch images for this visible page.
+				this.requestFrame();
 			}
 			for (const fn of this.textWaiters.get(page) ?? []) fn();
 			this.textWaiters.delete(page);
@@ -2498,9 +2840,9 @@ export class ViewerCore {
 		return mb * 1024 * 1024;
 	}
 
-	/** GL uploads copy an ImageBitmap; the 2D compositor keeps it as the tile, so only GL closes them. */
-	private release(pixels: Uint8Array | ImageBitmap) {
-		if (!(pixels instanceof Uint8Array) && this.gl.kind === "webgl2") pixels.close();
+	/** GL uploads copy an ImageBitmap; Canvas 2D owns its ImageBitmap and closes it in free(). */
+	private release(pixels: Uint8Array | ImageBitmap, alwaysClose = false) {
+		if (!(pixels instanceof Uint8Array) && (alwaysClose || this.gl.kind === "webgl2")) pixels.close();
 	}
 
 	private ensureTile(page: number, scale: number, x: number, y: number, w: number, h: number, priority: number, keep: Set<string>, pin = false) {
@@ -2513,6 +2855,7 @@ export class ViewerCore {
 		if (!tile) {
 			tile = { key, page, scale, x, y, w, h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId };
 			this.tiles.set(key, tile);
+			this.placeholders.add(tile);
 			let set = this.tilesByPage.get(page);
 			if (!set) this.tilesByPage.set(page, (set = new Set()));
 			set.add(tile);
@@ -2528,11 +2871,14 @@ export class ViewerCore {
 
 	private loadCached(tile: Tile) {
 		tile.loading = true;
+		this.placeholders.delete(tile);
 		const tag = this.bakeTag();
 		void this.cache!.get(tile.page, tile.scale, tile.w, tile.h, tag).then((bitmap) => {
 			tile.loading = false;
 			if (this.disposed || this.tiles.get(tile.key) !== tile || tile.tex || tile.arrived || !bitmap || bitmap.width !== tile.w || bitmap.height !== tile.h) {
-				if (bitmap) this.release(bitmap);
+				if (bitmap) this.release(bitmap, true);
+				if (this.disposed) return;
+				if (this.tiles.get(tile.key) === tile && !tile.tex && !tile.arrived && !tile.failed) this.placeholders.add(tile);
 				// a miss renders it as usual on the next plan
 				this.requestFrame();
 				return;
@@ -2554,18 +2900,42 @@ export class ViewerCore {
 		const bake = this.bake();
 		const tag = this.bakeTag();
 		this.pool.request(key, priority, { t: "tile", page, scale, x, y, w, h, ...(bake && { bake }) }, (res) => {
-			if (res.t === "error") tile.failed = true;
+			if (res.t === "error") {
+				tile.failed = true;
+				this.placeholders.delete(tile);
+			}
 			if (res.t !== "tile") return;
 			const r = res as TileResult;
 			this.tileMs.push(r.ms);
 			this.firstTileAt ||= epochNow();
+			this.firstTileRasterMs ||= r.ms;
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
+			if (this.tiles.get(key) !== tile || tile.tex || tile.arrived) {
+				this.release(pixels, true);
+				return;
+			}
 			// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
 			// Never after an edit: the cache holds the document as it was opened.
-			if (this.cache && !this.dirt.any && r.ms >= CACHE_MIN_MS && scale === this.baseScale(page)) this.cache.put(page, scale, pixels, w, h, r.baked ? tag : "");
-			if (this.tiles.get(key) !== tile || tile.tex || tile.arrived) return;
+			if (this.cache && !this.dirt.any && r.ms >= CACHE_MIN_MS && scale === this.baseScale(page)) {
+				if (pixels instanceof Uint8Array) {
+					this.cache.put(page, scale, pixels, w, h, r.baked ? tag : "");
+					if (this.cache.queued) this.cacheWhenIdle();
+				} else if (typeof createImageBitmap === "function") {
+					// Give TileCache its own ImageBitmap handle so Canvas2DCompositor.free() can deterministically close its copy.
+					void createImageBitmap(pixels).then(
+						(copy) => {
+							if (!this.disposed && this.cache && !this.dirt.any) {
+								this.cache.put(page, scale, copy, w, h, r.baked ? tag : "", true);
+								if (this.cache.queued) this.cacheWhenIdle();
+							} else copy.close();
+						},
+						() => {},
+					);
+				}
+			}
 			tile.arrived = true;
+			this.placeholders.delete(tile);
 			if (r.bitmap && r.baked) this.gl.warm?.(r.bitmap);
 			this.arrived.push({ tile, pixels, baked: !!r.baked });
 			this.requestFrame();
@@ -2665,7 +3035,10 @@ export class ViewerCore {
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
-				if (base === 10) this.requestText(p, 20);
+				if (base === 10) {
+					this.requestText(p, 20);
+					if (this.opts.dark && this.texts.has(p)) this.requestImages(p, 25);
+				}
 				if (this.estimated[p]) continue;
 				const s = this.targetScale;
 				if (s <= this.baseScale(p)) continue;
@@ -2695,7 +3068,7 @@ export class ViewerCore {
 		this.pool.retain(keep);
 		this.pool.pump();
 		// Placeholder tiles that will never be rendered are forgotten.
-		for (const tile of this.tiles.values()) {
+		for (const tile of [...this.placeholders]) {
 			if (!tile.tex && !tile.arrived && !tile.failed && !tile.loading && !keep.has(tile.key) && !this.pool.has(tile.key)) this.dropTile(tile);
 		}
 		return visible;
@@ -2712,7 +3085,8 @@ export class ViewerCore {
 	}
 
 	private dropTile(tile: Tile) {
-		this.tiles.delete(tile.key);
+		if (this.tiles.get(tile.key) === tile) this.tiles.delete(tile.key);
+		this.placeholders.delete(tile);
 		this.tilesByPage.get(tile.page)?.delete(tile);
 		if (tile.tex) {
 			this.gl.free(tile.tex, tile.w, tile.h);
@@ -2730,7 +3104,7 @@ export class ViewerCore {
 		if (this.arrived.some((a) => stale(a.tile))) {
 			this.arrived = this.arrived.filter(({ tile, pixels }) => {
 				if (!stale(tile)) return true;
-				this.release(pixels);
+				this.release(pixels, true);
 				tile.arrived = false;
 				if (this.tiles.get(tile.key) === tile && !tile.tex) this.dropTile(tile);
 				return false;
@@ -2747,13 +3121,17 @@ export class ViewerCore {
 			const { tile, pixels, baked } = next;
 			tile.arrived = false;
 			if (this.tiles.get(tile.key) !== tile || tile.tex) {
-				this.release(pixels);
+				this.release(pixels, true);
 				continue;
 			}
 			tile.tex = this.gl.upload(pixels, tile.w, tile.h, this.opts.gamma, baked);
-			this.release(pixels);
+			// Canvas 2D only retains ownership of an ImageBitmap when `baked` is true and upload succeeded; otherwise close it immediately.
+			this.release(pixels, !tile.tex || (this.gl.kind === "canvas2d" && !baked));
 			// Lost mid-frame: fetch it again after the restore.
-			if (!tile.tex) break;
+			if (!tile.tex) {
+				if (!tile.failed && !tile.loading) this.placeholders.add(tile);
+				break;
+			}
 			if (this.dirt.edited(tile.page)) this.dropReplaced(tile);
 			bytes += tile.w * tile.h * 4;
 		}
@@ -2795,13 +3173,13 @@ export class ViewerCore {
 
 	private evicting = 0;
 
+	/** `this.tiles` is kept in LRU order on draw, so the first evictable entry is the oldest. */
 	private oldestTile(frameId: number, ahead: boolean) {
-		let oldest: Tile | null = null;
 		for (const t of this.tiles.values()) {
 			if (!t.tex || t.lastUsed === frameId || (ahead ? this.pinned.has(t.key) : t.lastWanted === frameId)) continue;
-			if (!oldest || t.lastUsed < oldest.lastUsed) oldest = t;
+			return t;
 		}
-		return oldest;
+		return null;
 	}
 
 	// ---------------------------------------------------------------- frame
@@ -3049,12 +3427,16 @@ export class ViewerCore {
 			const holes = this.gl.kind === "canvas2d" && !covered && !zooming ? this.targetHoles(p, ready, target, sx, sy, S) : null;
 			const order = holes ? [...ready.slice(start, end).filter((t) => t.scale === target), ...ready.slice(start, end).filter((t) => t.scale !== target)] : ready;
 			const firstFallback = holes ? order.findIndex((t) => t.scale !== target) : -1;
-			const drawTiles = (clipped = false) => {
+			const drawTiles = (clipped = false, cl = -Infinity, ct = -Infinity, cr = Infinity, cb = Infinity) => {
 				const reordered = !!holes && !clipped;
 				const list = reordered ? order : ready;
 				const to = reordered ? order.length : end;
 				for (let i = reordered ? 0 : Math.max(0, start); i < to; i++) {
 					const t = list[i]!;
+					if (clipped) {
+						const pad = 1 / S;
+						if (t.x / t.scale > cr + pad || (t.x + t.w) / t.scale < cl - pad || t.y / t.scale > cb + pad || (t.y + t.h) / t.scale < ct - pad) continue;
+					}
 					if (reordered && i === firstFallback) {
 						if (!holes!.length) break;
 						gl.clipRects?.(holes);
@@ -3068,15 +3450,23 @@ export class ViewerCore {
 						y = Math.round(y);
 					}
 					gl.drawTexture(t.tex!, x, y, t.w * k, t.h * k, gamma);
-					t.lastUsed = this.frameId;
+					if (t.lastUsed !== this.frameId) {
+						t.lastUsed = this.frameId;
+						// Touch in Map for O(1) LRU eviction.
+						this.tiles.delete(t.key);
+						this.tiles.set(t.key, t);
+					}
 					if (!this.painted) {
 						this.painted = true;
-						this.emit({ type: "painted", page: p, timing: { firstTileAt: this.firstTileAt || epochNow(), paintedAt: epochNow(), cacheHits: this.cacheHits } });
+						this.emit({ type: "painted", page: p, timing: { firstTileAt: this.firstTileAt || epochNow(), paintedAt: epochNow(), cacheHits: this.cacheHits, firstTileRasterMs: this.firstTileRasterMs } });
 					}
 				}
 				if (reordered && firstFallback >= 0) gl.clipRects?.(null);
 			};
+			const pageHighlights = this.highlightsByPage.get(p);
+			const pageSel = this.selRects.some((sel) => sel.page === p);
 			const drawMarks = (dark: boolean) => {
+				if (!pageHighlights && !pageSel) return;
 				const markBlend = dark ? "lighten" : "multiply";
 				const drawHighlight = (h: Highlight, alpha: number, grow: number) => {
 					if (alpha <= 0.002) return;
@@ -3115,33 +3505,36 @@ export class ViewerCore {
 						}
 					}
 				};
-				for (const h of this.highlights) {
-					if (h.page !== p) continue;
-					const alpha = this.markAlpha(h.id, now);
-					drawHighlight(h, alpha, 0);
-					const pulse = this.pulses.get(h.id);
-					if (pulse?.kind !== "ripple") continue;
-					const t = Math.max(0, now - pulse.start) / pulse.dur;
-					if (t >= 1) continue;
-					// Outward expansion plus fade: up to ~12% of the highlight's size.
-					const e = easeOutCubic(t);
-					let x0 = Infinity;
-					let y0 = Infinity;
-					let x1 = -Infinity;
-					let y1 = -Infinity;
-					for (const q of h.rects) {
-						x0 = Math.min(x0, q.x);
-						y0 = Math.min(y0, q.y);
-						x1 = Math.max(x1, q.x + q.w);
-						y1 = Math.max(y1, q.y + q.h);
+				if (pageHighlights) {
+					for (const h of pageHighlights) {
+						const alpha = this.markAlpha(h.id, now);
+						drawHighlight(h, alpha, 0);
+						const pulse = this.pulses.get(h.id);
+						if (pulse?.kind !== "ripple") continue;
+						const t = Math.max(0, now - pulse.start) / pulse.dur;
+						if (t >= 1) continue;
+						// Outward expansion plus fade: up to ~12% of the highlight's size.
+						const e = easeOutCubic(t);
+						let x0 = Infinity;
+						let y0 = Infinity;
+						let x1 = -Infinity;
+						let y1 = -Infinity;
+						for (const q of h.rects) {
+							x0 = Math.min(x0, q.x);
+							y0 = Math.min(y0, q.y);
+							x1 = Math.max(x1, q.x + q.w);
+							y1 = Math.max(y1, q.y + q.h);
+						}
+						const size = Math.min(16, Math.max(3, 0.06 * Math.sqrt(Math.max(0, (x1 - x0) * (y1 - y0)))));
+						drawHighlight(h, alpha * (1 - e), size * e);
 					}
-					const size = Math.min(16, Math.max(3, 0.06 * Math.sqrt(Math.max(0, (x1 - x0) * (y1 - y0)))));
-					drawHighlight(h, alpha * (1 - e), size * e);
 				}
-				for (const sel of this.selRects) {
-					if (sel.page !== p) continue;
-					const c = dark ? selectionColorDark : mark(selectionColor, false);
-					for (const q of sel.rects) gl.drawRect(sx + q.x * S, sy + q.y * S, q.w * S, q.h * S, c, markBlend);
+				if (pageSel) {
+					for (const sel of this.selRects) {
+						if (sel.page !== p) continue;
+						const c = dark ? selectionColorDark : mark(selectionColor, false);
+						for (const q of sel.rects) gl.drawRect(sx + q.x * S, sy + q.y * S, q.w * S, q.h * S, c, markBlend);
+					}
 				}
 			};
 			drawTiles();
@@ -3152,7 +3545,8 @@ export class ViewerCore {
 			// Scan paper is not in `images` (the worker classifies it), so a
 			// scanned page darkens like any other and its marks use the dark style.
 			// 2D tiles are baked with photos untoned, so only marks over a photo need this pass.
-			const baked = this.gl.kind === "canvas2d" && !this.highlights.some((h) => h.page === p) && !this.selRects.some((sel) => sel.page === p);
+			const hasMarks = !!pageHighlights || pageSel;
+			const baked = this.gl.kind === "canvas2d" && !hasMarks;
 			const images = dark && !baked ? this.images.get(p) : undefined;
 			if (images) {
 				gl.setTone(null);
@@ -3163,8 +3557,8 @@ export class ViewerCore {
 					const b = Math.min(r.h, images[i + 3]!);
 					if (rr <= l || b <= t || rr < vx0 || l > vx1 || b < vy0 || t > vy1) continue;
 					gl.clip({ x: sx + l * S, y: sy + t * S, w: (rr - l) * S, h: (b - t) * S });
-					drawTiles(true);
-					drawMarks(false);
+					drawTiles(true, l, t, rr, b);
+					if (hasMarks) drawMarks(false);
 				}
 				gl.clip(null);
 				gl.setTone({ paper, ink });
@@ -3342,6 +3736,8 @@ export class ViewerCore {
 				targetScale: this.targetScale,
 				workers: this.pool.workers,
 				workerMB: this.pool.heapBytes / 1048576,
+				workerWasmMB: this.pool.wasmHeapBytes / 1048576,
+				workerCacheMB: this.pool.cacheBytes / 1048576,
 				compositor: this.gl.kind,
 				rasterScale: Number.isFinite(this.minDrawnDpr) ? this.minDrawnDpr : this.dpr,
 				adaptive: this.adaptive && this.motion.low,

@@ -14,7 +14,7 @@ export type CoreInput =
 /** What the compositor worker tells the viewer besides core events. */
 export type CoreReply =
 	| { t: "boot" }
-	| { t: "core-started" }
+	| { t: "core-started"; glInitMs: number }
 	/** the compositor could not start in the worker; its unused raster ports come back */
 	| { t: "core-failed"; reason: string; ports: MessagePort[] };
 
