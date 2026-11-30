@@ -19,6 +19,8 @@ export interface ParsedXref {
 	offsets: Map<number, number>;
 	/** compressed object number -> [objStmNum, indexInObjStm] */
 	compressed?: Map<number, [number, number]>;
+	/** object numbers explicitly freed in this xref section (must not be resurrected by /Prev) */
+	free?: Set<number>;
 	trailer: string;
 	/** previous xref offset (/Prev) or hybrid xref stream (/XRefStm), if present */
 	prev?: number;
@@ -35,6 +37,7 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXr
 	const text = latin1(bytes.subarray(at - base));
 	if (!text.startsWith("xref")) return null;
 	const offsets = new Map<number, number>();
+	const free = new Set<number>();
 	let pos = 4;
 	const section = /\s*(\d+)\s+(\d+)\s*/y;
 	const entry = /(\d{10}) (\d{5}) ([nf])\s{0,2}/y;
@@ -50,14 +53,17 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXr
 			const e = entry.exec(text);
 			if (!e) return null;
 			pos = entry.lastIndex;
-			if (e[3] === "n" && !offsets.has(first + i)) offsets.set(first + i, Number(e[1]));
+			const num = first + i;
+			if (offsets.has(num) || free.has(num)) continue;
+			if (e[3] === "n") offsets.set(num, Number(e[1]));
+			else free.add(num);
 		}
 	}
 	const trailer = /^\s*trailer\s*(<<[\s\S]*?>>)\s*startxref/.exec(text.slice(pos))?.[1];
 	if (!trailer) return null;
 	const prev = numOf(trailer, "Prev");
 	const xrefStm = numOf(trailer, "XRefStm");
-	return { offsets, trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
+	return { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
 }
 
 function numOf(dict: string, key: string): number | null {
@@ -84,16 +90,37 @@ function numArrayOf(dict: string, key: string): number[] | null {
 	return [...m[1]!.matchAll(/\d+/g)].map((x) => Number(x[0]));
 }
 
-/** Extracts the balanced `<< ... >>` dictionary starting at or after `from`. */
+/** Extracts the balanced `<< ... >>` dictionary starting at or after `from`, skipping literal and hex strings. */
 function extractDict(text: string, from = 0): { dict: string; end: number } | null {
 	const start = text.indexOf("<<", from);
 	if (start < 0) return null;
 	let depth = 0;
-	for (let i = start; i < text.length - 1; i++) {
-		if (text.charCodeAt(i) === 0x3c && text.charCodeAt(i + 1) === 0x3c) {
-			depth++;
+	for (let i = start; i < text.length; i++) {
+		const ch = text.charCodeAt(i);
+		if (ch === 0x28) {
+			// Literal string (...) with nested parens and backslash escapes.
+			let pDepth = 1;
 			i++;
-		} else if (text.charCodeAt(i) === 0x3e && text.charCodeAt(i + 1) === 0x3e) {
+			for (; i < text.length && pDepth > 0; i++) {
+				const c = text.charCodeAt(i);
+				if (c === 0x5c) i++;
+				else if (c === 0x28) pDepth++;
+				else if (c === 0x29) pDepth--;
+			}
+			i--;
+			continue;
+		}
+		if (ch === 0x3c) {
+			if (i + 1 < text.length && text.charCodeAt(i + 1) === 0x3c) {
+				depth++;
+				i++;
+			} else {
+				// Hex string <...> — skip until matching '>' so `<ab>>>` does not close the dict early.
+				const close = text.indexOf(">", i + 1);
+				if (close < 0) return null;
+				i = close;
+			}
+		} else if (ch === 0x3e && i + 1 < text.length && text.charCodeAt(i + 1) === 0x3e) {
 			depth--;
 			i++;
 			if (depth === 0) return { dict: text.slice(start, i + 1), end: i + 1 };
@@ -140,8 +167,8 @@ async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
 
 function unfilterPng(raw: Uint8Array, columns: number): Uint8Array | null {
 	const stride = columns + 1;
-	if (columns <= 0 || raw.length < stride) return null;
-	const rows = Math.floor(raw.length / stride);
+	if (columns <= 0 || raw.length < stride || raw.length % stride !== 0) return null;
+	const rows = raw.length / stride;
 	const out = new Uint8Array(rows * columns);
 	for (let r = 0; r < rows; r++) {
 		const filter = raw[r * stride]!;
@@ -212,13 +239,17 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 	if (!streamKw) return null;
 	const streamStart = local + dictEnd + streamKw[0].length;
 	const declaredLen = numOf(dict, "Length");
-	let streamEnd = declaredLen !== null ? streamStart + declaredLen : -1;
-	if (streamEnd < 0 || streamEnd > bytes.length) {
+	let streamEnd: number;
+	if (declaredLen !== null) {
+		streamEnd = streamStart + declaredLen;
+		if (streamEnd > bytes.length) return null;
+	} else {
 		const tailText = latin1(bytes.subarray(streamStart));
 		const endIdx = tailText.indexOf("endstream");
 		if (endIdx < 0) return null;
 		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
 	}
+	if (/\/DecodeParms\s*(?:\[\s*)?\d+\s+\d+\s+R\b/.test(dict)) return null;
 	let raw = bytes.subarray(streamStart, streamEnd);
 	if (SINGLE_FLATE.test(dict)) {
 		const inflated = await inflateZlib(raw);
@@ -228,43 +259,55 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 		return null;
 	}
 	const predictor = numOf(dict, "Predictor") ?? 1;
-	if (predictor >= 10) {
-		const cols = numOf(dict, "Columns") ?? entryWidth;
+	if (predictor >= 10 && predictor <= 15) {
+		if ((numOf(dict, "Colors") ?? 1) !== 1 || (numOf(dict, "BitsPerComponent") ?? 8) !== 8) return null;
+		const cols = numOf(dict, "Columns") ?? 1;
 		const unfiltered = unfilterPng(raw, cols);
 		if (!unfiltered) return null;
 		raw = unfiltered;
 	} else if (predictor !== 1) {
 		return null;
 	}
-	const index = numArrayOf(dict, "Index") ?? [0, size];
+	const hasIndex = /\/Index\b/.test(dict);
+	const parsedIndex = numArrayOf(dict, "Index");
+	if (hasIndex && !parsedIndex) return null;
+	const index = parsedIndex ?? [0, size];
 	if (index.length < 2 || index.length % 2 !== 0) return null;
 	const offsets = new Map<number, number>();
 	const compressed = new Map<number, [number, number]>();
+	const free = new Set<number>();
 	let pos = 0;
 	for (let s = 0; s < index.length; s += 2) {
 		const first = index[s]!;
 		const count = index[s + 1]!;
 		for (let i = 0; i < count; i++) {
-			if (pos + entryWidth > raw.length) break;
+			if (pos + entryWidth > raw.length) return null;
 			const type = w0 === 0 ? 1 : readBigEndian(raw, pos, w0);
 			const f1 = w1 > 0 ? readBigEndian(raw, pos + w0, w1) : 0;
 			const f2 = w2 > 0 ? readBigEndian(raw, pos + w0 + w1, w2) : 0;
 			pos += entryWidth;
 			const num = first + i;
-			if (type === 1 && !offsets.has(num) && !compressed.has(num)) offsets.set(num, f1);
-			else if (type === 2 && !offsets.has(num) && !compressed.has(num)) compressed.set(num, [f1, f2]);
+			if (offsets.has(num) || compressed.has(num) || free.has(num)) continue;
+			if (type === 0) free.add(num);
+			else if (type === 1) offsets.set(num, f1);
+			else if (type === 2) compressed.set(num, [f1, f2]);
 		}
 	}
 	const prev = numOf(dict, "Prev");
-	return { offsets, compressed, trailer: dict, ...(prev !== null && { prev }) };
+	return { offsets, compressed, ...(free.size > 0 && { free }), trailer: dict, ...(prev !== null && { prev }) };
 }
 
-/** Merges older xref entries (`older`) into `base` without overwriting newer entries. */
+/** Merges older xref entries (`older`) into `base` without overwriting newer entries or resurrecting freed objects. */
 export function mergeXref(base: ParsedXref, older: ParsedXref): ParsedXref {
-	for (const [k, v] of older.offsets) if (!base.offsets.has(k) && !base.compressed?.has(k)) base.offsets.set(k, v);
+	const taken = (k: number) => base.offsets.has(k) || !!base.compressed?.has(k) || !!base.free?.has(k);
+	for (const [k, v] of older.offsets) if (!taken(k)) base.offsets.set(k, v);
 	if (older.compressed?.size) {
 		base.compressed ??= new Map();
-		for (const [k, v] of older.compressed) if (!base.offsets.has(k) && !base.compressed.has(k)) base.compressed.set(k, v);
+		for (const [k, v] of older.compressed) if (!taken(k)) base.compressed.set(k, v);
+	}
+	if (older.free?.size) {
+		base.free ??= new Set();
+		for (const k of older.free) if (!taken(k)) base.free.add(k);
 	}
 	return base;
 }
@@ -285,12 +328,16 @@ export async function parseObjStm(bytes: Uint8Array, objNum: number): Promise<Ma
 	if (!streamKw) return null;
 	const streamStart = dictEnd + streamKw[0].length;
 	const declaredLen = numOf(dict, "Length");
-	let streamEnd = declaredLen !== null ? streamStart + declaredLen : -1;
-	if (streamEnd < 0 || streamEnd > bytes.length) {
+	let streamEnd: number;
+	if (declaredLen !== null) {
+		streamEnd = streamStart + declaredLen;
+		if (streamEnd > bytes.length) return null;
+	} else {
 		const endIdx = latin1(bytes.subarray(streamStart)).indexOf("endstream");
 		if (endIdx < 0) return null;
 		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
 	}
+	if (/\/DecodeParms\s*(?:\[\s*)?\d+\s+\d+\s+R\b/.test(dict)) return null;
 	if ((numOf(dict, "Predictor") ?? 1) !== 1) return null;
 	let raw = bytes.subarray(streamStart, streamEnd);
 	if (SINGLE_FLATE.test(dict)) {
@@ -473,7 +520,8 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 				if (skip < n) {
 					next = n > 1 || isPages ? kids[i]! : null;
 					if (next === null) return wanted;
-					nodeText = t;
+					// Do NOT cache `t` into `nodeText` here: `readMany` may return only a 4 KiB prefix
+					// that truncates a large `/Kids [...]` array; the next depth re-reads with `NODE_BYTES`.
 					break;
 				}
 				skip -= n;
