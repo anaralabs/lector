@@ -30,7 +30,7 @@ import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHi
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
 import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { findStartxref, mergeXref, pagePathObjects, parseXrefAsync } from "./xref";
+import { findStartxref, mergeXref, pagePathObjects, parseXrefAsync, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -580,21 +580,27 @@ async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: nu
 	let xref = await readXrefAt(startxref, true);
 	if (!xref) return;
 	// Follow hybrid /XRefStm (same-revision) and up to 3 /Prev incremental xref hops if needed.
+	// Merge each revision's /XRefStm into that revision (hybrid=true) before merging into newer
+	// tables (hybrid=false) so an older /XRefStm cannot resurrect an object freed in a newer update.
 	let hops = 0;
-	const queue: { at: number; hybrid: boolean }[] = [];
-	if (xref.xrefStm !== undefined) queue.push({ at: xref.xrefStm, hybrid: true });
-	if (xref.prev !== undefined) queue.push({ at: xref.prev, hybrid: false });
 	const seen = new Set<number>([startxref]);
-	while (queue.length > 0 && hops < 3) {
-		const { at: nextAt, hybrid } = queue.shift()!;
-		if (seen.has(nextAt)) continue;
-		seen.add(nextAt);
+	const attachHybrid = async (rev: ParsedXref): Promise<ParsedXref> => {
+		if (rev.xrefStm === undefined || seen.has(rev.xrefStm) || hops >= 3) return rev;
+		seen.add(rev.xrefStm);
 		hops++;
-		const older = await readXrefAt(nextAt, false);
-		if (!older) continue;
-		xref = mergeXref(xref, older, hybrid);
-		if (older.xrefStm !== undefined && !seen.has(older.xrefStm)) queue.unshift({ at: older.xrefStm, hybrid: true });
-		if (older.prev !== undefined && !seen.has(older.prev)) queue.push({ at: older.prev, hybrid: false });
+		const stm = await readXrefAt(rev.xrefStm, false);
+		return stm ? mergeXref(rev, stm, true) : rev;
+	};
+	xref = await attachHybrid(xref);
+	let prevAt = xref.prev;
+	while (prevAt !== undefined && !seen.has(prevAt) && hops < 3) {
+		seen.add(prevAt);
+		hops++;
+		let older = await readXrefAt(prevAt, false);
+		if (!older) break;
+		older = await attachHybrid(older);
+		xref = mergeXref(xref, older, false);
+		prevAt = older.prev;
 	}
 	const objStmNums = new Set<number>();
 	const objStmOffsets = new Set<number>();
