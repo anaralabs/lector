@@ -51,7 +51,7 @@
 		"typecheck": "tsc --noEmit",
 		"test:types": "tsc --noEmit",
 		"test:package": "node scripts/check-package.mjs",
-		"test:unit": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+		"test:unit": "node --experimental-strip-types --no-warnings --test test/*.test.ts bench/corpus/corpus.test.mjs",
 		"test:workers": "node test/workers.browser.mjs",
 		"test:context-loss": "node test/context-loss.browser.mjs",
 		"bench": "node bench/frames.mjs",
