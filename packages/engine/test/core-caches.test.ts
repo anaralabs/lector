@@ -323,13 +323,25 @@ test("search flushes confirmed cross-page hits before awaiting an unloaded later
 				}
 			}
 		};
-		// Deliver pages 0 and 1 (creating a cross-page "red fox" hit spanning p0->p1) while holding page 2.
+		// Stage page 0 FIRST while holding page 1+ so the preview flush sets sentTotal = 1.
+		for (let i = 0; i < 6; i++) {
+			pump(0);
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		const p0Progress = events.filter((e) => e.type === "search-progress") as Extract<CoreEvent, { type: "search-progress" }>[];
+		assert.ok(p0Progress.length >= 1, "emitted page-0 preview while page 1 is held");
+		assert.equal(p0Progress.at(-1)!.results.exactMatches.length, 1, "page-0 preview sent 1 local hit before page 1 arrived");
+
+		// Now release ONLY page 1 (producing the p0->p1 cross-page hit) while page 2 stays held.
+		for (const m of held.splice(0)) {
+			if (m.page === 1) replyText(m);
+			else held.push(m);
+		}
 		for (let i = 0; i < 6; i++) {
 			pump(1);
 			await new Promise((r) => setTimeout(r, 0));
 		}
 		const progress = events.filter((e) => e.type === "search-progress") as Extract<CoreEvent, { type: "search-progress" }>[];
-		assert.ok(progress.length >= 1, "emitted search progress before page 2 arrived");
 		assert.equal(progress.at(-1)!.results.exactMatches.length, 2, "both page-0 local and p0->p1 cross-page hit flushed while page 2 is held");
 
 		// Unblock page 2 to finish cleanly.
