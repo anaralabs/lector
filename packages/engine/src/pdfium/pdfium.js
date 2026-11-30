@@ -5473,12 +5473,32 @@ async function createWrappedModule(pdfium) {
     const module = {
         pdfium,
     };
+    const raw = pdfium.wasmExports;
     for (const key in functions) {
         const ident = key;
         const args = functions[ident][0];
         const ret = functions[ident][1];
-        // @ts-ignore
-        module[ident] = pdfium.cwrap(key, ret, args);
+        const fn = raw && raw[key];
+        const allNum = fn && args.every((a) => a === "number");
+        if (allNum && (ret === "number" || ret === null)) {
+            // @ts-ignore
+            module[ident] = fn;
+        } else if (allNum && ret === "boolean") {
+            // @ts-ignore
+            module[ident] =
+                args.length === 0 ? () => !!fn()
+                : args.length === 1 ? (a) => !!fn(a)
+                : args.length === 2 ? (a, b) => !!fn(a, b)
+                : args.length === 3 ? (a, b, c) => !!fn(a, b, c)
+                : args.length === 4 ? (a, b, c, d) => !!fn(a, b, c, d)
+                : args.length === 5 ? (a, b, c, d, e) => !!fn(a, b, c, d, e)
+                : args.length === 6 ? (a, b, c, d, e, f) => !!fn(a, b, c, d, e, f)
+                : args.length === 7 ? (a, b, c, d, e, f, g) => !!fn(a, b, c, d, e, f, g)
+                : (...xs) => !!fn(...xs);
+        } else {
+            // @ts-ignore
+            module[ident] = pdfium.cwrap(key, ret, args);
+        }
     }
     return module;
 }

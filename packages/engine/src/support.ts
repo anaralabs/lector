@@ -94,25 +94,30 @@ export function getEngineSupport(): EngineSupport {
 	if (cached) return cached;
 	const missing: EngineFeature[] = [];
 	const hasDom = typeof document !== "undefined";
-	const gl = hasDom && typeof WebGL2RenderingContext !== "undefined" ? probeWebgl2(document.createElement("canvas")) : { ok: false, renderer: null };
-	const has2d = hasDom && canvas2d(document.createElement("canvas"));
-	if (!gl.ok && !has2d) missing.push("canvas2d");
 	const pdfium = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function" ? "wasm" : "js";
 	if (typeof Worker === "undefined") missing.push("workers");
 	if (typeof MessageChannel === "undefined") missing.push("message-channel");
 	if (typeof ResizeObserver === "undefined") missing.push("resize-observer");
 	if (typeof PointerEvent === "undefined") missing.push("pointer-events");
-	const { compositor, softwareGL } = classifyCompositor(gl.ok, gl.renderer);
 	// Safari 16.4-16.x has OffscreenCanvas and transferControlToOffscreen but
 	// no WebGL on it, so probe the context rather than the constructor.
+	// Probing OffscreenCanvas WebGL2 first avoids creating a redundant DOM WebGL2
+	// context (and two 2D contexts) on the ~98% of browsers that support it.
 	const transferable =
+		hasDom &&
 		missing.length === 0 &&
 		typeof OffscreenCanvas !== "undefined" &&
 		typeof HTMLCanvasElement !== "undefined" &&
 		typeof HTMLCanvasElement.prototype.transferControlToOffscreen === "function";
+	const hasGlCtor = typeof WebGL2RenderingContext !== "undefined";
+	const offGl = transferable && hasGlCtor ? probeWebgl2(new OffscreenCanvas(1, 1)) : { ok: false, renderer: null };
+	const gl = offGl.ok ? offGl : hasDom && hasGlCtor ? probeWebgl2(document.createElement("canvas")) : { ok: false, renderer: null };
+	const has2d = gl.ok ? true : hasDom && canvas2d(document.createElement("canvas"));
+	if (!gl.ok && !has2d) missing.push("canvas2d");
+	const { compositor, softwareGL } = classifyCompositor(gl.ok, gl.renderer);
 	const offscreenBy = {
-		webgl2: transferable && gl.ok && probeWebgl2(new OffscreenCanvas(1, 1)).ok,
-		canvas2d: transferable && canvas2d(new OffscreenCanvas(1, 1)),
+		webgl2: transferable && missing.length === 0 && offGl.ok,
+		canvas2d: transferable && missing.length === 0 && canvas2d(new OffscreenCanvas(1, 1)),
 	};
 	cached = { supported: missing.length === 0, missing, compositor, webgl2: gl.ok, renderer: gl.renderer, softwareGL, offscreen: offscreenBy[compositor], offscreenBy, moduleWorkers: moduleWorkers(), pdfium };
 	return cached;

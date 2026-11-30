@@ -73,24 +73,59 @@ function foldChar(ch: string, matchDiacritics: boolean, prevBase: string): strin
  */
 export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): Haystack {
 	const matchDiacritics = options.matchDiacritics !== false;
-	let text = "";
+	const ignoreHyphenation = !!options.ignoreHyphenation;
+	const n = codes.length;
+	const outCodes: number[] = [];
 	const map: number[] = [];
 	let space = false;
 	let prevBase = "";
-	const n = codes.length;
 	for (let i = 0; i < n; i++) {
 		const c = codes[i]!;
-		const ch = String.fromCodePoint(c || 0x20);
+		// Fast ASCII path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase() for >95% of PDF chars.
+		if (c < 0x80) {
+			if (c === 0x02) continue; // PDFium line-end hyphen marker
+			if (c === 0 || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x0c || c === 0x0b) {
+				if (!space && outCodes.length > 0) {
+					outCodes.push(0x20);
+					map.push(i);
+				}
+				space = true;
+				continue;
+			}
+			if (ignoreHyphenation && c === 0x2d) {
+				let j = i + 1;
+				let br = false;
+				while (j < n) {
+					const cj = codes[j]!;
+					if (cj === 0x0a || cj === 0x0d) br = true;
+					else if (cj !== 0 && cj !== 0x20 && cj !== 0x09 && cj !== 0x0c && cj !== 0x0b && !(cj >= 0x80 && SPACE.test(String.fromCodePoint(cj)))) break;
+					j++;
+				}
+				if (br && j < n) {
+					const next = codes[j]!;
+					if ((next >= 0x61 && next <= 0x7a) || (next >= 0x80 && LOWER.test(String.fromCodePoint(next)))) {
+						i = j - 1;
+						continue;
+					}
+				}
+			}
+			const mapped = c === 0x60 ? 0x27 : c >= 0x41 && c <= 0x5a ? c + 32 : c;
+			prevBase = String.fromCharCode(c);
+			space = false;
+			outCodes.push(mapped);
+			map.push(i);
+			continue;
+		}
+		const ch = String.fromCodePoint(c);
 		if (SPACE.test(ch)) {
-			if (!space && text.length > 0) {
-				text += " ";
+			if (!space && outCodes.length > 0) {
+				outCodes.push(0x20);
 				map.push(i);
 			}
 			space = true;
 			continue;
 		}
-		if (options.ignoreHyphenation && (c === 0x2d || c === 0x2010)) {
-			// A hyphen, then whitespace containing a line break, then a lower-case letter.
+		if (ignoreHyphenation && c === 0x2010) {
 			let j = i + 1;
 			let br = false;
 			while (j < n && SPACE.test(String.fromCodePoint(codes[j]! || 0x20))) {
@@ -106,8 +141,15 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 		if (!MARK.test(ch)) prevBase = ch;
 		if (!folded) continue;
 		space = false;
-		text += folded;
-		for (let k = 0; k < folded.length; k++) map.push(i);
+		for (let k = 0; k < folded.length; k++) {
+			outCodes.push(folded.charCodeAt(k));
+			map.push(i);
+		}
+	}
+	// Chunked String.fromCharCode avoids call-stack limits on very dense pages.
+	let text = "";
+	for (let i = 0; i < outCodes.length; i += 8192) {
+		text += String.fromCharCode(...outCodes.slice(i, i + 8192));
 	}
 	return { text, map: Int32Array.from(map) };
 }

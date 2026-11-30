@@ -54,7 +54,25 @@ export class TextLayer {
 	}
 
 	setLayout(layout: Rect[]) {
+		const prevLen = this.layout.length;
 		this.layout = layout;
+		// Incremental range layout updates shift page positions without invalidating already-built page spans.
+		if (prevLen === layout.length && prevLen > 0) {
+			for (const [p, el] of this.shown) {
+				const r = layout[p];
+				if (!r) {
+					el.remove();
+					this.shown.delete(p);
+					continue;
+				}
+				el.style.left = `${r.x}px`;
+				el.style.top = `${r.y}px`;
+				el.style.width = `${r.w}px`;
+				el.style.height = `${r.h}px`;
+			}
+			this.update();
+			return;
+		}
 		for (const el of this.shown.values()) el.remove();
 		this.shown.clear();
 		this.cache.clear();

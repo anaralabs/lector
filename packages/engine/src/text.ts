@@ -67,6 +67,20 @@ export class PageText {
 		return this.codes.length;
 	}
 
+	/** Estimated JS heap bytes held by this page's text arrays, lines and derived caches. */
+	byteSize(): number {
+		let bytes = this.codes.byteLength + this.boxes.byteLength + this.lines.length * 64;
+		for (const h of this.haystacks.values()) bytes += h.text.length * 2 + h.map.byteLength;
+		if (this.layoutCache) bytes += this.lines.length * 96 + this.codes.length * 4;
+		return bytes;
+	}
+
+	/** Drops rebuildable derived caches (search haystacks and column layout) to shed memory. */
+	trimDerived() {
+		this.haystacks.clear();
+		this.layoutCache = null;
+	}
+
 	private hasBox(i: number) {
 		const b = this.boxes;
 		return b[i * 4 + 2]! > b[i * 4]! || b[i * 4 + 3]! > b[i * 4 + 1]!;

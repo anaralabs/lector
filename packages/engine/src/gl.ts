@@ -71,6 +71,8 @@ export interface Compositor {
 	/** gamma is baked in by backends that cannot apply it per draw */
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, gamma: number, baked?: boolean): unknown;
 	free(tex: unknown, w: number, h: number): void;
+	/** release any pooled GPU resources (e.g. when the tab is hidden) */
+	trim?(): void;
 	/** 2D: touch a bitmap as it arrives, so its first draw in a frame is a plain blit */
 	warm?(pixels: ImageBitmap): void;
 	begin(clear: [number, number, number]): void;
@@ -98,6 +100,7 @@ interface Programs {
 	solid: { prog: WebGLProgram; rect: WebGLUniformLocation; uv: WebGLUniformLocation; view: WebGLUniformLocation; color: WebGLUniformLocation; round: WebGLUniformLocation };
 	vao: WebGLVertexArrayObject;
 	vbo: WebGLBuffer;
+	sampler: WebGLSampler | null;
 }
 
 const infoLog = (log: string | null) => (log?.trim() ? `: ${log.trim()}` : "");
@@ -111,6 +114,10 @@ export class GLCompositor implements Compositor {
 	private tone: Tone | null = null;
 	private w = 1;
 	private h = 1;
+	/** recycled 512x512 immutable GPU textures to avoid createTexture/texStorage2D churn during scroll & zoom */
+	private tilePool: WebGLTexture[] = [];
+	private static readonly TILE_POOL_MAX = 32;
+	private static readonly TILE_SIZE = 512;
 	textureBytes = 0;
 	/**
 	 * The context is lost (GPU reset, resource pressure): nothing draws until
@@ -154,6 +161,7 @@ export class GLCompositor implements Compositor {
 			"webglcontextrestored",
 			() => {
 				this.textureBytes = 0;
+				this.tilePool = [];
 				this.mode = null;
 				try {
 					this.build();
@@ -183,8 +191,11 @@ export class GLCompositor implements Compositor {
 	/** Programs and the quad buffer (again after a context restore). */
 	private build() {
 		const gl = this.gl;
-		const texProg = this.program(QUAD_VS, TEX_FS);
-		const solidProg = this.program(QUAD_VS, SOLID_FS);
+		// Compile both shader pairs and link both programs before querying status, letting ANGLE/Metal compile in parallel.
+		const [texProg, solidProg] = this.programs([
+			[QUAD_VS, TEX_FS],
+			[QUAD_VS, SOLID_FS],
+		]);
 		const u = (p: WebGLProgram, n: string) => gl.getUniformLocation(p, n)!;
 		this.tex = { prog: texProg, rect: u(texProg, "u_rect"), uv: u(texProg, "u_uv"), view: u(texProg, "u_view"), gamma: u(texProg, "u_gamma"), dark: u(texProg, "u_dark"), paper: u(texProg, "u_paper"), ink: u(texProg, "u_ink") };
 		this.solid = { prog: solidProg, rect: u(solidProg, "u_rect"), uv: u(solidProg, "u_uv"), view: u(solidProg, "u_view"), color: u(solidProg, "u_color"), round: u(solidProg, "u_round") };
@@ -199,7 +210,18 @@ export class GLCompositor implements Compositor {
 			gl.enableVertexAttribArray(loc);
 			gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 		}
-		this.res = { tex: this.tex, solid: this.solid, vao, vbo };
+		let sampler: WebGLSampler | null = null;
+		if (typeof gl.createSampler === "function") {
+			sampler = gl.createSampler();
+			if (sampler) {
+				gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+				gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+				gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+				gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+				gl.bindSampler(0, sampler);
+			}
+		}
+		this.res = { tex: this.tex, solid: this.solid, vao, vbo, sampler };
 	}
 
 	/** Frees programs and buffers and releases the context (textures are the owner's). */
@@ -207,37 +229,56 @@ export class GLCompositor implements Compositor {
 		this.ac.abort();
 		const gl = this.gl;
 		if (!this.lost && !gl.isContextLost()) {
+			for (const tex of this.tilePool) gl.deleteTexture(tex);
 			gl.deleteProgram(this.res.tex.prog);
 			gl.deleteProgram(this.res.solid.prog);
 			gl.deleteVertexArray(this.res.vao);
 			gl.deleteBuffer(this.res.vbo);
+			if (this.res.sampler && typeof gl.deleteSampler === "function") gl.deleteSampler(this.res.sampler);
 			// Browsers cap live contexts per page: give this one back now, not at GC.
 			gl.getExtension("WEBGL_lose_context")?.loseContext();
 		}
+		this.tilePool = [];
 		this.textureBytes = 0;
 	}
 
-	private program(vs: string, fs: string) {
+	private programs(pairs: [string, string][]): WebGLProgram[] {
 		const gl = this.gl;
-		const compile = (type: number, src: string) => {
-			const s = gl.createShader(type)!;
-			gl.shaderSource(s, src);
-			gl.compileShader(s);
-			if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(`lector-engine: shader failed to compile${infoLog(gl.getShaderInfoLog(s))}`);
-			return s;
-		};
-		const p = gl.createProgram()!;
-		const v = compile(gl.VERTEX_SHADER, vs);
-		const f = compile(gl.FRAGMENT_SHADER, fs);
-		gl.attachShader(p, v);
-		gl.attachShader(p, f);
-		gl.bindAttribLocation(p, 0, "a_pos");
-		gl.linkProgram(p);
-		// Flagged for deletion; they go with the program.
-		gl.deleteShader(v);
-		gl.deleteShader(f);
-		if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`lector-engine: shader program failed to link${infoLog(gl.getProgramInfoLog(p))}`);
-		return p;
+		const built = pairs.map(([vs, fs]) => {
+			const v = gl.createShader(gl.VERTEX_SHADER)!;
+			gl.shaderSource(v, vs);
+			gl.compileShader(v);
+			const f = gl.createShader(gl.FRAGMENT_SHADER)!;
+			gl.shaderSource(f, fs);
+			gl.compileShader(f);
+			const p = gl.createProgram()!;
+			gl.attachShader(p, v);
+			gl.attachShader(p, f);
+			gl.bindAttribLocation(p, 0, "a_pos");
+			gl.linkProgram(p);
+			return { p, v, f };
+		});
+		for (const { p, v, f } of built) {
+			if (!gl.isContextLost()) {
+				for (const s of [v, f]) {
+					if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+						const log = infoLog(gl.getShaderInfoLog(s));
+						gl.deleteShader(v);
+						gl.deleteShader(f);
+						throw new Error(`lector-engine: shader failed to compile${log}`);
+					}
+				}
+				if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+					const log = infoLog(gl.getProgramInfoLog(p));
+					gl.deleteShader(v);
+					gl.deleteShader(f);
+					throw new Error(`lector-engine: shader program failed to link${log}`);
+				}
+			}
+			gl.deleteShader(v);
+			gl.deleteShader(f);
+		}
+		return built.map((b) => b.p);
 	}
 
 	resize(w: number, h: number) {
@@ -249,23 +290,38 @@ export class GLCompositor implements Compositor {
 
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, _gamma?: number): WebGLTexture | null {
 		const gl = this.gl;
-		const tex = gl.createTexture();
+		const canPool = w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && !this.lost && !gl.isContextLost();
+		const pooled = canPool ? this.tilePool.pop() : undefined;
+		const tex = pooled ?? gl.createTexture();
 		if (!tex) return null; // context lost
 		gl.bindTexture(gl.TEXTURE_2D, tex);
-		gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+		if (!pooled) gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
 		if (pixels instanceof Uint8Array) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 		else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+		if (!pooled && !this.res.sampler) {
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+		}
 		this.textureBytes += w * h * 4;
 		return tex;
 	}
 
 	free(tex: unknown, w: number, h: number) {
-		this.gl.deleteTexture(tex as WebGLTexture);
+		if (w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && this.tilePool.length < GLCompositor.TILE_POOL_MAX && !this.lost && !this.gl.isContextLost()) {
+			this.tilePool.push(tex as WebGLTexture);
+		} else {
+			this.gl.deleteTexture(tex as WebGLTexture);
+		}
 		this.textureBytes -= w * h * 4;
+	}
+
+	trim() {
+		if (!this.lost && !this.gl.isContextLost()) {
+			for (const tex of this.tilePool) this.gl.deleteTexture(tex);
+		}
+		this.tilePool = [];
 	}
 
 	begin(clear: [number, number, number]) {
@@ -276,7 +332,12 @@ export class GLCompositor implements Compositor {
 		gl.bindVertexArray(this.res.vao);
 	}
 
+	private blendMode: Blend | null = null;
+	private lastGamma = NaN;
+	private lastRound = NaN;
 	private blend(mode: Blend) {
+		if (this.blendMode === mode) return;
+		this.blendMode = mode;
 		const gl = this.gl;
 		if (mode === "none") {
 			gl.disable(gl.BLEND);
@@ -303,6 +364,9 @@ export class GLCompositor implements Compositor {
 				gl.uniform3f(this.tex.paper, t.paper[0], t.paper[1], t.paper[2]);
 				gl.uniform3f(this.tex.ink, t.ink[0], t.ink[1], t.ink[2]);
 			}
+			this.lastGamma = NaN;
+		} else {
+			this.lastRound = NaN;
 		}
 		this.mode = mode;
 	}
@@ -331,13 +395,19 @@ export class GLCompositor implements Compositor {
 	/** Must be called once per frame before drawing (program state is cached). */
 	resetState() {
 		this.mode = null;
+		this.blendMode = null;
+		this.lastGamma = NaN;
+		this.lastRound = NaN;
 	}
 
 	drawTexture(tex: unknown, x: number, y: number, w: number, h: number, gamma: number) {
 		const gl = this.gl;
 		this.use("tex");
 		this.blend("none");
-		gl.uniform1f(this.tex.gamma, gamma);
+		if (gamma !== this.lastGamma) {
+			gl.uniform1f(this.tex.gamma, gamma);
+			this.lastGamma = gamma;
+		}
 		gl.uniform4f(this.tex.rect, x, y, w, h);
 		gl.bindTexture(gl.TEXTURE_2D, tex as WebGLTexture);
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -348,7 +418,10 @@ export class GLCompositor implements Compositor {
 		this.use("solid");
 		this.blend(blend);
 		gl.uniform4f(this.solid.color, color[0], color[1], color[2], color[3]);
-		gl.uniform1f(this.solid.round, 0);
+		if (this.lastRound !== 0) {
+			gl.uniform1f(this.solid.round, 0);
+			this.lastRound = 0;
+		}
 		gl.uniform4f(this.solid.rect, x, y, w, h);
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 	}
@@ -359,8 +432,10 @@ export class GLCompositor implements Compositor {
 		this.use("solid");
 		this.blend("alpha");
 		gl.uniform4f(this.solid.color, color[0], color[1], color[2], color[3]);
-		gl.uniform1f(this.solid.round, r);
-		gl.uniform4f(this.solid.uv, 0, 0, 1, 1);
+		if (this.lastRound !== r) {
+			gl.uniform1f(this.solid.round, r);
+			this.lastRound = r;
+		}
 		gl.uniform4f(this.solid.rect, cx - r, cy - r, r * 2, r * 2);
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 	}

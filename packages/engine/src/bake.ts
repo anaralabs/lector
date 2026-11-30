@@ -2,11 +2,21 @@
 
 export const byte = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
 
+let cachedGamma = NaN;
+let cachedLut: Uint8Array | null = null;
+function gammaLut(gamma: number): Uint8Array {
+	if (gamma === cachedGamma && cachedLut) return cachedLut;
+	const t = new Uint8Array(256);
+	for (let i = 0; i < 256; i++) t[i] = byte((i / 255) ** gamma);
+	cachedGamma = gamma;
+	cachedLut = t;
+	return t;
+}
+
 /** Gamma, then (with a tone) the shader's dark curve, in place; boxes (tile pixels, x0 y0 x1 y1) keep their colours. */
 export function bakePixels(d: Uint8Array | Uint8ClampedArray, w: number, h: number, gamma: number, tone: readonly number[] | null, boxes: readonly number[] = []) {
 	if (gamma !== 1) {
-		const t = new Uint8Array(256);
-		for (let i = 0; i < 256; i++) t[i] = byte((i / 255) ** gamma);
+		const t = gammaLut(gamma);
 		for (let i = 0; i < d.length; i += 4) {
 			d[i] = t[d[i]!]!;
 			d[i + 1] = t[d[i + 1]!]!;

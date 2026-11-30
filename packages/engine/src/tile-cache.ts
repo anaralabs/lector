@@ -74,9 +74,11 @@ export class TileCache {
 	/** `page|scale|w|h` of every bitmap stored for this document */
 	private keys = new Set<string>();
 	private writing = new Set<string>();
-	private queue: { id: string; page: number; pixels: Uint8Array | ImageBitmap; w: number; h: number }[] = [];
+	private queue: { id: string; page: number; pixels: Uint8Array | ImageBitmap; w: number; h: number; ownBitmap?: boolean }[] = [];
 	private busy = false;
 	private off = false;
+	/** estimated total bytes across all documents in IDB (-1 until scanned once); avoids full-store cursor scan on every write */
+	private estimatedTotalBytes = -1;
 	readonly ready: Promise<void>;
 
 	private doc: string;
@@ -99,11 +101,21 @@ export class TileCache {
 		this.db = db;
 	}
 
+	private releaseJob(job: { pixels: Uint8Array | ImageBitmap; ownBitmap?: boolean }) {
+		if (job.ownBitmap && typeof ImageBitmap !== "undefined" && job.pixels instanceof ImageBitmap) job.pixels.close();
+	}
+
 	private disable() {
 		this.off = true;
 		this.db = null;
 		this.keys.clear();
+		for (const job of this.queue) this.releaseJob(job);
 		this.queue = [];
+		this.writing.clear();
+	}
+
+	dispose() {
+		this.disable();
 	}
 
 	get enabled() {
@@ -146,13 +158,20 @@ export class TileCache {
 	focus = 0;
 
 	/** Queues a base bitmap for `writeNext` (a few wait; the farthest from `focus` are dropped). `pixels` must not be reused by the caller. */
-	put(page: number, scale: number, pixels: Uint8Array | ImageBitmap, w: number, h: number, variant = "") {
+	put(page: number, scale: number, pixels: Uint8Array | ImageBitmap, w: number, h: number, variant = "", ownBitmap = false) {
 		const key = `${page}|${scale}|${w}|${h}${variant}`;
 		// queued while the database opens too; `disable` drops the queue if it never does
-		if (this.off || this.keys.has(key) || this.writing.has(key)) return;
+		if (this.off || this.keys.has(key) || this.writing.has(key)) {
+			if (ownBitmap && typeof ImageBitmap !== "undefined" && pixels instanceof ImageBitmap) pixels.close();
+			return;
+		}
 		this.writing.add(key);
-		this.queue.push({ id: key, page, pixels, w, h });
-		while (this.queue.length > this.maxQueued) this.writing.delete(this.queue.splice(this.pick(Math.max), 1)[0]!.id);
+		this.queue.push({ id: key, page, pixels, w, h, ownBitmap });
+		while (this.queue.length > this.maxQueued) {
+			const dropped = this.queue.splice(this.pick(Math.max), 1)[0]!;
+			this.writing.delete(dropped.id);
+			this.releaseJob(dropped);
+		}
 	}
 
 	/** Index of the queued bitmap nearest to (Math.min) or farthest from (Math.max) the focus; the first pages count as near (a document without a saved position reopens there). */
@@ -179,6 +198,7 @@ export class TileCache {
 			// Quota or storage failure: stop caching rather than retrying every page.
 			if ((err as Error)?.name !== "EncodingError") this.disable();
 		} finally {
+			this.releaseJob(job);
 			this.writing.delete(job.id);
 			this.busy = false;
 		}
@@ -191,7 +211,8 @@ export class TileCache {
 		tx.objectStore(STORE).put({ doc: this.doc, blob, w, h, size: blob.size, at: Date.now() } satisfies Entry, `${this.doc}|${key}`);
 		await done(tx);
 		this.keys.add(key);
-		await this.evict(db);
+		if (this.estimatedTotalBytes >= 0) this.estimatedTotalBytes += blob.size;
+		if (this.estimatedTotalBytes < 0 || this.estimatedTotalBytes > this.budgetBytes) await this.evict(db);
 	}
 
 	/** Deletes the least recently used bitmaps (any document) until the store fits 85% of the budget. */
@@ -211,7 +232,10 @@ export class TileCache {
 				return;
 			}
 			// Still inside the request callback, so the transaction is active for the deletes.
-			if (total <= this.budgetBytes) return;
+			if (total <= this.budgetBytes) {
+				this.estimatedTotalBytes = total;
+				return;
+			}
 			const prefix = `${this.doc}|`;
 			for (const row of rows) {
 				if (total <= this.budgetBytes * 0.85) break;
@@ -220,6 +244,7 @@ export class TileCache {
 				const k = String(row.key);
 				if (k.startsWith(prefix)) this.keys.delete(k.slice(prefix.length));
 			}
+			this.estimatedTotalBytes = total;
 		};
 		return done(tx);
 	}
