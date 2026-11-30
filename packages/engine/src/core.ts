@@ -615,7 +615,7 @@ export class ViewerCore {
 
 	private texts = new Map<number, PageText>();
 	/** page ranges currently being loaded for selection, pinned against text LRU eviction */
-	private pinnedTextRanges = new Set<[number, number]>();
+	private pinnedTextRanges = new Set<{ gen: number; lo: number; hi: number }>();
 	/** page -> priority of its queued text job */
 	private textPending = new Map<number, number>();
 	/** raster image boxes per page (l, t, r, b in points), kept in original colours in dark mode */
@@ -903,7 +903,7 @@ export class ViewerCore {
 			}
 			return;
 		}
-		if (eager && !this.cache && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page < this.pages.length && !this.estimated[eager.page]) {
+		if (eager && !this.cache && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page >= 0 && eager.page < this.pages.length && !this.estimated[eager.page]) {
 			const key = this.tileKey(eager.page, eager.scale, 0, 0);
 			if (!this.tiles.has(key)) {
 				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: true, lastUsed: 0, lastWanted: this.frameId };
@@ -1884,7 +1884,7 @@ export class ViewerCore {
 			return;
 		}
 		const last = this.pages.length - 1;
-		const pin: [number, number] = [0, last];
+		const pin = { gen, lo: 0, hi: last };
 		this.pinnedTextRanges.add(pin);
 		try {
 			const texts = await Promise.all(this.pages.map((_, i) => this.loadText(i)));
@@ -2166,7 +2166,7 @@ export class ViewerCore {
 		if (!q) return result(true);
 		const AHEAD = 6;
 		let lastProgress = performance.now();
-		let emittedHits = false;
+		let sentTotal = 0;
 		let slice = performance.now();
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
@@ -2180,13 +2180,6 @@ export class ViewerCore {
 			let combined = hay.text;
 			let sep = 0;
 			let next: { text: PageText; map: Int32Array } | null = null;
-			if (nextPage >= 0 && q.length > 1) {
-				const nt = await this.loadText(nextPage);
-				const nh = nt.haystack(fold);
-				sep = hay.text.endsWith(" ") || !hay.text ? 0 : 1;
-				combined = hay.text + (sep ? " " : "") + nh.text.slice(0, q.length * 2);
-				next = { text: nt, map: nh.map };
-			}
 			const toHit = (m: RawMatch): SearchHit | null => {
 				const pageLen = hay.text.length;
 				if (!pageLen) return null;
@@ -2219,6 +2212,54 @@ export class ViewerCore {
 					parts,
 				};
 			};
+			if (nextPage >= 0 && q.length > 1) {
+				// Emit complete page-local matches before awaiting an unloaded next page so early/trailing hits aren't delayed behind slow range/scan loads.
+				if (onProgress && !this.texts.has(nextPage) && hay.text.length > 0) {
+					const local = matchPage(hay.text, hay.text.length, q, maxDistance, distance);
+					if (local.exact.length || local.fuzzy.length) {
+						const pExact: SearchHit[] = [];
+						let lastS = "";
+						for (const m of local.exact) {
+							const hit = toHit(m);
+							if (!hit) continue;
+							const sp = `${hit.index}:${hit.length}`;
+							if (sp === lastS) continue;
+							lastS = sp;
+							if (pExact.length < limit) pExact.push(hit);
+						}
+						const pFuzzy: SearchHit[] = [];
+						for (const m of local.fuzzy) {
+							const hit = toHit(m);
+							if (hit) insertRanked(pFuzzy, hit, limit);
+						}
+						const pTotal = pExact.length + pFuzzy.length;
+						const totalNow = exactCount + fuzzyCount + pTotal;
+						if (pTotal > 0 && totalNow > sentTotal) {
+							const previewExact = [...exact, ...pExact];
+							const previewFuzzy = [...fuzzyHits];
+							for (const h of pFuzzy) insertRanked(previewFuzzy, h, limit);
+							const { exactLimit, fuzzyLimit } = distance
+								? splitLimit(exactCount + pExact.length, fuzzyCount + pFuzzy.length, limit)
+								: { exactLimit: limit, fuzzyLimit: 0 };
+							sentTotal = totalNow;
+							lastProgress = performance.now();
+							onProgress({
+								exactMatches: previewExact.slice(0, exactLimit),
+								fuzzyMatches: previewFuzzy.slice(0, fuzzyLimit),
+								hasMoreResults: totalNow > limit,
+								pagesSearched: i,
+								pageCount: pages.length,
+								done: false,
+							});
+						}
+					}
+				}
+				const nt = await this.loadText(nextPage);
+				const nh = nt.haystack(fold);
+				sep = hay.text.endsWith(" ") || !hay.text ? 0 : 1;
+				combined = hay.text + (sep ? " " : "") + nh.text.slice(0, q.length * 2);
+				next = { text: nt, map: nh.map };
+			}
 			const found = matchPage(combined, hay.text.length, q, maxDistance, distance);
 			let lastSpan = "";
 			for (const m of found.exact) {
@@ -2245,10 +2286,12 @@ export class ViewerCore {
 				break;
 			}
 			const now = performance.now();
-			const firstHits = !emittedHits && (exactCount > 0 || fuzzyCount > 0);
-			if (onProgress && (firstHits || now - lastProgress >= 60)) {
+			const totalHits = exactCount + fuzzyCount;
+			const hasNewHits = totalHits > sentTotal;
+			const nextUnloaded = i + 1 < pages.length && !this.texts.has(pages[i + 1]!);
+			if (onProgress && ((hasNewHits && (sentTotal === 0 || nextUnloaded)) || now - lastProgress >= 60)) {
 				lastProgress = now;
-				if (exactCount > 0 || fuzzyCount > 0) emittedHits = true;
+				sentTotal = totalHits;
 				onProgress(result(false));
 			}
 			// Yield frequently while animating so 120Hz scroll/zoom never drops frames during search.
@@ -2468,7 +2511,7 @@ export class ViewerCore {
 		const s0 = Math.max(0, Math.min(last, s.page));
 		const e0 = Math.max(0, Math.min(last, e.page));
 		const gen = ++this.selGen;
-		const pin: [number, number] = [s0, e0];
+		const pin = { gen, lo: s0, hi: e0 };
 		this.pinnedTextRanges.add(pin);
 		try {
 			const texts = await Promise.all(Array.from({ length: e0 - s0 + 1 }, (_, i) => this.loadText(s0 + i)));
@@ -2551,6 +2594,7 @@ export class ViewerCore {
 		this.touchSelect = false;
 		this.handles = false;
 		this.setRange(null);
+		if (this.pinnedTextRanges.size) this.trimTexts(-1);
 		if (had) this.emitSelection(true);
 	}
 
@@ -2637,11 +2681,13 @@ export class ViewerCore {
 		let total = 0;
 		for (const t of this.texts.values()) total += t.byteSize();
 		if (total <= budget) return;
-		const cur = this.canAim() ? this.currentPage() : keepPage;
+		const canAim = this.canAim();
+		const cur = canAim ? this.currentPage() : keepPage;
+		const visible = canAim ? new Set(this.pagesIn(this.viewRect())) : null;
 		const pinned = (p: number) => {
-			if (p === keepPage || Math.abs(p - cur) <= 2) return true;
+			if (p === keepPage || Math.abs(p - cur) <= 2 || visible?.has(p)) return true;
 			if (this.selRange && p >= this.selRange[0].page && p <= this.selRange[1].page) return true;
-			for (const [lo, hi] of this.pinnedTextRanges) if (p >= lo && p <= hi) return true;
+			for (const r of this.pinnedTextRanges) if (r.gen === this.selGen && p >= r.lo && p <= r.hi) return true;
 			return false;
 		};
 		// Pass 1: drop derived search haystacks and layout caches on offscreen pages.

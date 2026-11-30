@@ -79,9 +79,10 @@ function makeCore(pageCount: number, options: Record<string, unknown> = {}) {
 		sizes: Array.from({ length: pageCount }, (_, i) => [i, 612, 792] as [number, number, number]),
 		info: { pageCount, encrypted: false, hasForm: false },
 	});
-	const ask = (id: number, request: Record<string, unknown>) =>
+	const ask = (id: number, request: Record<string, unknown>, timeoutMs = 2000) =>
 		new Promise<unknown>((resolve, reject) => {
 			const origLen = events.length;
+			const deadline = Date.now() + timeoutMs;
 			core.command({ type: "request", id, request } as never);
 			const check = () => {
 				for (let i = origLen; i < events.length; i++) {
@@ -92,6 +93,10 @@ function makeCore(pageCount: number, options: Record<string, unknown> = {}) {
 						else resolve(e.result);
 						return;
 					}
+				}
+				if (Date.now() > deadline) {
+					reject(new Error(`request ${id} timed out after ${timeoutMs}ms`));
+					return;
 				}
 				setTimeout(check, 0);
 			};
@@ -208,60 +213,128 @@ test("loadCached miss on a detached tile never puts it in placeholders or delete
 	core.dispose();
 });
 
-test("search emits first progress immediately upon finding hits on page 0 even before slow page 2 arrives", async () => {
+test("search emits page-0 hits immediately even while page 1 is still loading, and flushes trailing hits before slow page 2", async () => {
 	const { port, events, core, ask } = makeCore(4);
-	const encode = (s: string) => new Uint32Array([...s].map((c) => c.codePointAt(0)!));
-	const searchPromise = ask(500, { type: "search-results", query: "hello", progress: true });
+	try {
+		const encode = (s: string) => new Uint32Array([...s].map((c) => c.codePointAt(0)!));
+		const searchPromise = ask(500, { type: "search-results", query: "hello", progress: true });
 
-	// Deliver page 0 and page 1 immediately (page 0 has match "hello"), hold page 2.
-	const held: Extract<ToRaster, { t: "text" }>[] = [];
-	const pumpOnce = () => {
-		while (port.sent.length) {
-			const msg = port.sent.shift()!;
-			if (msg.t === "text") {
-				if (msg.page <= 1) {
-					const s = msg.page === 0 ? "hello world" : "second page";
-					port.reply({
-						t: "text",
-						id: msg.id,
-						page: msg.page,
-						codes: encode(s),
-						boxes: new Float32Array(s.length * 4),
-						links: [],
-						images: new Float32Array(0),
-						scans: 0,
-						size: { w: 612, h: 792 },
-						widgets: [],
-						ms: 1,
-						heap: 0,
-					});
-				} else {
-					held.push(msg);
+		// Deliver ONLY page 0 immediately (with match "hello") and hold page 1+.
+		const held: Extract<ToRaster, { t: "text" }>[] = [];
+		const pumpOnce = (allowUpTo: number) => {
+			while (port.sent.length) {
+				const msg = port.sent.shift()!;
+				if (msg.t === "text") {
+					if (msg.page <= allowUpTo) {
+						const s = msg.page === 0 ? "hello world" : msg.page === 1 ? "hello again" : "other page";
+						port.reply({
+							t: "text",
+							id: msg.id,
+							page: msg.page,
+							codes: encode(s),
+							boxes: new Float32Array(s.length * 4),
+							links: [],
+							images: new Float32Array(0),
+							scans: 0,
+							size: { w: 612, h: 792 },
+							widgets: [],
+							ms: 1,
+							heap: 0,
+						});
+					} else {
+						held.push(msg);
+					}
+				} else if (msg.t === "tile") {
+					port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
 				}
-			} else if (msg.t === "tile") {
-				port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
 			}
+		};
+		for (let i = 0; i < 5; i++) {
+			pumpOnce(0);
+			await new Promise((r) => setTimeout(r, 0));
 		}
-	};
-	for (let i = 0; i < 5; i++) {
-		pumpOnce();
-		await new Promise((r) => setTimeout(r, 0));
-	}
-	const progressEvents = events.filter((e) => e.type === "search-progress");
-	assert.ok(progressEvents.length >= 1, "first hits emitted immediately without waiting 60ms or for page 2");
-	assert.equal((progressEvents[0] as Extract<CoreEvent, { type: "search-progress" }>).results.exactMatches.length, 1);
+		const p0Progress = events.filter((e) => e.type === "search-progress");
+		assert.ok(p0Progress.length >= 1, "page 0 hits emitted immediately even while page 1 is held");
+		assert.equal((p0Progress.at(-1) as Extract<CoreEvent, { type: "search-progress" }>).results.exactMatches.length, 1);
 
-	// Now unblock remaining pages so the search finishes cleanly.
-	for (let i = 0; i < 10; i++) {
-		pumpOnce();
-		while (held.length) {
-			const msg = held.shift()!;
-			port.reply({ t: "text", id: msg.id, page: msg.page, codes: encode("other"), boxes: new Float32Array(20), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+		// Release page 1 (which also has a hit) while page 2 is still held -> trailing hits flush immediately before waiting on page 2.
+		for (let i = 0; i < 5; i++) {
+			pumpOnce(1);
+			for (let k = held.length - 1; k >= 0; k--) {
+				const msg = held[k]!;
+				if (msg.page === 1) {
+					held.splice(k, 1);
+					const s = "hello again";
+					port.reply({ t: "text", id: msg.id, page: 1, codes: encode(s), boxes: new Float32Array(s.length * 4), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+				}
+			}
+			await new Promise((r) => setTimeout(r, 0));
 		}
-		await new Promise((r) => setTimeout(r, 0));
+		const p1Progress = events.filter((e) => e.type === "search-progress");
+		assert.equal((p1Progress.at(-1) as Extract<CoreEvent, { type: "search-progress" }>).results.exactMatches.length, 2, "trailing hit on page 1 flushed before awaiting slow page 2");
+
+		// Unblock remaining pages so search finishes cleanly.
+		for (let i = 0; i < 10; i++) {
+			pumpOnce(99);
+			while (held.length) {
+				const msg = held.shift()!;
+				port.reply({ t: "text", id: msg.id, page: msg.page, codes: encode("other"), boxes: new Float32Array(20), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+			}
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		await searchPromise;
+	} finally {
+		core.dispose();
 	}
-	await searchPromise;
-	core.dispose();
+});
+
+test("cancelling an in-progress selectAll(document) via clearSelection releases the pin immediately while a page is still pending", async () => {
+	const { port, core } = makeCore(10, { textureBudgetMB: 128 });
+	try {
+		const chars = 100_000;
+		const makeText = (page: number, id: number): FromRaster => ({
+			t: "text",
+			id,
+			page,
+			codes: new Uint32Array(chars).fill(65),
+			boxes: new Float32Array(chars * 4),
+			links: [],
+			images: new Float32Array(0),
+			scans: 0,
+			size: { w: 612, h: 792 },
+			widgets: [],
+			ms: 1,
+			heap: 0,
+		});
+		const internal = core as unknown as {
+			selectAll: (scope: "document") => Promise<void>;
+			texts: Map<number, unknown>;
+			clearSelection: () => void;
+		};
+		const selPromise = internal.selectAll("document");
+		const held: Extract<ToRaster, { t: "text" }>[] = [];
+		// Reply to pages 0..8 (18 MB > 12 MB budget) but hold page 9 so selectAll stays in flight.
+		for (let round = 0; round < 20; round++) {
+			while (port.sent.length) {
+				const msg = port.sent.shift()!;
+				if (msg.t === "text") {
+					if (msg.page < 9) port.reply(makeText(msg.page, msg.id));
+					else held.push(msg);
+				} else if (msg.t === "tile") {
+					port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
+				}
+			}
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		assert.equal(internal.texts.size, 9, "pages 0..8 pinned while selectAll is active");
+		// User hits Escape while page 9 is still pending: pin invalidates immediately and trims cache!
+		internal.clearSelection();
+		assert.ok(internal.texts.size <= 6, `cancelled selectAll should trim immediately, got ${internal.texts.size}`);
+		for (const msg of held) port.reply(makeText(msg.page, msg.id));
+		await selPromise;
+	} finally {
+		core.dispose();
+	}
 });
 
 test("Canvas2D contextRestored frees existing ImageBitmaps and resets textureBytes before re-upload", () => {
