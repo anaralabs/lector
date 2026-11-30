@@ -77,6 +77,12 @@ async function main() {
 		console.error(`Refusing to publish: ${manifestPath} has ${records.length} records (< --min-total ${MIN_TOTAL}).`);
 		process.exit(1);
 	}
+	for (const r of records) {
+		if (typeof r.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.sha256) || r.r2Key !== `pdfs/${r.sha256}.pdf`) {
+			console.error(`Refusing to publish: invalid sha256/r2Key in ${manifestPath}: sha256=${String(r.sha256)} r2Key=${String(r.r2Key)}`);
+			process.exit(1);
+		}
+	}
 
 	const todo = records.filter((r) => !uploaded.has(r.r2Key));
 	console.log(`Uploading to R2 bucket "${BUCKET}": ${todo.length} PDFs remaining (${records.length - todo.length} already uploaded), concurrency=${CONCURRENCY}`);

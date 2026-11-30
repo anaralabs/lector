@@ -238,7 +238,7 @@ async function fillBucket(bucket, candidates, concurrency = CONCURRENCY) {
 			}
 		}
 	};
-	await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, worker));
+	await Promise.all(Array.from({ length: Math.min(concurrency, CONCURRENCY, Math.max(1, candidates.length)) }, worker));
 }
 
 // ------------------------------------------------------------ candidate harvesters
@@ -662,8 +662,11 @@ async function main() {
 		} else if (bucket === "slides-reports") {
 			const extra = await harvestZenodo(["type=presentation&file_type=pdf", "type=publication&subtype=report&file_type=pdf"], 100, { minBytes: 300 * 1024 });
 			await fillBucket(bucket, extra, 10);
-		} else if (bucket === "arxiv-stem" || bucket === "pmc-biomed") {
-			const extra = await harvestZenodo(["type=publication&subtype=article&file_type=pdf"], 100, { minBytes: 100 * 1024 });
+		} else if (bucket === "arxiv-stem") {
+			const extra = await harvestZenodo(["q=physics+OR+mathematics+OR+computer+science&type=publication&subtype=article&file_type=pdf"], 100, { minBytes: 100 * 1024 });
+			await fillBucket(bucket, extra, 10);
+		} else if (bucket === "pmc-biomed") {
+			const extra = await harvestZenodo(["q=biomedical+OR+clinical+OR+genomics+OR+medicine&type=publication&subtype=article&file_type=pdf"], 100, { minBytes: 100 * 1024 });
 			await fillBucket(bucket, extra, 10);
 		}
 	}

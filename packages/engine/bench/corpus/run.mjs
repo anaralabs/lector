@@ -100,7 +100,6 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
   const painted = new Promise((res, rej) => { paintedResolve = res; paintedReject = rej; });
   painted.catch(() => {});
   const t0 = performance.now();
-  const ac = new AbortController();
   let viewer = null;
   let settled = false;
   const pendingViewer = createViewer(el, source, {
@@ -108,7 +107,6 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
     workerUrls,
     rangeLoading: mode === "range",
     dark,
-    signal: ac.signal,
     onEvent: (e) => {
       if (e.type === "error") {
         errors.push({ code: e.code, phase: e.phase, message: e.message });
@@ -165,7 +163,6 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
     };
   } finally {
     settled = true;
-    ac.abort();
     viewer?.destroy();
     el.innerHTML = "";
   }
@@ -265,8 +262,8 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
 					ok: false,
 					fatal: msg,
 				};
-				// Recover from renderer crash / closed target so subsequent PDFs in the split can still run.
-				if (page.isClosed() || /Target crashed|Target closed|Session closed/i.test(msg)) {
+				// Recover from renderer crash, closed target, or timeout (closing the page drops any dangling workers/sockets before waitIdle).
+				if (page.isClosed() || /timeout|Target crashed|Target closed|Target page.*closed|Session closed/i.test(msg)) {
 					await page.close().catch(() => {});
 					page = await openFreshPage();
 				}
@@ -274,8 +271,9 @@ window.__runPdf = async ({ pdfUrl, mode, dark, interact }) => {
 			results.push(row);
 			outStream.write(`${JSON.stringify(row)}\n`);
 			const fp = row.loadTimings?.firstPaintMs?.toFixed?.(0) ?? row.fatal ?? "err";
+			const errCount = (row.errors?.length ?? (row.ok ? 0 : 1)) + (row.pageTextError ? 1 : 0) + (row.searchError ? 1 : 0);
 			console.log(
-				`[${i + 1}/${records.length}] ${mode.padEnd(5)} ${rec.bucket.padEnd(15)} ${rec.sizeBucket.padEnd(7)} ${String(rec.pages).padStart(4)}pg scan=${rec.isScan ? "Y" : "N"} ocr=${rec.hasOcrText ? "Y" : "N"}  fp=${fp}ms  worker=${row.maxWorkerMB ?? "-"}MB  err=${row.errors?.length ?? 1}  pfail=${row.pageFailed?.length ?? 0}`,
+				`[${i + 1}/${records.length}] ${mode.padEnd(5)} ${rec.bucket.padEnd(15)} ${rec.sizeBucket.padEnd(7)} ${String(rec.pages).padStart(4)}pg scan=${rec.isScan ? "Y" : "N"} ocr=${rec.hasOcrText ? "Y" : "N"}  ok=${row.ok ? "Y" : "N"}  fp=${fp}ms  worker=${row.maxWorkerMB ?? "-"}MB  err=${errCount}  pfail=${row.pageFailed?.length ?? 0}`,
 			);
 		}
 	}

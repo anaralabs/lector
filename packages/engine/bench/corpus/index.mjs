@@ -68,7 +68,7 @@ export function inspectRawBytes(filePath, size) {
 		const hasObjStm = /\/Type\s*\/ObjStm\b/.test(tail) || /\/Type\s*\/ObjStm\b/.test(head);
 		const trailerIdx = tail.lastIndexOf("trailer");
 		const trailerSlice = trailerIdx >= 0 ? tail.slice(trailerIdx) : "";
-		const hasPrev = /\/Prev\s+\d+(?!\s+\d+\s+R\b)/.test(trailerSlice) || /\/Prev\s+\d+(?!\s+\d+\s+R\b)/.test(xrefSlice);
+		const hasPrev = /\/Prev\s+\d+\b(?!\s+\d+\s+R\b)/.test(trailerSlice) || /\/Prev\s+\d+\b(?!\s+\d+\s+R\b)/.test(xrefSlice);
 		const truncated = !tail.slice(-2048).includes("%%EOF");
 
 		// Quick codec sniff across head+tail.
