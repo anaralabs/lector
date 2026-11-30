@@ -1,8 +1,9 @@
 // Just enough PDF syntax to find where the page tree's objects live, so the
 // main thread can fetch, in parallel, the dictionaries PDFium will read one by
 // one (one synchronous request each) before it can open a page in the middle.
-// Classic xref tables only; anything else returns null and the workers read
-// on demand. No runtime imports: tests load this file in Node.
+// Supports both classic xref tables and PDF 1.5+ compressed /Type /XRef streams
+// (including FlateDecode + PNG predictors, /Prev chains, and /ObjStm containers).
+// No runtime imports: tests load this file in Node.
 
 const latin1 = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes);
 
@@ -13,12 +14,23 @@ export function findStartxref(tail: Uint8Array): number | null {
 	return m ? Number(m[1]) : null;
 }
 
+export interface ParsedXref {
+	/** uncompressed object number -> byte offset */
+	offsets: Map<number, number>;
+	/** compressed object number -> [objStmNum, indexInObjStm] */
+	compressed?: Map<number, [number, number]>;
+	trailer: string;
+	/** previous xref offset (/Prev) or hybrid xref stream (/XRefStm), if present */
+	prev?: number;
+	xrefStm?: number;
+}
+
 /**
  * Object number -> byte offset from a classic xref table at `at` in `bytes`
  * (which start at file offset `base`), plus its trailer. Null for an xref
  * stream or a table that is not all inside `bytes`.
  */
-export function parseXref(bytes: Uint8Array, base: number, at: number): { offsets: Map<number, number>; trailer: string } | null {
+export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXref | null {
 	if (at < base || at >= base + bytes.length) return null;
 	const text = latin1(bytes.subarray(at - base));
 	if (!text.startsWith("xref")) return null;
@@ -42,7 +54,264 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): { offset
 		}
 	}
 	const trailer = /^\s*trailer\s*(<<[\s\S]*?>>)\s*startxref/.exec(text.slice(pos))?.[1];
-	return trailer ? { offsets, trailer } : null;
+	if (!trailer) return null;
+	const prev = numOf(trailer, "Prev");
+	const xrefStm = numOf(trailer, "XRefStm");
+	return { offsets, trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
+}
+
+function numOf(dict: string, key: string): number | null {
+	const m = new RegExp(`/${key}\\s+(\\d+)(?!\\s+\\d+\\s+R\\b)\\b`).exec(dict);
+	return m ? Number(m[1]) : null;
+}
+
+const SINGLE_FLATE = /\/Filter\s*(?:\/FlateDecode\b|\[\s*\/FlateDecode\s*\])/;
+
+function trimStreamEnd(bytes: Uint8Array, start: number, end: number): number {
+	// Strip the single EOL (\r\n, \n, or \r) that PDF places before `endstream`.
+	if (end > start && bytes[end - 1] === 0x0a) {
+		end--;
+		if (end > start && bytes[end - 1] === 0x0d) end--;
+	} else if (end > start && bytes[end - 1] === 0x0d) {
+		end--;
+	}
+	return end;
+}
+
+function numArrayOf(dict: string, key: string): number[] | null {
+	const m = new RegExp(`/${key}\\s*\\[([^\\]]*)\\]`).exec(dict);
+	if (!m) return null;
+	return [...m[1]!.matchAll(/\d+/g)].map((x) => Number(x[0]));
+}
+
+/** Extracts the balanced `<< ... >>` dictionary starting at or after `from`. */
+function extractDict(text: string, from = 0): { dict: string; end: number } | null {
+	const start = text.indexOf("<<", from);
+	if (start < 0) return null;
+	let depth = 0;
+	for (let i = start; i < text.length - 1; i++) {
+		if (text.charCodeAt(i) === 0x3c && text.charCodeAt(i + 1) === 0x3c) {
+			depth++;
+			i++;
+		} else if (text.charCodeAt(i) === 0x3e && text.charCodeAt(i + 1) === 0x3e) {
+			depth--;
+			i++;
+			if (depth === 0) return { dict: text.slice(start, i + 1), end: i + 1 };
+		}
+	}
+	return null;
+}
+
+async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
+	if (typeof DecompressionStream === "undefined") return null;
+	try {
+		const ds = new DecompressionStream("deflate");
+		const writer = ds.writable.getWriter();
+		const copy = new Uint8Array(data.byteLength);
+		copy.set(data);
+		void writer
+			.write(copy)
+			.then(() => writer.close())
+			.catch(() => {});
+		const reader = ds.readable.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			chunks.push(value);
+			total += value.byteLength;
+			if (total > 16 * 1024 * 1024) {
+				void reader.cancel().catch(() => {});
+				return null;
+			}
+		}
+		const out = new Uint8Array(total);
+		let off = 0;
+		for (const c of chunks) {
+			out.set(c, off);
+			off += c.byteLength;
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
+
+function unfilterPng(raw: Uint8Array, columns: number): Uint8Array | null {
+	const stride = columns + 1;
+	if (columns <= 0 || raw.length < stride) return null;
+	const rows = Math.floor(raw.length / stride);
+	const out = new Uint8Array(rows * columns);
+	for (let r = 0; r < rows; r++) {
+		const filter = raw[r * stride]!;
+		const src = r * stride + 1;
+		const dst = r * columns;
+		const prev = dst - columns;
+		if (filter === 0) {
+			out.set(raw.subarray(src, src + columns), dst);
+		} else if (filter === 1) {
+			for (let c = 0; c < columns; c++) out[dst + c] = (raw[src + c]! + (c > 0 ? out[dst + c - 1]! : 0)) & 0xff;
+		} else if (filter === 2) {
+			for (let c = 0; c < columns; c++) out[dst + c] = (raw[src + c]! + (r > 0 ? out[prev + c]! : 0)) & 0xff;
+		} else if (filter === 3) {
+			for (let c = 0; c < columns; c++) {
+				const a = c > 0 ? out[dst + c - 1]! : 0;
+				const b = r > 0 ? out[prev + c]! : 0;
+				out[dst + c] = (raw[src + c]! + ((a + b) >> 1)) & 0xff;
+			}
+		} else if (filter === 4) {
+			for (let c = 0; c < columns; c++) {
+				const a = c > 0 ? out[dst + c - 1]! : 0;
+				const b = r > 0 ? out[prev + c]! : 0;
+				const u = r > 0 && c > 0 ? out[prev + c - 1]! : 0;
+				const p = a + b - u;
+				const pa = Math.abs(p - a);
+				const pb = Math.abs(p - b);
+				const pc = Math.abs(p - u);
+				const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : u;
+				out[dst + c] = (raw[src + c]! + pr) & 0xff;
+			}
+		} else {
+			return null;
+		}
+	}
+	return out;
+}
+
+function readBigEndian(bytes: Uint8Array, pos: number, width: number): number {
+	let v = 0;
+	for (let i = 0; i < width; i++) v = v * 256 + bytes[pos + i]!;
+	return v;
+}
+
+/**
+ * Parses either a classic xref table or a PDF 1.5+ `/Type /XRef` stream at `at`
+ * within `bytes` (starting at file offset `base`).
+ */
+export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number): Promise<ParsedXref | null> {
+	if (at < base || at >= base + bytes.length) return null;
+	const classic = parseXref(bytes, base, at);
+	if (classic) return classic;
+	const local = at - base;
+	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 4096));
+	const headText = latin1(headSlice);
+	const objHead = /^\s*\d+\s+\d+\s+obj\b/.exec(headText);
+	if (!objHead) return null;
+	const dictRes = extractDict(headText, objHead[0].length);
+	if (!dictRes) return null;
+	const { dict, end: dictEnd } = dictRes;
+	if (!/\/Type\s*\/XRef\b/.test(dict)) return null;
+	const w = numArrayOf(dict, "W");
+	const size = numOf(dict, "Size");
+	if (!w || w.length !== 3 || size === null) return null;
+	const [w0, w1, w2] = w as [number, number, number];
+	const entryWidth = w0 + w1 + w2;
+	if (entryWidth <= 0 || entryWidth > 24) return null;
+	const streamKw = /^\s*stream(\r\n|\n|\r)/.exec(headText.slice(dictEnd));
+	if (!streamKw) return null;
+	const streamStart = local + dictEnd + streamKw[0].length;
+	const declaredLen = numOf(dict, "Length");
+	let streamEnd = declaredLen !== null ? streamStart + declaredLen : -1;
+	if (streamEnd < 0 || streamEnd > bytes.length) {
+		const tailText = latin1(bytes.subarray(streamStart));
+		const endIdx = tailText.indexOf("endstream");
+		if (endIdx < 0) return null;
+		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
+	}
+	let raw = bytes.subarray(streamStart, streamEnd);
+	if (SINGLE_FLATE.test(dict)) {
+		const inflated = await inflateZlib(raw);
+		if (!inflated) return null;
+		raw = inflated;
+	} else if (/\/Filter\b/.test(dict)) {
+		return null;
+	}
+	const predictor = numOf(dict, "Predictor") ?? 1;
+	if (predictor >= 10) {
+		const cols = numOf(dict, "Columns") ?? entryWidth;
+		const unfiltered = unfilterPng(raw, cols);
+		if (!unfiltered) return null;
+		raw = unfiltered;
+	} else if (predictor !== 1) {
+		return null;
+	}
+	const index = numArrayOf(dict, "Index") ?? [0, size];
+	if (index.length < 2 || index.length % 2 !== 0) return null;
+	const offsets = new Map<number, number>();
+	const compressed = new Map<number, [number, number]>();
+	let pos = 0;
+	for (let s = 0; s < index.length; s += 2) {
+		const first = index[s]!;
+		const count = index[s + 1]!;
+		for (let i = 0; i < count; i++) {
+			if (pos + entryWidth > raw.length) break;
+			const type = w0 === 0 ? 1 : readBigEndian(raw, pos, w0);
+			const f1 = w1 > 0 ? readBigEndian(raw, pos + w0, w1) : 0;
+			const f2 = w2 > 0 ? readBigEndian(raw, pos + w0 + w1, w2) : 0;
+			pos += entryWidth;
+			const num = first + i;
+			if (type === 1 && !offsets.has(num) && !compressed.has(num)) offsets.set(num, f1);
+			else if (type === 2 && !offsets.has(num) && !compressed.has(num)) compressed.set(num, [f1, f2]);
+		}
+	}
+	const prev = numOf(dict, "Prev");
+	return { offsets, compressed, trailer: dict, ...(prev !== null && { prev }) };
+}
+
+/** Merges older xref entries (`older`) into `base` without overwriting newer entries. */
+export function mergeXref(base: ParsedXref, older: ParsedXref): ParsedXref {
+	for (const [k, v] of older.offsets) if (!base.offsets.has(k) && !base.compressed?.has(k)) base.offsets.set(k, v);
+	if (older.compressed?.size) {
+		base.compressed ??= new Map();
+		for (const [k, v] of older.compressed) if (!base.offsets.has(k) && !base.compressed.has(k)) base.compressed.set(k, v);
+	}
+	return base;
+}
+
+/** Decompresses a PDF 1.5+ `/Type /ObjStm` object stream into `objNum -> objectText`. */
+export async function parseObjStm(bytes: Uint8Array, objNum: number): Promise<Map<number, string> | null> {
+	const headText = latin1(bytes.subarray(0, Math.min(bytes.length, 4096)));
+	const head = new RegExp(`^\\s*${objNum}\\s+\\d+\\s+obj\\b`).exec(headText);
+	if (!head) return null;
+	const dictRes = extractDict(headText, head[0].length);
+	if (!dictRes) return null;
+	const { dict, end: dictEnd } = dictRes;
+	if (!/\/Type\s*\/ObjStm\b/.test(dict)) return null;
+	const n = numOf(dict, "N");
+	const first = numOf(dict, "First");
+	if (n === null || first === null || n <= 0) return null;
+	const streamKw = /^\s*stream(\r\n|\n|\r)/.exec(headText.slice(dictEnd));
+	if (!streamKw) return null;
+	const streamStart = dictEnd + streamKw[0].length;
+	const declaredLen = numOf(dict, "Length");
+	let streamEnd = declaredLen !== null ? streamStart + declaredLen : -1;
+	if (streamEnd < 0 || streamEnd > bytes.length) {
+		const endIdx = latin1(bytes.subarray(streamStart)).indexOf("endstream");
+		if (endIdx < 0) return null;
+		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
+	}
+	if ((numOf(dict, "Predictor") ?? 1) !== 1) return null;
+	let raw = bytes.subarray(streamStart, streamEnd);
+	if (SINGLE_FLATE.test(dict)) {
+		const inflated = await inflateZlib(raw);
+		if (!inflated) return null;
+		raw = inflated;
+	} else if (/\/Filter\b/.test(dict)) {
+		return null;
+	}
+	if (first > raw.length) return null;
+	const headerNums = [...latin1(raw.subarray(0, first)).matchAll(/\d+/g)].map((m) => Number(m[0]));
+	if (headerNums.length < n * 2) return null;
+	const body = latin1(raw.subarray(first));
+	const out = new Map<number, string>();
+	for (let i = 0; i < n; i++) {
+		const id = headerNums[i * 2]!;
+		const off = headerNums[i * 2 + 1]!;
+		const nextOff = i + 1 < n ? headerNums[(i + 1) * 2 + 1]! : body.length;
+		out.set(id, body.slice(off, nextOff));
+	}
+	return out;
 }
 
 /** `/Key n g R` in a dictionary's text. */
@@ -82,43 +351,102 @@ export interface PageTreeReader {
 /**
  * The objects PDFium loads to reach `target`: every kid before it in each
  * node along its path (PDFium reads a kid to learn whether it is a page or a
- * subtree), plus the target and the next two pages. Offsets, for prefetching.
+ * subtree), plus the target and the next two pages. Supports both uncompressed
+ * objects and objects inside PDF 1.5+ `/ObjStm` containers. Returns file offsets
+ * to prefetch.
  */
-export async function pagePathObjects(xref: { offsets: Map<number, number>; trailer: string }, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<number[] | null> {
-	const { offsets, trailer } = xref;
-	const at = (num: number | null) => (num === null ? undefined : offsets.get(num));
+export async function pagePathObjects(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<number[] | null> {
+	const { offsets, compressed, trailer } = xref;
+	const objStmCache = new Map<number, Map<number, string> | null>();
+	const offsetOf = (num: number | null): number | undefined => {
+		if (num === null) return undefined;
+		const direct = offsets.get(num);
+		if (direct !== undefined) return direct;
+		const comp = compressed?.get(num);
+		return comp ? offsets.get(comp[0]) : undefined;
+	};
+	const readObjText = async (num: number): Promise<string | null> => {
+		const direct = offsets.get(num);
+		if (direct !== undefined) {
+			const bytes = await reader.read(num, direct);
+			return bytes ? objectText(bytes, num) : null;
+		}
+		const comp = compressed?.get(num);
+		if (!comp) return null;
+		const stmNum = comp[0];
+		let stm = objStmCache.get(stmNum);
+		if (stm === undefined) {
+			const stmAt = offsets.get(stmNum);
+			if (stmAt === undefined) return null;
+			const bytes = await reader.read(stmNum, stmAt);
+			stm = bytes ? await parseObjStm(bytes, stmNum) : null;
+			objStmCache.set(stmNum, stm);
+		}
+		return stm?.get(num) ?? null;
+	};
+	const readManyTexts = async (nums: number[]): Promise<(string | null)[]> => {
+		const fetchList: [number, number][] = [];
+		const seenStm = new Set<number>();
+		for (const num of nums) {
+			const direct = offsets.get(num);
+			if (direct !== undefined) fetchList.push([num, direct]);
+			else {
+				const comp = compressed?.get(num);
+				if (comp && !objStmCache.has(comp[0]) && !seenStm.has(comp[0])) {
+					const stmAt = offsets.get(comp[0]);
+					if (stmAt !== undefined) {
+						seenStm.add(comp[0]);
+						fetchList.push([comp[0], stmAt]);
+					}
+				}
+			}
+		}
+		const fetched = fetchList.length ? await reader.readMany(fetchList) : [];
+		const directMap = new Map<number, Uint8Array | null>();
+		for (let i = 0; i < fetchList.length; i++) {
+			const [id] = fetchList[i]!;
+			const bytes = fetched[i] ?? null;
+			if (seenStm.has(id)) objStmCache.set(id, bytes ? await parseObjStm(bytes, id) : null);
+			else directMap.set(id, bytes);
+		}
+		return nums.map((num) => {
+			const direct = directMap.get(num);
+			if (direct) return objectText(direct, num);
+			const comp = compressed?.get(num);
+			return comp ? (objStmCache.get(comp[0])?.get(num) ?? null) : null;
+		});
+	};
+
 	const rootNum = refOf(trailer, "Root");
-	const rootAt = at(rootNum);
-	if (rootAt === undefined) return null;
-	const rootBytes = await reader.read(rootNum!, rootAt);
-	const catalog = rootBytes && objectText(rootBytes, rootNum!);
+	if (offsetOf(rootNum) === undefined) return null;
+	const catalog = await readObjText(rootNum!);
 	let nodeNum = catalog ? refOf(catalog, "Pages") : null;
 	const wanted: number[] = [];
+	const pushOffset = (off: number) => wanted.push(off);
 	let skip = typeof target === "number" ? target : -1;
 	for (let depth = 0; depth < 8 && nodeNum !== null; depth++) {
-		const nodeAt = at(nodeNum);
+		const nodeAt = offsetOf(nodeNum);
 		if (nodeAt === undefined) return null;
-		wanted.push(nodeAt);
-		const bytes = await reader.read(nodeNum, nodeAt);
-		const node = bytes && objectText(bytes, nodeNum);
+		pushOffset(nodeAt);
+		const node = await readObjText(nodeNum);
 		const kids = node ? kidsOf(node) : null;
 		if (!kids || kids.length === 0) return null;
-		const kidAt = kids.map((k) => at(k));
+		const kidAt = kids.map((k) => offsetOf(k));
 		if (kidAt.some((o) => o === undefined)) return null;
 		const count = countOf(node!);
 		if (skip < 0) skip = count ? Math.max(0, Math.min(count - 1, Math.floor((target as (n: number) => number)(count)))) : 0;
 		// Every kid is one page: the target is kid `skip`, and PDFium reads the kids before it.
 		if (count === kids.length) {
 			const last = Math.min(kids.length - 1, skip + 2);
-			for (let i = 0; i <= last; i++) wanted.push(kidAt[i]!);
+			for (let i = 0; i <= last; i++) pushOffset(kidAt[i]!);
 			return wanted;
 		}
 		// Subtrees: read every kid's /Count to find which one holds the target.
-		const texts = await reader.readMany(kids.map((k, i) => [k, kidAt[i]!]));
+		const texts = await readManyTexts(kids);
 		let next: number | null = null;
 		for (let i = 0; i < kids.length; i++) {
-			wanted.push(kidAt[i]!);
-			const t = texts[i] && objectText(texts[i]!, kids[i]!);
+			pushOffset(kidAt[i]!);
+			const t = texts[i];
 			if (!t) return null;
 			const n = /\/Type\s*\/Pages\b/.test(t) ? countOf(t) : 1;
 			if (n === null) return null;
