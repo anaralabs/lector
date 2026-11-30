@@ -112,11 +112,11 @@ export class Canvas2DCompositor implements Compositor {
 		this.scratch.drawImage(pixels, 0, 0, 1, 1);
 	}
 
-	// ImageBitmaps are not closed here: the tile cache may still be encoding one, and GC frees them.
 	free(tex: unknown, w: number, h: number) {
 		const b = tex as Bitmap;
 		this.textureBytes -= w * h * 4 * (b.toned ? 2 : 1);
-		if (!(b.src instanceof ImageBitmap)) b.src.width = b.src.height = 0;
+		if ("close" in b.src) b.src.close();
+		else b.src.width = b.src.height = 0;
 		if (b.toned) b.toned.width = b.toned.height = 0;
 		b.toned = null;
 	}
