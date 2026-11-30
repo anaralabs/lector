@@ -250,44 +250,45 @@ export class GLCompositor implements Compositor {
 
 	private programs(pairs: [string, string][]): WebGLProgram[] {
 		const gl = this.gl;
-		const built = pairs.map(([vs, fs]) => {
-			const v = gl.createShader(gl.VERTEX_SHADER)!;
-			gl.shaderSource(v, vs);
-			gl.compileShader(v);
-			const f = gl.createShader(gl.FRAGMENT_SHADER)!;
-			gl.shaderSource(f, fs);
-			gl.compileShader(f);
-			const p = gl.createProgram()!;
-			gl.attachShader(p, v);
-			gl.attachShader(p, f);
-			gl.bindAttribLocation(p, 0, "a_pos");
-			gl.linkProgram(p);
-			return { p, v, f };
-		});
+		const built: { p: WebGLProgram; v: WebGLShader; f: WebGLShader }[] = [];
+		const shaders: WebGLShader[] = [];
+		const progs: WebGLProgram[] = [];
 		try {
+			for (const [vs, fs] of pairs) {
+				const v = gl.createShader(gl.VERTEX_SHADER)!;
+				if (v) shaders.push(v);
+				gl.shaderSource(v, vs);
+				gl.compileShader(v);
+				const f = gl.createShader(gl.FRAGMENT_SHADER)!;
+				if (f) shaders.push(f);
+				gl.shaderSource(f, fs);
+				gl.compileShader(f);
+				const p = gl.createProgram()!;
+				if (p) progs.push(p);
+				gl.attachShader(p, v);
+				gl.attachShader(p, f);
+				gl.bindAttribLocation(p, 0, "a_pos");
+				gl.linkProgram(p);
+				built.push({ p, v, f });
+			}
 			for (const { p, v, f } of built) {
-				if (!gl.isContextLost()) {
-					for (const s of [v, f]) {
-						if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-							const log = infoLog(gl.getShaderInfoLog(s));
-							throw new Error(`lector-engine: shader failed to compile${log}`);
-						}
+				for (const s of [v, f]) {
+					if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) {
+						const log = infoLog(gl.getShaderInfoLog(s));
+						throw new Error(`lector-engine: shader failed to compile${log}`);
 					}
-					if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-						const log = infoLog(gl.getProgramInfoLog(p));
-						throw new Error(`lector-engine: shader program failed to link${log}`);
-					}
+				}
+				if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) {
+					const log = infoLog(gl.getProgramInfoLog(p));
+					throw new Error(`lector-engine: shader program failed to link${log}`);
 				}
 			}
 			return built.map((b) => b.p);
 		} catch (err) {
-			for (const { p } of built) gl.deleteProgram(p);
+			for (const p of progs) gl.deleteProgram(p);
 			throw err;
 		} finally {
-			for (const { v, f } of built) {
-				gl.deleteShader(v);
-				gl.deleteShader(f);
-			}
+			for (const s of shaders) gl.deleteShader(s);
 		}
 	}
 

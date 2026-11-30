@@ -144,9 +144,15 @@ export class TileCache {
 				return null;
 			}
 			// LRU order only needs to be rough: refresh an entry's time at most hourly (a put rewrites the blob).
-			if (Date.now() - entry.at > 3600_000) {
+			// Re-check inside the readwrite tx so a concurrent eviction in another tab is never resurrected.
+			if (Date.now() - entry.at > 3600_000 && !this.off) {
 				const tx = db.transaction(STORE, "readwrite");
-				tx.objectStore(STORE).put({ ...entry, at: Date.now() }, id);
+				const store = tx.objectStore(STORE);
+				const check = store.get(id);
+				check.onsuccess = () => {
+					const live = check.result as Entry | undefined;
+					if (live) store.put({ ...live, at: Date.now() }, id);
+				};
 				done(tx).catch(() => {});
 			}
 			return bitmap;
