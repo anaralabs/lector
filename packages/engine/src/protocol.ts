@@ -92,7 +92,7 @@ export type ToRaster =
 			/** render at 1/reduce of the resolution and scale it up (a retry after running out of memory) */
 			reduce?: number;
 	  }
-	| { t: "text"; id: number; page: number; /** also read raster image boxes for dark-mode photo preservation (default false) */ images?: boolean }
+	| { t: "text"; id: number; page: number; /** also read raster image boxes for dark-mode photo preservation (default true) */ images?: boolean }
 	/** read raster image boxes for dark-mode photo preservation on demand */
 	| { t: "images"; id: number; page: number }
 	| { t: "outline"; id: number; page: -1 }

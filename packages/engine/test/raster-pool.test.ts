@@ -512,3 +512,106 @@ test("viewers share a page-wide PDFium budget and each keeps at least one worker
 	for (let i = 0; i < 32; i++) live += budgetedWorkerCount(4, live);
 	assert.equal(live, PAGE_PDFIUM_BUDGET + 32 - PAGE_PDFIUM_BUDGET / 4);
 });
+
+test("form() picks a ready worker to report changes while lane 0 is recycling", async () => {
+	const { pool, ports, restarts, respawn } = trapSetup(2);
+	// Give lane 0 a bloated WASM heap so recycleBloated detaches lane 0 while lane 1 stays ready.
+	pool.request("t0", 10, { t: "tile", page: 5, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	pool.recycleBloated(200e6, new Set([0]));
+	assert.deepEqual(restarts, [{ index: 0, lowMemory: false }]);
+
+	const edit = pool.form({ page: 0, kind: "text", name: "fieldA", value: "hello" } as never);
+	const sentTo1 = ports[1]!.sent.filter((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>[];
+	assert.equal(sentTo1.length, 1);
+	assert.equal(sentTo1[0]!.report, true, "ready lane 1 reports while lane 0 is restarting");
+
+	// Lane 0 respawns before lane 1 answers: must not drop lane 1's pending form report.
+	const fresh0 = respawn(0);
+	const sentTo0 = fresh0.sent.filter((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>[];
+	assert.equal(sentTo0.length, 1);
+	assert.equal(sentTo0[0]!.report, false);
+
+	ports[1]!.reply({ t: "form", seq: sentTo1[0]!.seq, changed: [{ name: "fieldA", value: "hello" }], reset: false });
+	const res = await edit;
+	assert.deepEqual(res.changed, [{ name: "fieldA", value: "hello" }]);
+	assert.equal(res.reset, false);
+});
+
+test("trim() clears tracked loaded pages even on a busy lane because worker trim runs after the job", () => {
+	const { pool, ports, finish, tile } = setup(2);
+	// Make page 0 look decode-heavy on lane 0, then start another job on lane 0 and call trim().
+	tile("base", 0, 0, 1);
+	pool.pump();
+	finish(ports[0]!, 80);
+	tile("t1", 0, 10, 0.1);
+	pool.pump();
+	finish(ports[0]!, 1);
+	tile("t2", 0, 10, 0.1);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 0);
+
+	pool.trim();
+	assert.equal(ports[0]!.sent.at(-1)?.t, "trim");
+	finish(ports[0]!, 1);
+
+	// Dispatch page 5 onto lane 0, then request page 0 with affinity enabled:
+	// if trim() had kept page 0 in lane 0's cache, page 0 would queue behind lane 0 instead of running on idle lane 1.
+	pool.affinity = true;
+	tile("p5", 5, 1, 1);
+	tile("p0", 0, 2, 0.1);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 5);
+	assert.equal(ports[1]!.busy?.page, 0, "lane 1 takes page 0 because trim cleared lane 0's cached pages");
+});
+
+test("eager tile occupies its lane until completion and settles failed on an unrecovered trap without blaming queued jobs", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const eagerEvents: { page: number; failed?: boolean }[] = [];
+	const restarts: number[] = [];
+	const results = new Map<string, FromRaster["t"]>();
+	pool.onEagerTile = (res) => eagerEvents.push({ page: res.page, failed: res.failed });
+	pool.onRestart = (idx) => restarts.push(idx);
+
+	const eager = { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" };
+	ports[0]!.reply({ t: "opened", pageCount: 5, sizes: [[0, 612, 792]], info: { pageCount: 5, encrypted: false, hasForm: false }, eager });
+	ports[1]!.reply({ t: "opened", pageCount: 5, sizes: [], info: { pageCount: 5, encrypted: false, hasForm: false } });
+
+	// Request two tiles while lane 0 is still rendering the eager tile: lane 1 takes one, lane 0 stays untouched.
+	pool.request("a", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 512, h: 512 }, (r) => results.set("a", r.t));
+	pool.request("b", 11, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 512, h: 512 }, (r) => results.set("b", r.t));
+	pool.pump();
+	assert.equal(ports[0]!.sent.length, 0, "lane 0 is reserved while eager tile is rendering");
+	assert.equal(ports[1]!.busy?.page, 1);
+
+	// Unrecovered trap during eager tile on lane 0: restarts lane 0, reports eager failed, and does not blame queued job 'b'.
+	ports[0]!.reply({ t: "error", message: "trap in eager", code: "wasm-trap", phase: "render", page: 0, op: "FPDF_RenderPageBitmap", recovered: false, trap: "trap" });
+	assert.deepEqual(restarts, [0]);
+	assert.deepEqual(eagerEvents, [{ page: 0, failed: true }]);
+	assert.equal(results.has("b"), false, "queued job 'b' was not blamed for the eager trap");
+
+	// When lane 1 finishes 'a', it picks up 'b' cleanly.
+	const j1 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j1.id, buf: new ArrayBuffer(0), w: 512, h: 512, ms: 5, heap: 0 });
+	assert.equal(ports[1]!.busy?.page, 2);
+	const j2 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j2.id, buf: new ArrayBuffer(0), w: 512, h: 512, ms: 5, heap: 0 });
+	assert.equal(results.get("a"), "tile");
+	assert.equal(results.get("b"), "tile");
+});
+
+test("completing an eager tile releases its lane and dispatches waiting jobs", () => {
+	const ports = [new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const eager = { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" };
+	ports[0]!.reply({ t: "opened", pageCount: 5, sizes: [[0, 612, 792]], info: { pageCount: 5, encrypted: false, hasForm: false }, eager });
+	pool.request("next", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 512, h: 512 }, () => {});
+	pool.pump();
+	assert.equal(ports[0]!.sent.length, 0, "waiting behind eager tile");
+
+	ports[0]!.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(0), ms: 12, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
+	assert.equal(ports[0]!.busy?.page, 1, "queued job dispatched immediately after eager-tile arrives");
+});
