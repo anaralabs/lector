@@ -56,6 +56,22 @@ export class BlockCache {
 		this.ahead = 0;
 	}
 
+	/** Updates the cache byte cap and evicts immediately if over it. */
+	setMax(max: number) {
+		this.max = max;
+		this.trim();
+	}
+
+	/** Evicts oldest entries down to `targetBytes` without lowering `this.max`. */
+	trimTo(targetBytes: number) {
+		const minSize = targetBytes > 0 ? 1 : 0;
+		while (this.bytes > targetBytes && this.blocks.size > minSize) {
+			const [k, v] = this.blocks.entries().next().value as [number, Uint8Array];
+			this.blocks.delete(k);
+			this.bytes -= v.length;
+		}
+	}
+
 	has(start: number) {
 		return this.blocks.has(start);
 	}
@@ -69,10 +85,22 @@ export class BlockCache {
 	private store(start: number, data: Uint8Array) {
 		const g = this.granule;
 		const end = start + data.length;
-		for (let s = Math.ceil(start / g) * g; s < end; s += g) {
+		const first = Math.ceil(start / g) * g;
+		if (first >= end) return;
+		// When a single read exceeds the cache cap, only copy the trailing granules that survive trim().
+		const maxGranules = Math.max(1, Math.floor(this.max / g));
+		const lastFull = Math.floor((end - 1) / g) * g;
+		const last = Math.min(this.length, lastFull + g) <= end ? lastFull : lastFull - g;
+		if (last < first) return;
+		const begin = Math.max(first, last - (maxGranules - 1) * g);
+		// Slice granules out of multi-granule backing buffers so one surviving granule never pins a 256KB-1MB ArrayBuffer.
+		const copy = data.buffer.byteLength > g;
+		for (let s = begin; s <= last; s += g) {
 			const e = Math.min(this.length, s + g);
 			if (e > end || this.blocks.has(s)) continue;
-			this.blocks.set(s, data.subarray(s - start, e - start));
+			const off = s - start;
+			const to = e - start;
+			this.blocks.set(s, copy ? data.slice(off, to) : data.subarray(off, to));
 			this.bytes += e - s;
 		}
 	}
