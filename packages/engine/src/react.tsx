@@ -8,7 +8,7 @@ import type { CoreEvent, CoreOptions } from "./core";
 import { EngineError } from "./errors";
 import { createViewer, type Viewer, type ViewerOptions, type ViewerSource } from "./viewer";
 
-export interface LectorViewProps extends Omit<ViewerOptions, "onEvent" | keyof CoreOptions> {
+export interface LectorViewProps extends Omit<ViewerOptions, "onEvent" | "signal" | keyof CoreOptions> {
 	/** a URL, bytes, or a promise of either; keep a pending source's identity stable across renders */
 	source: ViewerSource;
 	/** live-updatable engine options (dark mode, colours, ...) */
@@ -20,7 +20,7 @@ export interface LectorViewProps extends Omit<ViewerOptions, "onEvent" | keyof C
 }
 
 export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function LectorView(
-	{ source, options, onEvent, onViewer, className, style, wasmUrl, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, tileCache },
+	{ source, options, onEvent, onViewer, className, style, wasmUrl, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, tileCache },
 	ref,
 ) {
 	const container = useRef<HTMLDivElement>(null);
@@ -35,7 +35,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 	useEffect(() => {
 		const el = container.current;
 		if (!el) return;
-		let cancelled = false;
+		const ac = new AbortController();
 		let created: Viewer | null = null;
 		createViewer(el, source, {
 			wasmUrl,
@@ -50,13 +50,15 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			interceptFind,
 			rangeLoading,
 			autoFetch,
+			fileSize,
 			tileCache: latest.current.tileCache,
+			signal: ac.signal,
 			...latest.current.options,
 			onEvent: (e) => latest.current.onEvent?.(e),
 			onLink: latest.current.onLink ? (url) => latest.current.onLink?.(url) : undefined,
 		}).then(
 			(v) => {
-				if (cancelled) {
+				if (ac.signal.aborted) {
 					v.destroy();
 					return;
 				}
@@ -64,22 +66,24 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 				setViewer(v);
 				latest.current.onViewer?.(v);
 			},
-			(err) =>
+			(err) => {
+				if (ac.signal.aborted) return;
 				latest.current.onEvent?.({
 					type: "error",
 					message: String(err?.message ?? err),
 					code: err instanceof EngineError ? err.code : "unknown",
 					phase: err instanceof EngineError ? err.phase : "document-load",
-				}),
+				});
+			},
 		);
 		return () => {
-			cancelled = true;
+			ac.abort();
 			created?.destroy();
 			setViewer(null);
 			latest.current.onViewer?.(null);
 		};
 		// A new password reopens the document; `viewer.unlock` retries without remounting.
-	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, tileCacheKey]);
+	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, tileCacheKey]);
 
 	const optionsKey = JSON.stringify(options ?? {});
 	useEffect(() => {

@@ -28,9 +28,9 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, totalFromContentRange, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { findStartxref, pagePathObjects, parseXref } from "./xref";
+import { findStartxref, mergeXref, pagePathObjects, parseXrefAsync } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -75,6 +75,8 @@ export interface ViewerOptions extends Partial<CoreOptions> {
 	rangeLoading?: boolean;
 	/** with `rangeLoading`: download the whole file after the first paint, then stop range requests (default true) */
 	autoFetch?: boolean;
+	/** known byte length of a URL source: with `rangeLoading` on large files (>32 MiB), fetches head and tail in parallel at t=0 without a probe round trip */
+	fileSize?: number;
 	/**
 	 * Keep slow pages' base bitmaps in IndexedDB, so the document opens instantly
 	 * next time (default false). `key` identifies the document (e.g. id plus
@@ -104,6 +106,8 @@ export interface ViewerOptions extends Partial<CoreOptions> {
 	 * pages near the viewport, so hosts with their own search UI should use this.
 	 */
 	interceptFind?: boolean;
+	/** abort viewer creation (cancels in-flight network fetches and tears down workers before `createViewer` settles) */
+	signal?: AbortSignal;
 }
 
 export interface Viewer {
@@ -290,12 +294,23 @@ export interface NetCount {
 	bytes: number;
 }
 
-async function rangeBytes(url: string, start: number, end: number, net: NetCount, signal?: AbortSignal): Promise<Uint8Array | null> {
+async function rangeBytes(url: string, start: number, end: number, net: NetCount, signal?: AbortSignal, expectedLength?: number): Promise<Uint8Array | null> {
 	try {
 		net.requests++;
 		// no-store: the HTTP cache lets one request per URL through at a time, which would serialise these
 		const res = await fetchRetrying(url, { credentials: "same-origin", cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` }, signal });
-		if (res.status !== 206) return null;
+		net.firstByteAt ||= epochNow();
+		if (res.status !== 206 || (res.headers.get("Content-Encoding") ?? "identity") !== "identity") {
+			void res.body?.cancel().catch(() => {});
+			return null;
+		}
+		if (expectedLength !== undefined) {
+			const total = totalFromContentRange(res.headers.get("Content-Range"));
+			if (total !== null && total !== expectedLength) {
+				void res.body?.cancel().catch(() => {});
+				return null;
+			}
+		}
 		const bytes = new Uint8Array(await res.arrayBuffer());
 		net.bytes += bytes.length;
 		return bytes.length === end - start ? bytes : null;
@@ -308,24 +323,37 @@ async function rangeBytes(url: string, start: number, end: number, net: NetCount
 async function readPrefix(res: Response, need: (bytes: Uint8Array) => number): Promise<Uint8Array | null> {
 	const reader = res.body?.getReader();
 	if (!reader) return null;
-	let buf = new Uint8Array(0);
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	let head: Uint8Array | null = null;
+	const concat = () => {
+		const out = new Uint8Array(total);
+		let off = 0;
+		for (const c of chunks) {
+			out.set(c, off);
+			off += c.byteLength;
+		}
+		return out;
+	};
 	try {
 		for (;;) {
 			const { done, value } = await reader.read();
-			if (value) {
-				const next = new Uint8Array(buf.length + value.length);
-				next.set(buf);
-				next.set(value, buf.length);
-				buf = next;
+			if (value && value.byteLength > 0) {
+				chunks.push(value);
+				total += value.byteLength;
 			}
-			if (done || buf.length >= need(buf)) break;
+			if (done) break;
+			// Linearization header lives in the first 2 KB: avoid O(N^2) concatenating every chunk just to check `need`.
+			if (!head && total >= HEAD_BYTES) head = concat();
+			const target = need(head ?? (chunks.length === 1 ? chunks[0]! : concat()));
+			if (total >= target) break;
 		}
 	} catch {
 		return null;
 	} finally {
 		void reader.cancel().catch(() => {});
 	}
-	return buf;
+	return chunks.length === 1 ? chunks[0]! : concat();
 }
 
 /** the most of a racing download's prefix handed to the workers as seeds (past it they wait for the whole file) */
@@ -335,7 +363,9 @@ const STREAM_FORWARD_BYTES = 256 * 1024;
 
 /** The probe's body, read to the end in the background: its prefix seeds range reads, and once complete it is the file. */
 class FileStream {
+	/** linear prefix buffer (capped at STREAM_SEED_MAX) for fast seeding; full body stays chunked for zero-copy Blob assembly */
 	buf: Uint8Array<ArrayBuffer>;
+	private chunks: Uint8Array<ArrayBuffer>[] = [];
 	received = 0;
 	/** stopped before the end: slower than range reads, failed, or no longer wanted */
 	stopped = false;
@@ -355,7 +385,7 @@ class FileStream {
 		private rttMs: number,
 		private net: NetCount,
 	) {
-		this.buf = new Uint8Array(length);
+		this.buf = new Uint8Array(Math.min(length, STREAM_SEED_MAX));
 		this.reader = res.body?.getReader() ?? null;
 		this.whole = this.pump();
 	}
@@ -369,7 +399,11 @@ class FileStream {
 				if (this.stopped) return null;
 				if (done) break;
 				if (this.received + value.length > this.length) return this.stop();
-				this.buf.set(value, this.received);
+				if (this.received < this.buf.length) {
+					const copy = Math.min(value.length, this.buf.length - this.received);
+					this.buf.set(value.subarray(0, copy), this.received);
+				}
+				this.chunks.push(value as Uint8Array<ArrayBuffer>);
 				this.received += value.length;
 				this.net.bytes += value.length;
 				this.firstAt ||= performance.now();
@@ -387,7 +421,8 @@ class FileStream {
 			return this.stop();
 		}
 		if (this.received !== this.length) return this.stop();
-		const blob = new Blob([this.buf], { type: "application/pdf" });
+		const blob = new Blob(this.chunks, { type: "application/pdf" });
+		this.chunks = [];
 		this.buf = new Uint8Array(0);
 		return blob;
 	}
@@ -396,7 +431,9 @@ class FileStream {
 		if (!this.stopped) {
 			this.stopped = true;
 			void this.reader?.cancel().catch(() => {});
-			if (this.buf.length > this.received) this.buf = this.buf.slice(0, this.received);
+			this.chunks = [];
+			const keep = Math.min(this.received, this.buf.length);
+			if (this.buf.length > keep) this.buf = this.buf.slice(0, keep);
 		}
 		for (const w of this.waiters.splice(0)) w.resolve(this.received >= w.pos);
 		this.onData = undefined;
@@ -437,9 +474,10 @@ class SeedBlocks {
 	private pending = new Map<number, Promise<void>>();
 	constructor(
 		private url: string,
-		private length: number,
+		readonly length: number,
 		private net: NetCount,
 		private signal?: AbortSignal,
+		private expectedLength?: number,
 	) {}
 
 	add(start: number, bytes: Uint8Array) {
@@ -472,7 +510,7 @@ class SeedBlocks {
 
 	private async fetchRun(s: number, e: number) {
 		const request = (from: number, to: number) => {
-			const p = rangeBytes(this.url, from, to, this.net, this.signal).then((b) => {
+			const p = rangeBytes(this.url, from, to, this.net, this.signal, this.expectedLength).then((b) => {
 				if (b) this.add(from, b);
 				for (let g = from; g < to; g += RANGE_GRANULE) this.pending.delete(g);
 			});
@@ -480,7 +518,7 @@ class SeedBlocks {
 			return p;
 		};
 		const stream = this.stream;
-		const reach = stream ? Math.min(e, Math.ceil(stream.reach(this.waitMs) / RANGE_GRANULE) * RANGE_GRANULE) : 0;
+		const reach = stream ? Math.min(e, STREAM_SEED_MAX, Math.ceil(stream.reach(this.waitMs) / RANGE_GRANULE) * RANGE_GRANULE) : 0;
 		if (!stream || s >= reach) return void (await request(s, e));
 		const rest = reach < e ? request(reach, e) : null;
 		if (await stream.until(reach)) this.add(s, stream.buf.slice(s, reach));
@@ -489,7 +527,9 @@ class SeedBlocks {
 	}
 
 	bytes(start: number, end: number): Uint8Array | null {
+		if (start < 0 || start >= this.length) return null;
 		end = Math.min(end, this.length);
+		if (end <= start) return null;
 		const out = new Uint8Array(end - start);
 		for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
 			const b = this.blocks.get(s);
@@ -515,34 +555,71 @@ const MAX_XREF_BYTES = 4 * 1024 * 1024;
 /**
  * PDFium reaches a page through the page tree, reading each kid before it
  * with its own synchronous request; in a flat tree, page 300 costs 300 round
- * trips. Read that path here instead: the xref table (in the tail) gives the
- * offsets, and the kids are fetched in parallel.
+ * trips. Read that path here instead: the xref table or PDF 1.5+ /Type /XRef
+ * stream gives the offsets (and /ObjStm containers), fetched in parallel.
  */
 async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: number | ((count: number) => number)) {
 	const tail = store.bytes(tailStart, Number.MAX_SAFE_INTEGER);
 	if (!tail) return;
 	const startxref = findStartxref(tail);
 	if (startxref === null || startxref >= tailStart + tail.length) return;
-	if (startxref < tailStart) {
-		if (tailStart - startxref > MAX_XREF_BYTES) return;
-		await store.ensure([[startxref, tailStart]]);
-	}
-	const from = Math.floor(Math.min(startxref, tailStart) / RANGE_GRANULE) * RANGE_GRANULE;
-	const table = store.bytes(from, Number.MAX_SAFE_INTEGER);
-	const xref = table && parseXref(table, from, startxref);
+	const readXrefAt = async (at: number, isRoot: boolean) => {
+		if (at < 0 || at >= store.length) return null;
+		const spanEnd = isRoot && at < tailStart && tailStart - at <= MAX_XREF_BYTES ? tailStart : Math.min(store.length, at + NODE_BYTES);
+		if (at < tailStart) {
+			if (isRoot && tailStart - at > MAX_XREF_BYTES) return null;
+			await store.ensure([[at, spanEnd]]);
+		}
+		const from = Math.floor(at / RANGE_GRANULE) * RANGE_GRANULE;
+		const end = isRoot || at >= tailStart ? Number.MAX_SAFE_INTEGER : spanEnd;
+		const table = store.bytes(from, end);
+		return table ? parseXrefAsync(table, from, at) : null;
+	};
+	let xref = await readXrefAt(startxref, true);
 	if (!xref) return;
-	const read = async (num: number, offset: number, size = NODE_BYTES) => {
+	// Follow hybrid /XRefStm and up to 3 /Prev incremental xref hops if needed.
+	let hops = 0;
+	const queue: number[] = [];
+	if (xref.xrefStm !== undefined) queue.push(xref.xrefStm);
+	if (xref.prev !== undefined) queue.push(xref.prev);
+	const seen = new Set<number>([startxref]);
+	while (queue.length > 0 && hops < 3) {
+		const nextAt = queue.shift()!;
+		if (seen.has(nextAt)) continue;
+		seen.add(nextAt);
+		hops++;
+		const older = await readXrefAt(nextAt, false);
+		if (!older) continue;
+		xref = mergeXref(xref, older);
+		if (older.xrefStm !== undefined && !seen.has(older.xrefStm)) queue.push(older.xrefStm);
+		if (older.prev !== undefined && !seen.has(older.prev)) queue.push(older.prev);
+	}
+	const objStmNums = new Set<number>();
+	const objStmOffsets = new Set<number>();
+	if (xref.compressed) {
+		for (const [stmNum] of xref.compressed.values()) {
+			objStmNums.add(stmNum);
+			const off = xref.offsets.get(stmNum);
+			if (off !== undefined) objStmOffsets.add(off);
+		}
+	}
+	const read = async (_num: number, offset: number, size = NODE_BYTES) => {
 		await store.ensure([[offset, offset + size]]);
 		return store.bytes(offset, offset + size);
 	};
 	const path = await pagePathObjects(xref, target, {
 		read: (num, offset) => read(num, offset),
 		readMany: async (objects) => {
-			await store.ensure(objects.map(([, o]) => [o, o + OBJECT_BYTES]));
-			return objects.map(([, o]) => store.bytes(o, o + OBJECT_BYTES));
+			await store.ensure(objects.map(([id, o]) => [o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]));
+			return objects.map(([id, o]) => store.bytes(o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)));
 		},
 	});
-	if (path) await store.ensure(path.map((o) => [o, o + OBJECT_BYTES]));
+	if (path) {
+		const spans: [number, number][] = [];
+		const unique = new Set(path);
+		for (const o of unique) spans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
+		await store.ensure(spans);
+	}
 }
 
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
@@ -553,6 +630,7 @@ export async function openUrl(
 	target: number | ((count: number) => number),
 	signal: AbortSignal,
 	net: NetCount,
+	fileSize?: number,
 ): Promise<Opened> {
 	const answered = (res: Response) => {
 		net.requests++;
@@ -561,6 +639,27 @@ export async function openUrl(
 	};
 	const download = async (): Promise<Opened> => ({ blob: await downloadPdf(url, { signal }, answered), mode: "download" });
 	if (!range) return download();
+	// Known large file (>32 MiB): start head + tail in parallel at t=0, eliminating one probe RTT.
+	if (fileSize !== undefined && Number.isSafeInteger(fileSize) && fileSize > RACE_FILE_MAX) {
+		const store = new SeedBlocks(url, fileSize, net, signal, fileSize);
+		const tailStart = Math.floor(Math.max(0, fileSize - TAIL_BYTES) / RANGE_GRANULE) * RANGE_GRANULE;
+		const headSpan: [number, number] = [0, Math.min(HEAD_BYTES, fileSize)];
+		await store.ensure([headSpan, [tailStart, fileSize]]);
+		const first = store.bytes(0, headSpan[1]);
+		const tail = store.bytes(tailStart, fileSize);
+		if (first && tail) {
+			const lin = readLinearization(first, fileSize);
+			let pagePath: Promise<void> | null = null;
+			if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
+			else if (!firstPage) await prefetchPagePath(store, tailStart, target).catch(() => {});
+			else pagePath = prefetchPagePath(store, tailStart, target).catch(() => {});
+			const seeds = store.seeds();
+			if (!pagePath) return { length: fileSize, seeds };
+			const sent = new Set(seeds.map(([start]) => start));
+			const late = pagePath.then(() => [...store.blocks].filter(([start]) => !sent.has(start)));
+			return { length: fileSize, seeds, late };
+		}
+	}
 	const askedAt = epochNow();
 	// A server that refuses the ranged request (e.g. a CORS preflight for `Range`) still serves the plain one, so the probe is not retried.
 	const res = await fetchPdf(url, { headers: { Range: `bytes=0-${RACE_FILE_MAX - 1}` }, signal }).then(answered, () => null);
@@ -654,14 +753,25 @@ async function openRanges(
 	const first = store.bytes(0, Math.min(HEAD_BYTES, length));
 	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
 	const lin = readLinearization(first, length);
+	let pagePath: Promise<void> | null = null;
 	if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, length)]]);
-	else await prefetchPagePath(store, tailStart, target).catch(() => {});
-	if (!(head instanceof FileStream)) return { length, seeds: store.seeds() };
+	else if (!firstPage) await prefetchPagePath(store, tailStart, target).catch(() => {});
+	else pagePath = prefetchPagePath(store, tailStart, target).catch(() => {});
+	if (!(head instanceof FileStream)) {
+		if (!pagePath) return { length, seeds: store.seeds() };
+		const seeds = store.seeds();
+		const sent = new Set(seeds.map(([start]) => start));
+		const late = pagePath.then(() => [...store.blocks].filter(([start]) => !sent.has(start)));
+		return { length, seeds, late };
+	}
 	head.seeded = Math.floor(Math.min(head.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 	store.add(0, head.buf.slice(0, head.seeded));
 	const seeds = store.seeds();
 	const sent = new Set(seeds.map(([start]) => start));
-	const late = far?.then(() => [...store.blocks].filter(([start]) => start >= farStart && start < tailStart && !sent.has(start)));
+	const late =
+		far || pagePath
+			? Promise.all([far, pagePath]).then(() => [...store.blocks].filter(([start]) => !sent.has(start)))
+			: undefined;
 	return { length, seeds, stream: head, late };
 }
 
@@ -719,7 +829,13 @@ export function preloadPdfium(wasmUrl: string): Promise<WebAssembly.Module | und
 export type ViewerSource = string | ArrayBuffer | Uint8Array | PromiseLike<string | ArrayBuffer | Uint8Array>;
 
 export async function createViewer(container: HTMLElement, source: ViewerSource, options: ViewerOptions): Promise<Viewer> {
+	if (options.signal?.aborted) {
+		throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
+	}
+	const startedAt = epochNow();
+	const probe0 = performance.now();
 	const support = getEngineSupport();
+	const supportProbeMs = performance.now() - probe0;
 	if (!support.supported) {
 		throw new EngineError(
 			`lector-engine is not supported in this browser (missing: ${support.missing.join(", ")}). Check isEngineSupported() and fall back to another viewer.`,
@@ -740,16 +856,17 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		sourceUrl: sourceUrlOption,
 		rangeLoading = false,
 		autoFetch = true,
+		fileSize,
 		textLayer: wantTextLayer = true,
 		interceptFind = false,
 		tileCache = false,
 		compositor: wantCompositor = "auto",
+		signal,
 		...rest
 	} = options;
 	const compositor = wantCompositor === "auto" ? support.compositor : wantCompositor;
 	let compositorNow: CompositorKind = compositor;
 	const coreOptions = { ...rest, compositor, compositorFallback: wantCompositor === "auto" };
-	const startedAt = epochNow();
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
 	const wasmUrl = new URL(wasmUrlOption, location.href).href;
 	if (support.pdfium === "js" && !pdfiumJsUrlOption) throw new EngineError("lector-engine: WebAssembly is off in this browser and no pdfiumJsUrl was given", "wasm", "engine-load");
@@ -760,6 +877,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	let blob: Blob | null = null;
 	let docSource: DocSource | null = null;
 	let fetchMs = 0;
+	let blobWrapMs = 0;
 	let fetchBytes = 0;
 	let loadMode: LoadTimings["loadMode"] = "memory";
 	let fileBytes = 0;
@@ -770,6 +888,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	const targetPage = target && "page" in target ? target.page : (coreOptions.initialPage ?? 0);
 	const targetFraction = target && "fraction" in target ? target.fraction : undefined;
 	const sizeHint: SizeHint = { all: false, pages: [targetPage], fraction: targetFraction };
+	const blobSizeHint: SizeHint = { all: false, pages: [targetPage], fraction: targetFraction, maxAll: 32 };
 	let opening: Promise<void>;
 	// Every download this viewer starts (probe, seeds, the background full file) stops with it.
 	const network = new AbortController();
@@ -782,7 +901,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	};
 	const open = (resolved: string | ArrayBuffer | Uint8Array): Promise<void> => {
 		if (typeof resolved !== "string") {
+			const t0 = performance.now();
 			blob = new Blob([(resolved instanceof Uint8Array ? resolved : new Uint8Array(resolved)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" });
+			blobWrapMs = performance.now() - t0;
 			fileBytes = blob.size;
 			docSource = blobSource(blob);
 			return Promise.resolve();
@@ -791,7 +912,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		sourceUrl = absolute;
 		const firstPage = targetFraction === undefined && !coreOptions.initialOffset && !coreOptions.initialCamera && !targetPage;
 		const pathTarget = targetFraction !== undefined ? (count: number) => targetFraction * count : targetPage;
-		return openUrl(absolute, rangeLoading, firstPage, pathTarget, network.signal, net).then((opened) => {
+		return openUrl(absolute, rangeLoading, firstPage, pathTarget, network.signal, net, fileSize).then((opened) => {
 			if ("blob" in opened) blob = opened.blob;
 			else {
 				stream = opened.stream ?? null;
@@ -807,13 +928,15 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	};
 	const pending = isPending(source);
 	if (typeof source === "string") sourceUrl = new URL(source, location.href).href;
-	// The workers boot (and pdfium compiles) while a pending source settles; fetchMs is that wait plus any download after it.
+	// The workers boot (and pdfium compiles) while a pending source settles or a byte buffer wraps into a Blob; fetchMs is that wait plus any download after it.
 	opening = (
 		pending
 			? Promise.resolve(source).then(open, (err: unknown) => {
 					throw err instanceof EngineError ? err : new EngineError(`Failed to fetch PDF: ${String((err as Error)?.message ?? err)}`, "fetch", "document-load");
 				})
-			: open(source)
+			: typeof source === "string"
+				? open(source)
+				: Promise.resolve().then(() => open(source))
 	).then(() => {
 		if (pending || typeof source === "string") fetchMs = epochNow() - startedAt;
 		if (pending && !fetchBytes) fetchBytes = blob?.size ?? 0;
@@ -848,20 +971,36 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		}
 	};
 	let viewer: Viewer;
+	let rejectAbort: ((err: EngineError) => void) | null = null;
+	const aborted = signal
+		? new Promise<never>((_, reject) => {
+				rejectAbort = reject;
+			})
+		: null;
+	aborted?.catch(() => {});
+	const onCreateAbort = () => {
+		network.abort();
+		rejectAbort?.(new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load"));
+	};
+	signal?.addEventListener("abort", onCreateAbort, { once: true });
 	try {
 		viewer = build();
 	} catch (err) {
+		signal?.removeEventListener("abort", onCreateAbort);
 		destroyed = true;
 		release();
 		throw err;
 	}
 	try {
-		await opening;
+		await (aborted ? Promise.race([opening, aborted]) : opening);
+		if (signal?.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 	} catch (err) {
+		signal?.removeEventListener("abort", onCreateAbort);
 		destroyed = true;
 		release();
 		throw err;
 	}
+	signal?.removeEventListener("abort", onCreateAbort);
 	return viewer;
 
 	function build(): Viewer {
@@ -902,6 +1041,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const arrived = (b: Blob) => {
 			if (blob) return blob;
 			blob = b;
+			sharedSeeds.length = 0;
+			sharedSeedBytes = 0;
 			for (const w of rasterWorkers) w().postMessage({ t: "source", blob: b });
 			command({ type: "remote", on: false });
 			return b;
@@ -925,29 +1066,47 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			});
 			return fullFetch;
 		};
+		// Blocks shared while secondary workers are still staggered are kept (up to 24 MiB) so late workers inherit them without re-downloading.
+		const sharedSeeds: [number, Uint8Array][] = [];
+		let sharedSeedBytes = 0;
+		cleanups.push(() => {
+			sharedSeeds.length = 0;
+			sharedSeedBytes = 0;
+		});
+		const SHARED_SEEDS_MAX = 24 * 1024 * 1024;
+		const recordShared = (start: number, bytes: Uint8Array) => {
+			if (spawnedRest || blob || sharedSeedBytes + bytes.byteLength > SHARED_SEEDS_MAX) return;
+			sharedSeeds.push([start, bytes.slice()]);
+			sharedSeedBytes += bytes.byteLength;
+		};
 		// The racing download's prefix keeps seeding the workers, and once complete it is their source.
 		void opening.then(
 			() => {
 				const s = stream;
-				if (!s) return;
-				s.onData = () => {
-					const upTo = Math.floor(Math.min(s.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
-					if (upTo <= s.seeded || (upTo - s.seeded < STREAM_FORWARD_BYTES && upTo < STREAM_SEED_MAX)) return;
-					const start = s.seeded;
-					s.seeded = upTo;
-					for (const w of rasterWorkers) {
-						const data = s.buf.slice(start, upTo);
-						w().postMessage({ t: "block", start, data }, [data.buffer]);
-					}
-				};
-				void s.whole.then((b) => b && !destroyed && arrived(b));
+				if (s) {
+					s.onData = () => {
+						const upTo = Math.floor(Math.min(s.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
+						if (upTo <= s.seeded || (upTo - s.seeded < STREAM_FORWARD_BYTES && upTo < STREAM_SEED_MAX)) return;
+						const start = s.seeded;
+						s.seeded = upTo;
+						const chunk = s.buf.subarray(start, upTo);
+						recordShared(start, chunk);
+						for (const w of rasterWorkers) {
+							const data = chunk.slice();
+							w().postMessage({ t: "block", start, data }, [data.buffer]);
+						}
+					};
+					void s.whole.then((b) => b && !destroyed && arrived(b));
+				}
 				void lateSeeds?.then((seeds) => {
 					if (destroyed || blob) return;
-					for (const w of rasterWorkers)
-						for (const [start, bytes] of seeds) {
+					for (const [start, bytes] of seeds) {
+						recordShared(start, bytes);
+						for (const w of rasterWorkers) {
 							const data = bytes.slice();
 							w().postMessage({ t: "block", start, data }, [data.buffer]);
 						}
+					}
 				});
 			},
 			() => {},
@@ -1023,18 +1182,32 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			for (const w of rasterWorkers) w().terminate();
 			for (const port of [...corePorts, ...lanePorts]) port.close();
 		});
-		// Only a module someone already compiled (preloadPdfium) is shared; compiling it here would land on the open path's main thread.
-		const pdfium = compiled.get(wasmUrl) ?? Promise.resolve(undefined);
+		// Compile pdfium.wasm once per page and share the WebAssembly.Module across every raster worker (and subsequent opens).
+		const pdfium = pdfiumJsUrl ? Promise.resolve(undefined) : preloadPdfium(wasmUrl);
 		/** workers that start late (after the first opened) need the password that worked, not the initial one */
 		let latestPassword = password;
 		let resolveFirstOpened: () => void = () => {};
-		// With range loading the other workers start once the first has parsed the file, from the blocks it shared.
+		// Secondary workers stagger until the first has opened the document (avoiding N-way WASM instantiation contention on TTFP, and sharing range blocks).
 		const firstOpened = new Promise<void>((resolve) => {
 			resolveFirstOpened = resolve;
 		});
+		let spawnedRest = false;
+		let primaryLane = 0;
+		const retiredLanes = new Set<number>();
+		let staggerWatchdog: ReturnType<typeof setTimeout> | null = null;
+		const clearWatchdog = () => {
+			if (staggerWatchdog) {
+				clearTimeout(staggerWatchdog);
+				staggerWatchdog = null;
+			}
+		};
+		cleanups.push(clearWatchdog);
 		// A block one worker downloaded goes to the others, so each byte crosses the network once.
 		const relay = (ev: MessageEvent<ToRaster | { t: "opened" } | { t: "whole"; blob: Blob }>) => {
-			if (ev.data?.t === "opened") resolveFirstOpened();
+			if (ev.data?.t === "opened") {
+				resolveFirstOpened();
+				spawnRemaining();
+			}
 			// range reads could not open the document; a worker opened it from the whole file instead
 			if (ev.data?.t === "whole") {
 				loadMode = "download";
@@ -1047,6 +1220,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (ev.data?.t !== "block") return;
 			workerRequests++;
 			workerBytes += ev.data.data.length;
+			recordShared(ev.data.start, ev.data.data);
 			for (const w of rasterWorkers) if (w() !== ev.target) w().postMessage(ev.data);
 		};
 		let workerRequests = 0;
@@ -1054,6 +1228,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const buildAt = epochNow();
 		let wasmWaitMs = 0;
 		let workerBootMs = 0;
+		let coreBootMs = 0;
+		let glInitMs = 0;
 		void pdfium.then(() => {
 			wasmWaitMs = epochNow() - buildAt;
 		});
@@ -1062,16 +1238,47 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			corePorts.push(channel.port2);
 			lanePorts.push(channel.port1);
 		}
+		const wantEager = !tileCache && targetFraction === undefined && !coreOptions.initialOffset && !coreOptions.initialCamera;
+		const initialOpts: CoreOptions = { ...defaultOptions, ...coreOptions };
+		const initialBakeTag =
+			compositor !== "canvas2d"
+				? ""
+				: initialOpts.dark
+					? `@${initialOpts.gamma}|${initialOpts.paper.join()}|${initialOpts.ink.join()}`
+					: `@${initialOpts.gamma}`;
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
 		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false) => {
-			Promise.all([pdfium, opening.then(() => (i > 0 && !blob ? Promise.race([firstOpened, new Promise((r) => setTimeout(r, STAGGER_MAX_MS))]) : undefined))]).then(([module]) => {
+			Promise.all([pdfium, opening.then(() => (i > primaryLane ? Promise.race([firstOpened, new Promise((r) => setTimeout(r, STAGGER_MAX_MS))]) : undefined))]).then(([module]) => {
 				if (destroyed) return;
 				// A full file that arrived before this worker (e.g. after a retry or respawn) replaces range requests.
-				const first = restart ? !opened : i === 0;
-				const sizes: SizeHint | undefined = !first ? undefined : blob ? { all: true } : sizeHint;
+				const first = !opened && (restart || i === primaryLane);
+				const sizes: SizeHint | undefined = !first ? undefined : blob ? blobSizeHint : sizeHint;
+				const eagerTile =
+					first && !restart && wantEager
+						? {
+								page: targetPage,
+								bakeTag: initialBakeTag,
+								...(compositor === "canvas2d" && { bake: { gamma: initialOpts.gamma, tone: initialOpts.dark ? [...initialOpts.paper, ...initialOpts.ink] : null } }),
+							}
+						: undefined;
 				// the racing download finished first: the document opens from it
-				if (i === 0 && blob && loadMode === "race") loadMode = "whole";
-				const init: ToRaster = { t: "init", source: blob ? blobSource(blob) : docSource!, port, wasmUrl, ...(pdfiumJsUrl && { pdfiumJsUrl }), password: latestPassword, sizes, ...(lowMemory && { lowMemory }) };
+				if (first && blob && loadMode === "race") loadMode = "whole";
+				const sourceForLane: DocSource = blob
+					? blobSource(blob)
+					: docSource!.kind === "url" && sharedSeeds.length > 0
+						? { ...docSource!, seeds: [...(docSource!.seeds ?? []), ...sharedSeeds] }
+						: docSource!;
+				const init: ToRaster = {
+					t: "init",
+					source: sourceForLane,
+					port,
+					wasmUrl,
+					...(pdfiumJsUrl && { pdfiumJsUrl }),
+					password: latestPassword,
+					sizes,
+					...(lowMemory && { lowMemory }),
+					...(eagerTile && { eagerTile }),
+				};
 				try {
 					worker.postMessage(module && !lowMemory ? { ...init, module } : init, [port]);
 				} catch {
@@ -1083,10 +1290,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		let lanesTaken = 0;
 		let lostWorkers = 0;
 		const workerLost = (name: string, ev: ErrorEvent) => {
+			spawnRemaining();
 			if (++lostWorkers === n) workerFailed(name, ev);
 		};
-		// Workers take lanes in boot order, so the document opens on whichever loads first; the pool skips lanes nobody took.
-		for (let k = 0; k < n; k++) {
+		const spawnRaster = (k: number) => {
 			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev));
 			rasterWorkers.push(current);
 			void booted.then((worker) => {
@@ -1096,12 +1303,29 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				laneWorkers[i] = current;
 				initLane(worker, i, lanePorts[i]!);
 			});
+		};
+		const spawnRemaining = () => {
+			if (spawnedRest || destroyed) return;
+			spawnedRest = true;
+			clearWatchdog();
+			for (let k = 1; k < n; k++) spawnRaster(k);
+		};
+		// Start lane 0 immediately; stagger secondary workers until the first opens (or 300ms if lane 0 fails to boot) to avoid N-way WASM init contention on TTFP.
+		if (n > 0) spawnRaster(0);
+		if (n > 1) {
+			staggerWatchdog = setTimeout(() => {
+				if (!destroyed && lanesTaken === 0) spawnRemaining();
+			}, 300);
+			void firstOpened.then(() => spawnRemaining());
 		}
 		/** A fresh worker for lane `i`; returns the port the core's end of that lane switches to. */
 		const restartRaster = (i: number, lowMemory: boolean) => {
 			const channel = new MessageChannel();
 			const { current, booted } = spawn("raster", `lector-raster-${i}`, relay, (ev) => workerLost(`lector-raster-${i}`, ev));
-			rasterWorkers.push(current);
+			const prev = laneWorkers[i];
+			const idx = prev ? rasterWorkers.indexOf(prev) : -1;
+			if (idx >= 0) rasterWorkers[idx] = current;
+			else rasterWorkers.push(current);
 			laneWorkers[i] = current;
 			void booted.then((worker) => {
 				if (!destroyed) initLane(worker, i, channel.port1, true, lowMemory);
@@ -1176,6 +1400,20 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		// hosts give up on a lost context after a few visible seconds: hand over a canvas ourselves before then
 		const switchWatchdog = visibleTimer(SWITCH_WATCHDOG_MS, handOverCanvas);
 		cleanups.push(() => switchWatchdog.stop());
+		let autoFetchTimer: ReturnType<typeof setTimeout> | null = null;
+		const triggerAutoFetch = () => {
+			if (autoFetchTimer) {
+				clearTimeout(autoFetchTimer);
+				autoFetchTimer = null;
+			}
+			if (autoFetch && !blob && !destroyed) void fetchAll().catch(() => {});
+		};
+		cleanups.push(() => {
+			if (autoFetchTimer) {
+				clearTimeout(autoFetchTimer);
+				autoFetchTimer = null;
+			}
+		});
 		const handleEvent = (e: CoreEvent) => {
 			if (e.type === "need-canvas") {
 				handOverCanvas();
@@ -1185,10 +1423,20 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else if (e.type === "compositor" || e.type === "restored") switchWatchdog.stop();
 			if (e.type === "raster-worker") {
 				if (destroyed) return;
-				laneWorkers[e.index]?.().terminate();
+				const old = laneWorkers[e.index];
+				old?.().terminate();
 				if (e.action === "retire") {
+					if (old) {
+						const idx = rasterWorkers.indexOf(old);
+						if (idx >= 0) rasterWorkers.splice(idx, 1);
+					}
+					retiredLanes.add(e.index);
+					if (!opened && e.index === primaryLane) {
+						while (retiredLanes.has(primaryLane)) primaryLane++;
+					}
 					// workers waiting to parse from the first one's blocks stop waiting
 					resolveFirstOpened();
+					spawnRemaining();
 					return;
 				}
 				const port = restartRaster(e.index, e.lowMemory);
@@ -1229,8 +1477,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				flights.get(e.id)?.(e.landed);
 				flights.delete(e.id);
 			} else if (e.type === "painted") {
-				// Range loading: the first page is up; now fetch the rest in the background.
-				if (autoFetch && !blob) void fetchAll().catch(() => {});
+				// Range loading: wait for page 1 to sharpen (or 1.5s max) before starting the background full download so it does not compete with sharp tiles.
+				if (autoFetch && !blob && !autoFetchTimer) autoFetchTimer = setTimeout(triggerAutoFetch, 1500);
 				else if (!autoFetch && !loadTimings) stream?.stop();
 				if (!loadTimings && readyAt) {
 					const paintedAt = e.timing?.paintedAt ?? epochNow();
@@ -1250,12 +1498,19 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						requestsBeforePaint: net.requests + workerRequests,
 						kbBeforePaint: Math.round((loadMode === "range" ? fetchBytes + workerBytes : loadMode === "race" ? net.bytes + workerBytes : loadMode === "memory" ? 0 : fileBytes) / 1024),
 						ttfbMs: net.firstByteAt ? net.firstByteAt - startedAt : 0,
+						supportProbeMs,
+						blobWrapMs,
+						coreBootMs,
+						glInitMs,
+						...(e.timing?.firstTileRasterMs !== undefined && { firstTileRasterMs: e.timing.firstTileRasterMs }),
 					};
 					if (onEvent) {
 						const load: CoreEvent = { type: "load", timings: loadTimings };
 						queueMicrotask(() => host(() => onEvent(load)));
 					}
 				}
+			} else if (e.type === "sharp" && e.cause === "load") {
+				triggerAutoFetch();
 			} else if (e.type === "ready") {
 				readyAt ||= epochNow();
 				openTiming = e.timing;
@@ -1298,7 +1553,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		let core: ViewerCore | null = null;
 		const debug = !!(globalThis as { __lectorEngineDebug?: boolean }).__lectorEngineDebug;
 		const mainThreadCore = (target: HTMLCanvasElement, ports: MessagePort[], options: Partial<CoreOptions>, soft: boolean) => {
+			const t0 = performance.now();
 			const c = new ViewerCore(target, ports, handleEvent, (cb) => requestAnimationFrame(cb), options, soft);
+			glInitMs = performance.now() - t0;
 			core = c;
 			const g = globalThis as { __core?: ViewerCore };
 			cleanups.push(() => {
@@ -1357,7 +1614,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				(ev: MessageEvent<CoreEvent | CoreReply>) => {
 					const data = ev.data;
 					if ("type" in data) handleEvent(data);
-					else if (data.t === "core-started") unconfirmed = null;
+					else if (data.t === "core-started") {
+						unconfirmed = null;
+						glInitMs = data.glInitMs;
+					}
 					else if (data.t === "core-failed" && !destroyed) coreFailed(data.ports, data.reason);
 				},
 				(ev) => {
@@ -1383,6 +1643,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			};
 			spawned.booted.then((w) => {
 				if (destroyed) return;
+				coreBootMs = epochNow() - buildAt;
 				worker = w;
 				w.postMessage({ t: "init", canvas: offscreen, ports: corePorts, options: coreOptions, debug, software }, [offscreen, ...corePorts]);
 				for (const msg of pendingInput.splice(0)) toWorker(msg);
@@ -1406,7 +1667,68 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		document.addEventListener("visibilitychange", syncHidden);
 		cleanups.push(() => document.removeEventListener("visibilitychange", syncHidden));
 
+		// Coalesce high-rate wheel & pointermove events into one message per rAF for offscreen workers.
+		let pendingWheel: Extract<InputMsg, { type: "wheel" }> | null = null;
+		let pendingMove: Extract<InputMsg, { type: "pointer" }> | null = null;
+		let inputRaf = 0;
+		const flushInput = () => {
+			if (inputRaf) {
+				cancelAnimationFrame(inputRaf);
+				inputRaf = 0;
+			}
+			if (pendingWheel) {
+				const w = pendingWheel;
+				pendingWheel = null;
+				if (core) core.handle(w);
+				else postToCore({ t: "input", msg: w });
+			}
+			if (pendingMove) {
+				const m = pendingMove;
+				pendingMove = null;
+				if (core) core.handle(m);
+				else postToCore({ t: "input", msg: m });
+			}
+		};
+		cleanups.push(() => {
+			if (inputRaf) cancelAnimationFrame(inputRaf);
+			inputRaf = 0;
+			pendingWheel = null;
+			pendingMove = null;
+		});
+		const scheduleInputFlush = () => {
+			if (!inputRaf) {
+				inputRaf = requestAnimationFrame(() => {
+					inputRaf = 0;
+					flushInput();
+				});
+			}
+		};
 		const send = (msg: InputMsg) => {
+			if (msg.type === "wheel" && !core) {
+				if (pendingWheel && pendingWheel.ctrl === msg.ctrl && pendingWheel.mode === msg.mode) {
+					pendingWheel.dx += msg.dx;
+					pendingWheel.dy += msg.dy;
+					pendingWheel.x = msg.x;
+					pendingWheel.y = msg.y;
+				} else {
+					flushInput();
+					pendingWheel = { ...msg };
+				}
+				scheduleInputFlush();
+				return;
+			}
+			if (msg.type === "pointer" && msg.phase === "move" && !core && msg.kind !== "touch") {
+				if (pendingMove && pendingMove.id === msg.id && pendingMove.buttons === msg.buttons) {
+					pendingMove.x = msg.x;
+					pendingMove.y = msg.y;
+				} else {
+					flushInput();
+					pendingMove = { ...msg };
+				}
+				scheduleInputFlush();
+				return;
+			}
+			flushInput();
 			if (core) core.handle(msg);
 			else postToCore({ t: "input", msg });
 		};
