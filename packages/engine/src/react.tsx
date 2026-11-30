@@ -25,9 +25,9 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 ) {
 	const container = useRef<HTMLDivElement>(null);
 	const [viewer, setViewer] = useState<Viewer | null>(null);
-	const latest = useRef({ onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl });
+	const latest = useRef({ onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize });
 	useLayoutEffect(() => {
-		latest.current = { onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl };
+		latest.current = { onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize };
 	});
 	// compared by value: an inline `{ key }` object must not recreate the viewer every render
 	const tileCacheKey = JSON.stringify(tileCache ?? false);
@@ -50,7 +50,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			interceptFind,
 			rangeLoading,
 			autoFetch,
-			fileSize,
+			fileSize: latest.current.fileSize,
 			tileCache: latest.current.tileCache,
 			signal: ac.signal,
 			...latest.current.options,
@@ -83,7 +83,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			latest.current.onViewer?.(null);
 		};
 		// A new password reopens the document; `viewer.unlock` retries without remounting.
-	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, tileCacheKey]);
+	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, tileCacheKey]);
 
 	const optionsKey = JSON.stringify(options ?? {});
 	useEffect(() => {

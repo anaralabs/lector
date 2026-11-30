@@ -28,7 +28,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, totalFromContentRange, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { findStartxref, mergeXref, pagePathObjects, parseXrefAsync } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -298,15 +298,17 @@ async function rangeBytes(url: string, start: number, end: number, net: NetCount
 	try {
 		net.requests++;
 		// no-store: the HTTP cache lets one request per URL through at a time, which would serialise these
-		const res = await fetchRetrying(url, { credentials: "same-origin", cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` }, signal });
+		const init: RequestInit = { credentials: "same-origin", cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` }, signal };
+		// Fast-path probes with caller-supplied fileSize never retry (matching the standard probe) so CORS preflight rejections fall back at once.
+		const res = expectedLength !== undefined ? await fetch(url, init) : await fetchRetrying(url, init);
 		net.firstByteAt ||= epochNow();
 		if (res.status !== 206 || (res.headers.get("Content-Encoding") ?? "identity") !== "identity") {
 			void res.body?.cancel().catch(() => {});
 			return null;
 		}
 		if (expectedLength !== undefined) {
-			const total = totalFromContentRange(res.headers.get("Content-Range"));
-			if (total !== null && total !== expectedLength) {
+			const m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/i.exec(res.headers.get("Content-Range") ?? "");
+			if (!m || Number(m[1]) !== start || Number(m[2]) !== end - 1 || Number(m[3]) !== expectedLength) {
 				void res.body?.cancel().catch(() => {});
 				return null;
 			}
@@ -651,8 +653,10 @@ export async function openUrl(
 			const lin = readLinearization(first, fileSize);
 			if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
 			else await prefetchPagePath(store, tailStart, target).catch(() => {});
+			if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 			return { length: fileSize, seeds: store.seeds() };
 		}
+		if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 	}
 	const askedAt = epochNow();
 	// A server that refuses the ranged request (e.g. a CORS preflight for `Range`) still serves the plain one, so the probe is not retried.
@@ -871,11 +875,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	const targetPage = target && "page" in target ? target.page : (coreOptions.initialPage ?? 0);
 	const targetFraction = target && "fraction" in target ? target.fraction : undefined;
 	const sizeHint: SizeHint = { all: false, pages: [targetPage], fraction: targetFraction };
-	const blobSizeHint: SizeHint = { all: false, pages: [targetPage], fraction: targetFraction, maxAll: 32 };
 	let opening: Promise<void>;
 	// Every download this viewer starts (probe, seeds, the background full file) stops with it.
 	const network = new AbortController();
 	let sourceUrl: string | undefined;
+	let destroyed = false;
 	/** downloaded once more by a worker whose blob opens as a cut-off file */
 	const refetchUrl = () => sourceUrl ?? (sourceUrlOption ? new URL(sourceUrlOption, location.href).href : undefined);
 	const blobSource = (b: Blob): DocSource => {
@@ -883,6 +887,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		return url ? { kind: "blob", blob: b, url } : { kind: "blob", blob: b };
 	};
 	const open = (resolved: string | ArrayBuffer | Uint8Array): Promise<void> => {
+		if (destroyed) return Promise.resolve();
 		if (typeof resolved !== "string") {
 			const t0 = performance.now();
 			blob = new Blob([(resolved instanceof Uint8Array ? resolved : new Uint8Array(resolved)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" });
@@ -911,15 +916,13 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	};
 	const pending = isPending(source);
 	if (typeof source === "string") sourceUrl = new URL(source, location.href).href;
-	// The workers boot (and pdfium compiles) while a pending source settles or a byte buffer wraps into a Blob; fetchMs is that wait plus any download after it.
+	// Direct byte buffers are snapshotted synchronously into a Blob so caller mutation/transfer cannot corrupt them; pending sources and URLs settle asynchronously while workers boot.
 	opening = (
 		pending
 			? Promise.resolve(source).then(open, (err: unknown) => {
 					throw err instanceof EngineError ? err : new EngineError(`Failed to fetch PDF: ${String((err as Error)?.message ?? err)}`, "fetch", "document-load");
 				})
-			: typeof source === "string"
-				? open(source)
-				: Promise.resolve().then(() => open(source))
+			: open(source)
 	).then(() => {
 		if (pending || typeof source === "string") fetchMs = epochNow() - startedAt;
 		if (pending && !fetchBytes) fetchBytes = blob?.size ?? 0;
@@ -943,7 +946,6 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	// Everything acquired from here on is released in reverse order by `destroy`,
 	// or right away if construction fails part-way (the caller gets no viewer).
 	const cleanups: (() => void)[] = [() => network.abort()];
-	let destroyed = false;
 	const release = () => {
 		for (const fn of cleanups.splice(0).reverse()) {
 			try {
@@ -962,7 +964,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		: null;
 	aborted?.catch(() => {});
 	const onCreateAbort = () => {
-		network.abort();
+		destroyed = true;
+		release();
 		rejectAbort?.(new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load"));
 	};
 	signal?.addEventListener("abort", onCreateAbort, { once: true });
@@ -1169,11 +1172,26 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const pdfium = pdfiumJsUrl ? Promise.resolve(undefined) : preloadPdfium(wasmUrl);
 		/** workers that start late (after the first opened) need the password that worked, not the initial one */
 		let latestPassword = password;
-		let resolveFirstOpened: () => void = () => {};
+		let resolveFirstOpenedRaw: () => void = () => {};
+		let isFirstOpened = false;
 		// Secondary workers stagger until the first has opened the document (avoiding N-way WASM instantiation contention on TTFP, and sharing range blocks).
 		const firstOpened = new Promise<void>((resolve) => {
-			resolveFirstOpened = resolve;
+			resolveFirstOpenedRaw = resolve;
 		});
+		const resolveFirstOpened = () => {
+			isFirstOpened = true;
+			resolveFirstOpenedRaw();
+		};
+		const waitFirstOpened = () => {
+			if (isFirstOpened) return Promise.resolve();
+			return new Promise<void>((resolve) => {
+				const t = setTimeout(resolve, STAGGER_MAX_MS);
+				void firstOpened.then(() => {
+					clearTimeout(t);
+					resolve();
+				});
+			});
+		};
 		let spawnedRest = false;
 		let primaryLane = 0;
 		const retiredLanes = new Set<number>();
@@ -1229,13 +1247,22 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				: initialOpts.dark
 					? `@${initialOpts.gamma}|${initialOpts.paper.join()}|${initialOpts.ink.join()}`
 					: `@${initialOpts.gamma}`;
+		let initialLanesInited = 0;
+		let lanesTaken = 0;
+		let lostWorkers = 0;
+		const maybeClearSharedSeeds = () => {
+			if (initialLanesInited + lostWorkers >= n) {
+				sharedSeeds.length = 0;
+				sharedSeedBytes = 0;
+			}
+		};
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
 		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false) => {
-			Promise.all([pdfium, opening.then(() => (i > primaryLane ? Promise.race([firstOpened, new Promise((r) => setTimeout(r, STAGGER_MAX_MS))]) : undefined))]).then(([module]) => {
+			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => {
 				if (destroyed) return;
 				// A full file that arrived before this worker (e.g. after a retry or respawn) replaces range requests.
 				const first = !opened && (restart || i === primaryLane);
-				const sizes: SizeHint | undefined = !first ? undefined : blob ? blobSizeHint : sizeHint;
+				const sizes: SizeHint | undefined = !first ? undefined : blob ? { all: true } : sizeHint;
 				const eagerTile =
 					first && !restart && wantEager
 						? {
@@ -1268,13 +1295,16 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					// a browser that cannot clone compiled modules to workers
 					worker.postMessage(init, [port]);
 				}
+				if (!restart) {
+					initialLanesInited++;
+					maybeClearSharedSeeds();
+				}
 			}, () => {});
 		};
-		let lanesTaken = 0;
-		let lostWorkers = 0;
 		const workerLost = (name: string, ev: ErrorEvent) => {
 			spawnRemaining();
 			if (++lostWorkers === n) workerFailed(name, ev);
+			maybeClearSharedSeeds();
 		};
 		const spawnRaster = (k: number) => {
 			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev));
@@ -1687,8 +1717,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 		};
 		const send = (msg: InputMsg) => {
-			if (msg.type === "wheel" && !core) {
-				if (pendingWheel && pendingWheel.ctrl === msg.ctrl && pendingWheel.mode === msg.mode) {
+			if (msg.type === "wheel" && !core && !msg.ctrl) {
+				if (pendingWheel && pendingWheel.mode === msg.mode) {
 					pendingWheel.dx += msg.dx;
 					pendingWheel.dy += msg.dy;
 					pendingWheel.x = msg.x;
@@ -1716,6 +1746,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else postToCore({ t: "input", msg });
 		};
 		const command = (cmd: Command) => {
+			flushInput();
 			if (core) core.command(cmd);
 			else postToCore({ t: "command", cmd });
 		};
