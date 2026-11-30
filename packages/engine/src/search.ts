@@ -83,7 +83,10 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 		const c = codes[i]!;
 		// Fast ASCII path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase() for >95% of PDF chars.
 		if (c < 0x80) {
-			if (c === 0x02) continue; // PDFium line-end hyphen marker
+			if (c === 0x02) {
+				prevBase = "\x02";
+				continue; // PDFium line-end hyphen marker
+			}
 			if (c === 0 || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x0c || c === 0x0b) {
 				if (!space && outCodes.length > 0) {
 					outCodes.push(0x20);

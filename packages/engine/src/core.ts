@@ -2712,7 +2712,10 @@ export class ViewerCore {
 	private dropTile(tile: Tile) {
 		this.tiles.delete(tile.key);
 		this.tilesByPage.get(tile.page)?.delete(tile);
-		if (tile.tex) this.gl.free(tile.tex, tile.w, tile.h);
+		if (tile.tex) {
+			this.gl.free(tile.tex, tile.w, tile.h);
+			tile.tex = null;
+		}
 	}
 
 
@@ -2763,6 +2766,7 @@ export class ViewerCore {
 	 */
 	private evict(frameId: number) {
 		const budget = this.budgetBytes();
+		if (this.gl.textureBytes > budget) this.gl.trim?.();
 		if (this.gl.textureBytes <= budget) {
 			if (this.evicting === 0) return;
 		} else if (this.evicting === 0) this.evicting = budget * 0.85;
@@ -2773,6 +2777,7 @@ export class ViewerCore {
 			const t = this.oldestTile(frameId, false);
 			if (!t) break;
 			this.dropTile(t);
+			this.gl.trim?.();
 		}
 		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
 		// Still over: give up look-ahead tiles too (never what is on screen, nor a
@@ -2781,6 +2786,7 @@ export class ViewerCore {
 			const t = this.oldestTile(frameId, true);
 			if (!t) break;
 			this.dropTile(t);
+			this.gl.trim?.();
 		}
 	}
 

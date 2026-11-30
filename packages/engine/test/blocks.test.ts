@@ -229,4 +229,34 @@ test("trimTo evicts down to target without permanently lowering max, and seeded 
 	assert.equal(cache.bytes, 2 * G);
 	for (let i = 0; i < 6; i++) cache.seed(i * G, buf.slice(i * G, (i + 1) * G));
 	assert.equal(cache.bytes, 6 * G);
+	cache.trimTo(0);
+	assert.equal(cache.bytes, 0, "trimTo(0) empties the cache");
+	cache.setMax(3 * G);
+	for (let i = 0; i < 5; i++) cache.seed(i * G, buf.slice(i * G, (i + 1) * G));
+	assert.equal(cache.bytes, 3 * G);
+});
+
+test("oversized read past cache cap avoids storing immediately-evicted granules and keeps detached buffers", () => {
+	const G = 16 * 1024;
+	const bigLen = 2 * 1024 * 1024; // 2 MiB file
+	const big = Uint8Array.from({ length: bigLen }, (_, i) => (i * 17) & 0xff);
+	let peakBytes = 0;
+	const cache = new BlockCache(
+		bigLen,
+		{ size: () => 256 * 1024, fetch: (s, e) => big.slice(s, e) },
+		{
+			max: 128 * 1024, // 8 granules
+			granule: G,
+			onFetched: () => {
+				peakBytes = Math.max(peakBytes, cache.bytes);
+			},
+		},
+	);
+	const out = new Uint8Array(1024 * 1024);
+	assert.ok(cache.read(0, out.length, out, 0));
+	assert.deepEqual(out, big.subarray(0, out.length));
+	assert.ok(peakBytes <= 128 * 1024, `expected peak cache bytes <= 128 KiB, got ${peakBytes}`);
+	assert.ok(cache.bytes <= 128 * 1024);
+	const blocks = (cache as unknown as { blocks: Map<number, Uint8Array> }).blocks;
+	for (const v of blocks.values()) assert.equal(v.buffer.byteLength, G);
 });

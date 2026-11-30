@@ -118,7 +118,11 @@ export class GLCompositor implements Compositor {
 	private tilePool: WebGLTexture[] = [];
 	private static readonly TILE_POOL_MAX = 32;
 	private static readonly TILE_SIZE = 512;
-	textureBytes = 0;
+	private activeBytes = 0;
+	private pooledBytes = 0;
+	get textureBytes() {
+		return this.activeBytes + this.pooledBytes;
+	}
 	/**
 	 * The context is lost (GPU reset, resource pressure): nothing draws until
 	 * it is restored. Every texture is gone by then; the owner re-uploads.
@@ -160,9 +164,10 @@ export class GLCompositor implements Compositor {
 		target.addEventListener(
 			"webglcontextrestored",
 			() => {
-				this.textureBytes = 0;
+				this.activeBytes = 0;
+				this.pooledBytes = 0;
 				this.tilePool = [];
-				this.mode = null;
+				this.resetState();
 				try {
 					this.build();
 				} catch (err) {
@@ -239,7 +244,8 @@ export class GLCompositor implements Compositor {
 			gl.getExtension("WEBGL_lose_context")?.loseContext();
 		}
 		this.tilePool = [];
-		this.textureBytes = 0;
+		this.activeBytes = 0;
+		this.pooledBytes = 0;
 	}
 
 	private programs(pairs: [string, string][]): WebGLProgram[] {
@@ -258,27 +264,31 @@ export class GLCompositor implements Compositor {
 			gl.linkProgram(p);
 			return { p, v, f };
 		});
-		for (const { p, v, f } of built) {
-			if (!gl.isContextLost()) {
-				for (const s of [v, f]) {
-					if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-						const log = infoLog(gl.getShaderInfoLog(s));
-						gl.deleteShader(v);
-						gl.deleteShader(f);
-						throw new Error(`lector-engine: shader failed to compile${log}`);
+		try {
+			for (const { p, v, f } of built) {
+				if (!gl.isContextLost()) {
+					for (const s of [v, f]) {
+						if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+							const log = infoLog(gl.getShaderInfoLog(s));
+							throw new Error(`lector-engine: shader failed to compile${log}`);
+						}
+					}
+					if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+						const log = infoLog(gl.getProgramInfoLog(p));
+						throw new Error(`lector-engine: shader program failed to link${log}`);
 					}
 				}
-				if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-					const log = infoLog(gl.getProgramInfoLog(p));
-					gl.deleteShader(v);
-					gl.deleteShader(f);
-					throw new Error(`lector-engine: shader program failed to link${log}`);
-				}
 			}
-			gl.deleteShader(v);
-			gl.deleteShader(f);
+			return built.map((b) => b.p);
+		} catch (err) {
+			for (const { p } of built) gl.deleteProgram(p);
+			throw err;
+		} finally {
+			for (const { v, f } of built) {
+				gl.deleteShader(v);
+				gl.deleteShader(f);
+			}
 		}
-		return built.map((b) => b.p);
 	}
 
 	resize(w: number, h: number) {
@@ -292,6 +302,8 @@ export class GLCompositor implements Compositor {
 		const gl = this.gl;
 		const canPool = w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && !this.lost && !gl.isContextLost();
 		const pooled = canPool ? this.tilePool.pop() : undefined;
+		const bytes = w * h * 4;
+		if (pooled) this.pooledBytes = Math.max(0, this.pooledBytes - bytes);
 		const tex = pooled ?? gl.createTexture();
 		if (!tex) return null; // context lost
 		gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -304,17 +316,20 @@ export class GLCompositor implements Compositor {
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 		}
-		this.textureBytes += w * h * 4;
+		this.activeBytes += bytes;
 		return tex;
 	}
 
 	free(tex: unknown, w: number, h: number) {
+		if (this.tilePool.includes(tex as WebGLTexture)) return;
+		const bytes = w * h * 4;
+		this.activeBytes = Math.max(0, this.activeBytes - bytes);
 		if (w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && this.tilePool.length < GLCompositor.TILE_POOL_MAX && !this.lost && !this.gl.isContextLost()) {
 			this.tilePool.push(tex as WebGLTexture);
+			this.pooledBytes += bytes;
 		} else {
 			this.gl.deleteTexture(tex as WebGLTexture);
 		}
-		this.textureBytes -= w * h * 4;
 	}
 
 	trim() {
@@ -322,6 +337,7 @@ export class GLCompositor implements Compositor {
 			for (const tex of this.tilePool) this.gl.deleteTexture(tex);
 		}
 		this.tilePool = [];
+		this.pooledBytes = 0;
 	}
 
 	begin(clear: [number, number, number]) {

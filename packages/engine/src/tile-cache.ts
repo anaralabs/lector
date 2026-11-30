@@ -77,8 +77,8 @@ export class TileCache {
 	private queue: { id: string; page: number; pixels: Uint8Array | ImageBitmap; w: number; h: number; ownBitmap?: boolean }[] = [];
 	private busy = false;
 	private off = false;
-	/** estimated total bytes across all documents in IDB (-1 until scanned once); avoids full-store cursor scan on every write */
-	private estimatedTotalBytes = -1;
+	/** shared metadata key in the same IDB store (no `at` field, so excluded from the `at` index) */
+	private static readonly META_KEY = "__meta__";
 	readonly ready: Promise<void>;
 
 	private doc: string;
@@ -95,8 +95,10 @@ export class TileCache {
 	private async init() {
 		if (!tileCacheSupported()) throw new Error("unsupported");
 		const db = await openDb();
+		if (this.off) return;
 		const prefix = `${this.doc}|`;
 		const keys = await req(db.transaction(STORE).objectStore(STORE).getAllKeys(IDBKeyRange.bound(prefix, `${prefix}￿`)));
+		if (this.off) return;
 		for (const k of keys) this.keys.add(String(k).slice(prefix.length));
 		this.db = db;
 	}
@@ -206,13 +208,40 @@ export class TileCache {
 
 	private async write(key: string, blob: Blob, w: number, h: number) {
 		const db = this.db;
-		if (!db) return;
+		if (!db || this.off) return;
+		const id = `${this.doc}|${key}`;
 		const tx = db.transaction(STORE, "readwrite");
-		tx.objectStore(STORE).put({ doc: this.doc, blob, w, h, size: blob.size, at: Date.now() } satisfies Entry, `${this.doc}|${key}`);
+		const store = tx.objectStore(STORE);
+		let needsEvict = false;
+		const metaReq = store.get(TileCache.META_KEY);
+		const prevReq = store.get(id);
+		let metaDone = false;
+		let prevDone = false;
+		const finishWrite = () => {
+			if (!metaDone || !prevDone) return;
+			const meta = metaReq.result as { total: number } | undefined;
+			const prev = prevReq.result as Entry | undefined;
+			store.put({ doc: this.doc, blob, w, h, size: blob.size, at: Date.now() } satisfies Entry, id);
+			if (meta && Number.isFinite(meta.total)) {
+				const nextTotal = Math.max(0, meta.total - (prev?.size ?? 0) + blob.size);
+				store.put({ total: nextTotal }, TileCache.META_KEY);
+				needsEvict = nextTotal > this.budgetBytes;
+			} else {
+				needsEvict = true;
+			}
+		};
+		metaReq.onsuccess = () => {
+			metaDone = true;
+			finishWrite();
+		};
+		prevReq.onsuccess = () => {
+			prevDone = true;
+			finishWrite();
+		};
 		await done(tx);
+		if (this.off) return;
 		this.keys.add(key);
-		if (this.estimatedTotalBytes >= 0) this.estimatedTotalBytes += blob.size;
-		if (this.estimatedTotalBytes < 0 || this.estimatedTotalBytes > this.budgetBytes) await this.evict(db);
+		if (needsEvict) await this.evict(db);
 	}
 
 	/** Deletes the least recently used bitmaps (any document) until the store fits 85% of the budget. */
@@ -232,19 +261,17 @@ export class TileCache {
 				return;
 			}
 			// Still inside the request callback, so the transaction is active for the deletes.
-			if (total <= this.budgetBytes) {
-				this.estimatedTotalBytes = total;
-				return;
+			if (total > this.budgetBytes) {
+				const prefix = `${this.doc}|`;
+				for (const row of rows) {
+					if (total <= this.budgetBytes * 0.85) break;
+					store.delete(row.key);
+					total -= row.size;
+					const k = String(row.key);
+					if (k.startsWith(prefix)) this.keys.delete(k.slice(prefix.length));
+				}
 			}
-			const prefix = `${this.doc}|`;
-			for (const row of rows) {
-				if (total <= this.budgetBytes * 0.85) break;
-				store.delete(row.key);
-				total -= row.size;
-				const k = String(row.key);
-				if (k.startsWith(prefix)) this.keys.delete(k.slice(prefix.length));
-			}
-			this.estimatedTotalBytes = total;
+			store.put({ total }, TileCache.META_KEY);
 		};
 		return done(tx);
 	}

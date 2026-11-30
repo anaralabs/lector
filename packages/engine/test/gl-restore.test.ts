@@ -75,3 +75,96 @@ test("shader errors carry the driver's info log when it has one", () => {
 		},
 	);
 });
+
+test("GLCompositor pools 512x512 textures, tracks pooled VRAM, prevents double-free, resets state on restore, and cleans up failed shader batches", () => {
+	let createdTex = 0;
+	let deletedTex = 0;
+	let texStorageCalls = 0;
+	let createdProgs = 0;
+	let deletedProgs = 0;
+	let createdShaders = 0;
+	let deletedShaders = 0;
+	let blendEnables = 0;
+	let compiles = true;
+	const gl = new Proxy(
+		{
+			BLEND: 0x0be2,
+			SRC_ALPHA: 0x0302,
+			ONE_MINUS_SRC_ALPHA: 0x0303,
+			DST_COLOR: 0x0306,
+			ZERO: 0,
+			TEXTURE_2D: 0x0de1,
+			RGBA8: 0x8058,
+			RGBA: 0x1908,
+			UNSIGNED_BYTE: 0x1401,
+			getShaderParameter: () => compiles,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({ id: ++createdShaders }),
+			deleteShader: () => { deletedShaders++; },
+			createProgram: () => ({ id: ++createdProgs }),
+			deleteProgram: () => { deletedProgs++; },
+			createTexture: () => ({ id: ++createdTex }),
+			deleteTexture: () => { deletedTex++; },
+			texStorage2D: () => { texStorageCalls++; },
+			enable: (cap: number) => { if (cap === 0x0be2) blendEnables++; },
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), { width: 0, height: 0, getContext: () => gl }) as unknown as OffscreenCanvas;
+	const comp = new GLCompositor(canvas);
+	const px512 = new Uint8Array(512 * 512 * 4);
+	const t1 = comp.upload(px512, 512, 512);
+	assert.equal(createdTex, 1);
+	assert.equal(texStorageCalls, 1);
+	assert.equal(comp.textureBytes, 512 * 512 * 4);
+
+	// Free parks 512x512 in pool; textureBytes still reflects live GPU VRAM; double-free is ignored.
+	comp.free(t1, 512, 512);
+	comp.free(t1, 512, 512);
+	assert.equal(deletedTex, 0);
+	assert.equal(comp.textureBytes, 512 * 512 * 4);
+
+	// Reuse skips createTexture and texStorage2D.
+	const t2 = comp.upload(px512, 512, 512);
+	assert.equal(t2, t1);
+	assert.equal(createdTex, 1);
+	assert.equal(texStorageCalls, 1);
+	assert.equal(comp.textureBytes, 512 * 512 * 4);
+
+	// Non-512 texture is deleted immediately on free.
+	const tSmall = comp.upload(new Uint8Array(64 * 64 * 4), 64, 64);
+	comp.free(tSmall, 64, 64);
+	assert.equal(deletedTex, 1);
+
+	// trim() actually deletes pooled textures and drops textureBytes.
+	comp.free(t2, 512, 512);
+	comp.trim();
+	assert.equal(deletedTex, 2);
+	assert.equal(comp.textureBytes, 0);
+
+	// Restore resets cached blend state so blending is re-enabled on next solid draw.
+	comp.drawRect(0, 0, 10, 10, [1, 0, 0, 0.5], "alpha");
+	const beforeRestoreBlends = blendEnables;
+	canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+	canvas.dispatchEvent(new Event("webglcontextrestored"));
+	comp.drawRect(0, 0, 10, 10, [1, 0, 0, 0.5], "alpha");
+	assert.ok(blendEnables > beforeRestoreBlends, "blend state reset after context restore");
+
+	// Failed shader rebuild cleans up every created shader and program in the batch.
+	const progsBeforeFail = createdProgs;
+	const delProgsBeforeFail = deletedProgs;
+	const shadersBeforeFail = createdShaders;
+	const delShadersBeforeFail = deletedShaders;
+	compiles = false;
+	canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+	canvas.dispatchEvent(new Event("webglcontextrestored"));
+	assert.equal(deletedProgs - delProgsBeforeFail, createdProgs - progsBeforeFail, "all failed programs deleted");
+	assert.equal(deletedShaders - delShadersBeforeFail, createdShaders - shadersBeforeFail, "all failed shaders deleted");
+	comp.dispose();
+});
