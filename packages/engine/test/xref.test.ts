@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findStartxref, pagePathObjects, parseXref } from "../src/xref.ts";
+import { deflateSync } from "node:zlib";
+import { findStartxref, mergeXref, pagePathObjects, parseXref, parseXrefAsync } from "../src/xref.ts";
 
 /** A minimal PDF: objects as [num, body], written in order, with a classic xref table. */
 function pdf(objects: [number, string][], root: number) {
@@ -63,8 +64,406 @@ test("nested tree: only the subtree holding the target is walked", async () => {
 	for (let i = 20; i < 30; i++) assert.ok(!path.includes(offsets.get(i)!), `skipped subtree object ${i}`);
 });
 
-test("xref streams and tables outside the bytes give up (workers read on demand)", () => {
+test("xref streams and tables outside the bytes give up in sync parseXref", () => {
 	const stream = new TextEncoder().encode("%PDF-1.5\n1 0 obj\n<< /Type /XRef >>\nstream\n...\nendstream\nendobj\nstartxref\n9\n%%EOF\n");
 	assert.equal(parseXref(stream, 0, findStartxref(stream)!), null);
 	assert.equal(parseXref(stream, 100, 9), null);
+});
+
+test("PDF 1.5+ compressed /Type /XRef stream (FlateDecode + PNG Up predictor) and /ObjStm prefetch page paths", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const parts: Uint8Array[] = [];
+	let cursor = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cursor += b.length;
+	};
+	push(enc("%PDF-1.5\n"));
+
+	// Build an /ObjStm (obj 10) containing obj 1 (Catalog) and obj 2 (Pages root with 5 kids: 3..7).
+	const obj1 = "<< /Type /Catalog /Pages 2 0 R >>";
+	const obj2 = "<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] >>";
+	const header = `1 0 2 ${obj1.length} `;
+	const stmRaw = enc(header + obj1 + obj2);
+	const stmDeflated = new Uint8Array(deflateSync(stmRaw));
+	const obj10At = cursor;
+	push(enc(`10 0 obj\n<< /Type /ObjStm /N 2 /First ${header.length} /Filter /FlateDecode /Length ${stmDeflated.length} >>\nstream\n`));
+	push(stmDeflated);
+	push(enc("\nendstream\nendobj\n"));
+
+	const pageOffsets = new Map<number, number>();
+	for (let p = 3; p <= 7; p++) {
+		pageOffsets.set(p, cursor);
+		push(enc(`${p} 0 obj\n${page(2)}\nendobj\n`));
+	}
+
+	// Build /Type /XRef stream (obj 11) with /W [1 3 1], FlateDecode + PNG Up predictor (12).
+	const xrefAt = cursor;
+	const entries: [number, number, number][] = [
+		[0, 0, 0], // 0: free
+		[2, 10, 0], // 1: Catalog in ObjStm 10 index 0
+		[2, 10, 1], // 2: Pages in ObjStm 10 index 1
+		[1, pageOffsets.get(3)!, 0],
+		[1, pageOffsets.get(4)!, 0],
+		[1, pageOffsets.get(5)!, 0],
+		[1, pageOffsets.get(6)!, 0],
+		[1, pageOffsets.get(7)!, 0],
+		[0, 0, 0], // 8
+		[0, 0, 0], // 9
+		[1, obj10At, 0], // 10: ObjStm
+		[1, xrefAt, 0], // 11: XRef
+	];
+	const cols = 5; // 1 + 3 + 1
+	const filtered = new Uint8Array(entries.length * (cols + 1));
+	const prev = new Uint8Array(cols);
+	for (let r = 0; r < entries.length; r++) {
+		const [t, f1, f2] = entries[r]!;
+		const row = new Uint8Array([t, (f1 >> 16) & 0xff, (f1 >> 8) & 0xff, f1 & 0xff, f2]);
+		filtered[r * (cols + 1)] = 2; // PNG Up filter
+		for (let c = 0; c < cols; c++) {
+			filtered[r * (cols + 1) + 1 + c] = (row[c]! - prev[c]!) & 0xff;
+			prev[c] = row[c]!;
+		}
+	}
+	const xrefDeflated = new Uint8Array(deflateSync(filtered));
+	push(
+		enc(
+			`11 0 obj\n<< /Type /XRef /Size 12 /Root 1 0 R /W [1 3 1] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns ${cols} >> /Length ${xrefDeflated.length} >>\nstream\n`,
+		),
+	);
+	push(xrefDeflated);
+	push(enc(`\nendstream\nendobj\nstartxref\n${xrefAt}\n%%EOF\n`));
+
+	const bytes = new Uint8Array(cursor);
+	let off = 0;
+	for (const p of parts) {
+		bytes.set(p, off);
+		off += p.length;
+	}
+	const xref = await parseXrefAsync(bytes, 0, findStartxref(bytes)!);
+	assert.ok(xref, "compressed xref stream parsed");
+	assert.equal(xref.offsets.get(10), obj10At);
+	assert.deepEqual(xref.compressed?.get(1), [10, 0]);
+	assert.deepEqual(xref.compressed?.get(2), [10, 1]);
+	const path = await pagePathObjects(xref, 2, reader(bytes));
+	assert.ok(path, "page path resolved through ObjStm");
+	assert.ok(path.includes(obj10At));
+	assert.ok(path.includes(pageOffsets.get(3)!));
+	assert.ok(path.includes(pageOffsets.get(5)!));
+	assert.ok(path.includes(pageOffsets.get(7)!));
+});
+
+test("parseXrefAsync handles indirect /Length with endstream fallback, rejects multi-filter arrays, and safely returns null on corrupt deflate", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Indirect /Length 99 0 R (forces endstream fallback with trailing \r\n stripped before inflate).
+	const raw = new Uint8Array([0, 0, 0, 0, 1, 0, 100, 0]);
+	const defl = new Uint8Array(deflateSync(raw));
+	const head = enc(`%PDF-1.5\n5 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 99 0 R >>\nstream\n`);
+	const tail = enc(`\r\nendstream\nendobj\nstartxref\n9\n%%EOF\n`);
+	const indirect = new Uint8Array(head.length + defl.length + tail.length);
+	indirect.set(head, 0);
+	indirect.set(defl, head.length);
+	indirect.set(tail, head.length + defl.length);
+	const parsed = await parseXrefAsync(indirect, 0, 9);
+	assert.ok(parsed, "indirect /Length stream parsed via endstream fallback");
+	assert.equal(parsed.offsets.get(1), 100);
+
+	// Multi-filter array must bail out instead of treating as single FlateDecode.
+	const multi = enc(`%PDF-1.5\n5 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Filter [/FlateDecode /ASCIIHexDecode] /Length ${defl.length} >>\nstream\n`);
+	const multiBuf = new Uint8Array(multi.length + defl.length + tail.length);
+	multiBuf.set(multi, 0);
+	multiBuf.set(defl, multi.length);
+	multiBuf.set(tail, multi.length + defl.length);
+	assert.equal(await parseXrefAsync(multiBuf, 0, 9), null);
+
+	// Truncated/corrupt FlateDecode stream must return null without an unhandled rejection.
+	const corrupt = enc(`%PDF-1.5\n5 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 4 >>\nstream\n\x78\x9c\xff\xff\nendstream\nendobj\nstartxref\n9\n%%EOF\n`);
+	assert.equal(await parseXrefAsync(corrupt, 0, 9), null);
+});
+
+test("pagePathObjects for target 0 walks only the leftmost subtree without fanning out sibling kids", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const offsets = new Map<number, number>();
+	const bodies = new Map<number, Uint8Array>();
+	const add = (num: number, body: string) => {
+		const off = num * 100;
+		offsets.set(num, off);
+		bodies.set(off, enc(`${num} 0 obj\n${body}\nendobj\n`));
+	};
+	add(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	const subtreeRefs = Array.from({ length: 20 }, (_, i) => `${10 + i} 0 R`).join(" ");
+	add(2, `<< /Type /Pages /Count 60 /Kids [${subtreeRefs}] >>`);
+	for (let i = 0; i < 20; i++) {
+		const p0 = 100 + i * 3;
+		add(10 + i, `<< /Type /Pages /Count 3 /Kids [${p0} 0 R ${p0 + 1} 0 R ${p0 + 2} 0 R] >>`);
+		for (let j = 0; j < 3; j++) add(p0 + j, "<< /Type /Page >>");
+	}
+	const readCalls: number[] = [];
+	let readManyCalls = 0;
+	const path = await pagePathObjects(
+		{ offsets, trailer: "<< /Root 1 0 R >>" },
+		0,
+		{
+			read: async (num, off) => {
+				readCalls.push(num);
+				return bodies.get(off) ?? null;
+			},
+			readMany: async (objs) => {
+				readManyCalls++;
+				return objs.map(([, off]) => bodies.get(off) ?? null);
+			},
+		},
+	);
+	assert.ok(path, "resolved target 0 path");
+	assert.equal(readManyCalls, 0, "must not fan out readMany across sibling subtrees for page 0");
+	assert.deepEqual(readCalls, [1, 2, 10]);
+	assert.ok(path.includes(offsets.get(100)!));
+	assert.ok(path.includes(offsets.get(102)!));
+});
+
+test("pagePathObjects nonzero jump resolves large child /Pages (>4 KiB) when readMany returns 4 KiB and read returns 64 KiB", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const offsets = new Map<number, number>();
+	const bodies = new Map<number, Uint8Array>();
+	const add = (num: number, body: string) => {
+		const off = num * 100_000;
+		offsets.set(num, off);
+		bodies.set(off, enc(`${num} 0 obj\n${body}\nendobj\n`));
+	};
+	add(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	add(2, "<< /Type /Pages /Count 1200 /Kids [10 0 R 11 0 R] >>");
+	const kidsA = Array.from({ length: 600 }, (_, i) => `${1000 + i} 0 R`).join(" ");
+	const kidsB = Array.from({ length: 600 }, (_, i) => `${2000 + i} 0 R`).join(" ");
+	// Put /Count before 4 KiB and /Kids extending past 4 KiB.
+	add(10, `<< /Type /Pages /Count 600 /Kids [${kidsA}] >>`);
+	add(11, `<< /Type /Pages /Count 600 /Kids [${kidsB}] >>`);
+	for (let i = 0; i < 600; i++) {
+		add(1000 + i, "<< /Type /Page >>");
+		add(2000 + i, "<< /Type /Page >>");
+	}
+	assert.ok(bodies.get(offsets.get(11)!)!.length > 4096, "subtree node exceeds 4 KiB");
+	const path = await pagePathObjects(
+		{ offsets, trailer: "<< /Root 1 0 R >>" },
+		700,
+		{
+			read: async (_num, off) => bodies.get(off)?.subarray(0, 65536) ?? null,
+			readMany: async (objs) => objs.map(([, off]) => bodies.get(off)?.subarray(0, 4096) ?? null),
+		},
+	);
+	assert.ok(path, "resolved target 700 despite 4 KiB readMany prefix");
+	assert.ok(path.includes(offsets.get(2100)!));
+	assert.ok(path.includes(offsets.get(2102)!));
+});
+
+test("mergeXref honors freed objects (classic f and stream type 0) without resurrecting older direct or ObjStm entries", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Classic xref freeing object 3 while keeping object 1.
+	const classic = enc(
+		`xref\n0 4\n0000000000 65535 f \n0000000100 00000 n \n0000000200 00000 n \n0000000000 00001 f \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n`,
+	);
+	const newerClassic = parseXref(classic, 0, 0)!;
+	assert.ok(newerClassic.free?.has(3));
+	const older = {
+		offsets: new Map([[3, 999], [4, 400]]),
+		compressed: new Map<number, [number, number]>([[3, [10, 0]], [5, [10, 1]]]),
+		trailer: "<< /Root 1 0 R >>",
+	};
+	mergeXref(newerClassic, older);
+	assert.equal(newerClassic.offsets.has(3), false, "freed obj 3 must not resurrect direct offset");
+	assert.equal(newerClassic.compressed?.has(3) ?? false, false, "freed obj 3 must not resurrect ObjStm mapping");
+	assert.equal(newerClassic.offsets.get(4), 400);
+	assert.deepEqual(newerClassic.compressed?.get(5), [10, 1]);
+
+	// Stream xref freeing object 2 (type 0).
+	const raw = new Uint8Array([0, 0, 0, 0]); // type=0, f1=0, f2=0 for obj 2
+	const defl = new Uint8Array(deflateSync(raw));
+	const head = enc(`5 0 obj\n<< /Type /XRef /Size 3 /Index [2 1] /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+	const tail = enc(`\nendstream\nendobj\n`);
+	const stmBuf = new Uint8Array(head.length + defl.length + tail.length);
+	stmBuf.set(head, 0);
+	stmBuf.set(defl, head.length);
+	stmBuf.set(tail, head.length + defl.length);
+	const newerStm = (await parseXrefAsync(stmBuf, 0, 0))!;
+	assert.ok(newerStm.free?.has(2));
+	mergeXref(newerStm, { offsets: new Map([[2, 777]]), compressed: new Map([[2, [9, 0]]]), trailer: "" });
+	assert.equal(newerStm.offsets.has(2), false);
+	assert.equal(newerStm.compressed?.has(2), false);
+});
+
+test("parseXrefAsync handles PNG Sub/Average/Paeth predictors, omitted /Columns=1, /Index subsections, hex-string dict endings, and rejects truncated or indirect DecodeParms/Index", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// 3 entries of width 3 (/W [1 2 0]), /Index [0 1 10 2]: obj 0 free, obj 10 @ 0x0102 (258), obj 11 @ 0x0205 (517).
+	// Unfiltered bytes: [0,0,0], [1,1,2], [1,2,5].
+	// Encode with PNG filters: row 0 Sub (1), row 1 Average (3), row 2 Paeth (4).
+	const r0 = [0, 0, 0];
+	const r1 = [1, 1, 2];
+	const r2 = [1, 2, 5];
+	const paeth = (a: number, b: number, c: number) => {
+		const p = a + b - c;
+		const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+		return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+	};
+	const encSub = [1, r0[0]!, (r0[1]! - r0[0]!) & 0xff, (r0[2]! - r0[1]!) & 0xff];
+	const encAvg = [3, (r1[0]! - (r0[0]! >> 1)) & 0xff, (r1[1]! - ((r1[0]! + r0[1]!) >> 1)) & 0xff, (r1[2]! - ((r1[1]! + r0[2]!) >> 1)) & 0xff];
+	const encPth = [4, (r2[0]! - paeth(0, r1[0]!, 0)) & 0xff, (r2[1]! - paeth(r2[0]!, r1[1]!, r1[0]!)) & 0xff, (r2[2]! - paeth(r2[1]!, r1[2]!, r1[1]!)) & 0xff];
+	const pngPayload = new Uint8Array([...encSub, ...encAvg, ...encPth]);
+	const buildStream = (extraDict: string, raw: Uint8Array, lengthOverride?: number) => {
+		const defl = new Uint8Array(deflateSync(raw));
+		const len = lengthOverride ?? defl.length;
+		const h = enc(`9 0 obj\n<< /Type /XRef /Size 12 /Root 1 0 R /W [1 2 0] /Filter /FlateDecode /Note (old /Length 1 a>>b\\)) /Length ${len} ${extraDict}>>\nstream\n`);
+		const t = enc(`\nendstream\nendobj\n`);
+		const b = new Uint8Array(h.length + defl.length + t.length);
+		b.set(h, 0); b.set(defl, h.length); b.set(t, h.length + defl.length);
+		return b;
+	};
+	// Hex string flush against `>>` (`<ab>>>`) plus literal string containing `/Length 1` and `>>` before real `/Length`.
+	const okBuf = buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 >> /Foo <ab>`, pngPayload);
+	const parsed = await parseXrefAsync(okBuf, 0, 0);
+	assert.ok(parsed);
+	assert.equal(parsed.offsets.get(10), 0x0102);
+	assert.equal(parsed.offsets.get(11), 0x0205);
+
+	// Omitted /Columns defaults to 1 (PDF 1.7 Table 8): 1-column PNG Up rows (stride = 2) for 1 entry [1, 0, 42].
+	const col1Png = new Uint8Array([2, 1, 2, (0 - 1) & 0xff, 2, (42 - 0) & 0xff]);
+	const col1Buf = buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >> `, col1Png);
+	const parsedCol1 = await parseXrefAsync(col1Buf, 0, 0);
+	assert.ok(parsedCol1);
+	assert.equal(parsedCol1.offsets.get(1), 42);
+
+	// Incomplete final PNG row -> null.
+	assert.equal(await parseXrefAsync(buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >> `, col1Png.subarray(0, 5)), 0, 0), null);
+	// Truncated xref entries (Index promises 4 entries, stream has 3) -> null.
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 3] /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload), 0, 0), null);
+	// Indirect /DecodeParms, /Predictor, /Index, Predictor > 15, non-default /Colors or /BitsPerComponent, or oversized /Length -> null.
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms 55 0 R `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 55 0 R /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index 55 0 R /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 16 /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 /Colors 2 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 /BitsPerComponent 4 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload, 999_999), 0, 0), null);
+});
+
+test("mergeXref hybrid mode lets same-revision /XRefStm override classic f placeholders while /Prev still blocks freed objects", () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Classic hybrid xref: obj 1 live, obj 2 hidden as free (lives in /XRefStm), obj 3 truly freed.
+	const classic = parseXref(
+		enc(`xref\n0 4\n0000000000 65535 f \n0000000100 00000 n \n0000000000 65535 f \n0000000000 00001 f \ntrailer << /Size 4 /Root 1 0 R /XRefStm 500 >>\nstartxref\n0\n%%EOF\n`),
+		0,
+		0,
+	)!;
+	const xrefStm = {
+		offsets: new Map([[1, 999]]), // must NOT overwrite classic live obj 1
+		compressed: new Map<number, [number, number]>([[2, [20, 0]]]), // overrides classic f placeholder for obj 2
+		trailer: "",
+	};
+	mergeXref(classic, xrefStm, true);
+	assert.equal(classic.offsets.get(1), 100, "live classic entry takes precedence over /XRefStm");
+	assert.deepEqual(classic.compressed?.get(2), [20, 0], "hybrid /XRefStm populates hidden obj 2");
+	assert.equal(classic.free?.has(2) ?? false, false, "hidden obj 2 removed from free set");
+	// Merging an older /Prev section still refuses to resurrect truly freed obj 3.
+	mergeXref(classic, { offsets: new Map([[3, 777], [4, 400]]), trailer: "" }, false);
+	assert.equal(classic.offsets.has(3), false, "truly freed obj 3 stays freed across /Prev");
+	assert.equal(classic.offsets.get(4), 400);
+});
+
+test("pagePathObjects reads uncached >4 KiB secondary /ObjStm containers via 64 KiB read instead of 4 KiB readMany", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const makeObjStm = (stmNum: number, objs: [number, string][]) => {
+		let hdr = "";
+		let body = "";
+		for (const [id, text] of objs) {
+			hdr += `${id} ${body.length} `;
+			body += `${text}\n`;
+		}
+		const raw = enc(hdr + body);
+		const defl = new Uint8Array(deflateSync(raw));
+		const h = enc(`${stmNum} 0 obj\n<< /Type /ObjStm /N ${objs.length} /First ${hdr.length} /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+		const t = enc(`\nendstream\nendobj\n`);
+		const out = new Uint8Array(h.length + defl.length + t.length);
+		out.set(h, 0); out.set(defl, h.length); out.set(t, h.length + defl.length);
+		return out;
+	};
+	const stm20 = makeObjStm(20, [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 4 /Kids [4 0 R 5 0 R] >>"],
+	]);
+	// Pad secondary ObjStm 21 with incompressible-ish unique entries so its compressed stream exceeds 4 KiB.
+	const bigObjs: [number, string][] = [
+		[4, "<< /Type /Pages /Count 2 /Kids [10 0 R 11 0 R] >>"],
+		[5, "<< /Type /Pages /Count 2 /Kids [12 0 R 13 0 R] >>"],
+	];
+	let rng = 0x12345678;
+	for (let k = 0; k < 400; k++) {
+		let noise = "";
+		for (let j = 0; j < 40; j++) {
+			rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+			noise += String.fromCharCode(65 + (rng % 26));
+		}
+		bigObjs.push([500 + k, `<< /Type /Annot /Contents (${noise}${k}) >>`]);
+	}
+	const stm21 = makeObjStm(21, bigObjs);
+	assert.ok(stm21.length > 4096, `secondary ObjStm must exceed 4 KiB (got ${stm21.length})`);
+
+	const offsets = new Map<number, number>([[20, 500], [21, 50000], [10, 1000], [11, 1100], [12, 1200], [13, 1300]]);
+	const compressed = new Map<number, [number, number]>([[1, [20, 0]], [2, [20, 1]], [4, [21, 0]], [5, [21, 1]]]);
+	const byNum = new Map<number, Uint8Array>([[20, stm20], [21, stm21]]);
+	const path = await pagePathObjects(
+		{ offsets, compressed, trailer: "<< /Root 1 0 R >>" },
+		3,
+		{
+			read: async (num) => byNum.get(num)?.subarray(0, 65536) ?? null,
+			readMany: async (objs) => objs.map(([num]) => byNum.get(num)?.subarray(0, 4096) ?? null),
+		},
+	);
+	assert.ok(path, "resolved target 3 through uncached >4 KiB secondary ObjStm 21");
+	assert.ok(path.includes(50000));
+	assert.ok(path.includes(1300));
+});
+
+test("pagePathObjects walks nested subtrees stored inside an ObjStm with target > 0 and skips empty /Count 0 subtrees", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// ObjStm 20 holds: obj 1 (Catalog), obj 2 (root Pages), obj 3 (empty subtree /Count 0), obj 4 (2-page subtree), obj 5 (2-page subtree).
+	const objs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R] >>"],
+		[3, "<< /Type /Pages /Count 0 /Kids [] >>"],
+		[4, "<< /Type /Pages /Count 2 /Kids [10 0 R 11 0 R] >>"],
+		[5, "<< /Type /Pages /Count 2 /Kids [12 0 R 13 0 R] >>"],
+	];
+	let hdr = "";
+	let body = "";
+	for (const [id, text] of objs) {
+		hdr += `${id} ${body.length} `;
+		body += `${text}\n`;
+	}
+	const rawStm = enc(hdr + body);
+	const deflStm = new Uint8Array(deflateSync(rawStm));
+	const stmHead = enc(`20 0 obj\n<< /Type /ObjStm /N ${objs.length} /First ${hdr.length} /Filter /FlateDecode /Length ${deflStm.length} >>\nstream\n`);
+	const stmTail = enc(`\nendstream\nendobj\n`);
+	const stmBytes = new Uint8Array(stmHead.length + deflStm.length + stmTail.length);
+	stmBytes.set(stmHead, 0); stmBytes.set(deflStm, stmHead.length); stmBytes.set(stmTail, stmHead.length + deflStm.length);
+
+	const offsets = new Map<number, number>([[20, 500], [10, 1000], [11, 1100], [12, 1200], [13, 1300]]);
+	const compressed = new Map<number, [number, number]>([[1, [20, 0]], [2, [20, 1]], [3, [20, 2]], [4, [20, 3]], [5, [20, 4]]]);
+	let readStmCount = 0;
+	const path = await pagePathObjects(
+		{ offsets, compressed, trailer: "<< /Root 1 0 R >>" },
+		3, // inside subtree 5 -> page 13
+		{
+			read: async (num) => {
+				if (num === 20) { readStmCount++; return stmBytes; }
+				return null;
+			},
+			readMany: async (list) => list.map(([num]) => {
+				if (num === 20) { readStmCount++; return stmBytes; }
+				return null;
+			}),
+		},
+	);
+	assert.ok(path, "resolved nested ObjStm path for target 3");
+	assert.equal(readStmCount, 1, "ObjStm 20 fetched once and cached across depths");
+	assert.ok(path.includes(500));
+	assert.ok(path.includes(1200));
+	assert.ok(path.includes(1300));
 });
