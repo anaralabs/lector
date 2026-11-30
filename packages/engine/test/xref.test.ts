@@ -307,15 +307,16 @@ test("parseXrefAsync handles PNG Sub/Average/Paeth predictors, omitted /Columns=
 	const encAvg = [3, (r1[0]! - (r0[0]! >> 1)) & 0xff, (r1[1]! - ((r1[0]! + r0[1]!) >> 1)) & 0xff, (r1[2]! - ((r1[1]! + r0[2]!) >> 1)) & 0xff];
 	const encPth = [4, (r2[0]! - paeth(0, r1[0]!, 0)) & 0xff, (r2[1]! - paeth(r2[0]!, r1[1]!, r1[0]!)) & 0xff, (r2[2]! - paeth(r2[1]!, r1[2]!, r1[1]!)) & 0xff];
 	const pngPayload = new Uint8Array([...encSub, ...encAvg, ...encPth]);
-	const buildStream = (extraDict: string, raw: Uint8Array) => {
+	const buildStream = (extraDict: string, raw: Uint8Array, lengthOverride?: number) => {
 		const defl = new Uint8Array(deflateSync(raw));
-		const h = enc(`9 0 obj\n<< /Type /XRef /Size 12 /Root 1 0 R /W [1 2 0] /Filter /FlateDecode ${extraDict} /Length ${defl.length} >>\nstream\n`);
+		const len = lengthOverride ?? defl.length;
+		const h = enc(`9 0 obj\n<< /Type /XRef /Size 12 /Root 1 0 R /W [1 2 0] /Filter /FlateDecode /Note (old /Length 1 a>>b\\)) /Length ${len} ${extraDict}>>\nstream\n`);
 		const t = enc(`\nendstream\nendobj\n`);
 		const b = new Uint8Array(h.length + defl.length + t.length);
 		b.set(h, 0); b.set(defl, h.length); b.set(t, h.length + defl.length);
 		return b;
 	};
-	// Include a hex string flush against >> (`<ab>>>`) via /ID [<ab><cd>] /Foo <ab> at end of dict!
+	// Hex string flush against `>>` (`<ab>>>`) plus literal string containing `/Length 1` and `>>` before real `/Length`.
 	const okBuf = buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 >> /Foo <ab>`, pngPayload);
 	const parsed = await parseXrefAsync(okBuf, 0, 0);
 	assert.ok(parsed);
@@ -324,19 +325,100 @@ test("parseXrefAsync handles PNG Sub/Average/Paeth predictors, omitted /Columns=
 
 	// Omitted /Columns defaults to 1 (PDF 1.7 Table 8): 1-column PNG Up rows (stride = 2) for 1 entry [1, 0, 42].
 	const col1Png = new Uint8Array([2, 1, 2, (0 - 1) & 0xff, 2, (42 - 0) & 0xff]);
-	const col1Buf = buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >>`, col1Png);
+	const col1Buf = buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >> `, col1Png);
 	const parsedCol1 = await parseXrefAsync(col1Buf, 0, 0);
 	assert.ok(parsedCol1);
 	assert.equal(parsedCol1.offsets.get(1), 42);
 
 	// Incomplete final PNG row -> null.
-	assert.equal(await parseXrefAsync(buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >>`, col1Png.subarray(0, 5)), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [1 1] /DecodeParms << /Predictor 12 >> `, col1Png.subarray(0, 5)), 0, 0), null);
 	// Truncated xref entries (Index promises 4 entries, stream has 3) -> null.
-	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 3] /DecodeParms << /Predictor 15 /Columns 3 >>`, pngPayload), 0, 0), null);
-	// Indirect /DecodeParms or /Index or non-default /Colors -> null.
-	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms 55 0 R`, pngPayload), 0, 0), null);
-	assert.equal(await parseXrefAsync(buildStream(`/Index 55 0 R /DecodeParms << /Predictor 15 /Columns 3 >>`, pngPayload), 0, 0), null);
-	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 /Colors 2 >>`, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 3] /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload), 0, 0), null);
+	// Indirect /DecodeParms, /Predictor, /Index, Predictor > 15, non-default /Colors or /BitsPerComponent, or oversized /Length -> null.
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms 55 0 R `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 55 0 R /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index 55 0 R /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 16 /Columns 3 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 /Colors 2 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 /BitsPerComponent 4 >> `, pngPayload), 0, 0), null);
+	assert.equal(await parseXrefAsync(buildStream(`/Index [0 1 10 2] /DecodeParms << /Predictor 15 /Columns 3 >> `, pngPayload, 999_999), 0, 0), null);
+});
+
+test("mergeXref hybrid mode lets same-revision /XRefStm override classic f placeholders while /Prev still blocks freed objects", () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Classic hybrid xref: obj 1 live, obj 2 hidden as free (lives in /XRefStm), obj 3 truly freed.
+	const classic = parseXref(
+		enc(`xref\n0 4\n0000000000 65535 f \n0000000100 00000 n \n0000000000 65535 f \n0000000000 00001 f \ntrailer << /Size 4 /Root 1 0 R /XRefStm 500 >>\nstartxref\n0\n%%EOF\n`),
+		0,
+		0,
+	)!;
+	const xrefStm = {
+		offsets: new Map([[1, 999]]), // must NOT overwrite classic live obj 1
+		compressed: new Map<number, [number, number]>([[2, [20, 0]]]), // overrides classic f placeholder for obj 2
+		trailer: "",
+	};
+	mergeXref(classic, xrefStm, true);
+	assert.equal(classic.offsets.get(1), 100, "live classic entry takes precedence over /XRefStm");
+	assert.deepEqual(classic.compressed?.get(2), [20, 0], "hybrid /XRefStm populates hidden obj 2");
+	assert.equal(classic.free?.has(2) ?? false, false, "hidden obj 2 removed from free set");
+	// Merging an older /Prev section still refuses to resurrect truly freed obj 3.
+	mergeXref(classic, { offsets: new Map([[3, 777], [4, 400]]), trailer: "" }, false);
+	assert.equal(classic.offsets.has(3), false, "truly freed obj 3 stays freed across /Prev");
+	assert.equal(classic.offsets.get(4), 400);
+});
+
+test("pagePathObjects reads uncached >4 KiB secondary /ObjStm containers via 64 KiB read instead of 4 KiB readMany", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const makeObjStm = (stmNum: number, objs: [number, string][]) => {
+		let hdr = "";
+		let body = "";
+		for (const [id, text] of objs) {
+			hdr += `${id} ${body.length} `;
+			body += `${text}\n`;
+		}
+		const raw = enc(hdr + body);
+		const defl = new Uint8Array(deflateSync(raw));
+		const h = enc(`${stmNum} 0 obj\n<< /Type /ObjStm /N ${objs.length} /First ${hdr.length} /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+		const t = enc(`\nendstream\nendobj\n`);
+		const out = new Uint8Array(h.length + defl.length + t.length);
+		out.set(h, 0); out.set(defl, h.length); out.set(t, h.length + defl.length);
+		return out;
+	};
+	const stm20 = makeObjStm(20, [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 4 /Kids [4 0 R 5 0 R] >>"],
+	]);
+	// Pad secondary ObjStm 21 with incompressible-ish unique entries so its compressed stream exceeds 4 KiB.
+	const bigObjs: [number, string][] = [
+		[4, "<< /Type /Pages /Count 2 /Kids [10 0 R 11 0 R] >>"],
+		[5, "<< /Type /Pages /Count 2 /Kids [12 0 R 13 0 R] >>"],
+	];
+	let rng = 0x12345678;
+	for (let k = 0; k < 400; k++) {
+		let noise = "";
+		for (let j = 0; j < 40; j++) {
+			rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+			noise += String.fromCharCode(65 + (rng % 26));
+		}
+		bigObjs.push([500 + k, `<< /Type /Annot /Contents (${noise}${k}) >>`]);
+	}
+	const stm21 = makeObjStm(21, bigObjs);
+	assert.ok(stm21.length > 4096, `secondary ObjStm must exceed 4 KiB (got ${stm21.length})`);
+
+	const offsets = new Map<number, number>([[20, 500], [21, 50000], [10, 1000], [11, 1100], [12, 1200], [13, 1300]]);
+	const compressed = new Map<number, [number, number]>([[1, [20, 0]], [2, [20, 1]], [4, [21, 0]], [5, [21, 1]]]);
+	const byNum = new Map<number, Uint8Array>([[20, stm20], [21, stm21]]);
+	const path = await pagePathObjects(
+		{ offsets, compressed, trailer: "<< /Root 1 0 R >>" },
+		3,
+		{
+			read: async (num) => byNum.get(num)?.subarray(0, 65536) ?? null,
+			readMany: async (objs) => objs.map(([num]) => byNum.get(num)?.subarray(0, 4096) ?? null),
+		},
+	);
+	assert.ok(path, "resolved target 3 through uncached >4 KiB secondary ObjStm 21");
+	assert.ok(path.includes(50000));
+	assert.ok(path.includes(1300));
 });
 
 test("pagePathObjects walks nested subtrees stored inside an ObjStm with target > 0 and skips empty /Count 0 subtrees", async () => {

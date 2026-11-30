@@ -66,6 +66,41 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXr
 	return { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
 }
 
+/** Replaces literal `(...)` and hex `<...>` string contents with spaces so key regexes cannot match inside string values. */
+function stripStrings(dict: string): string {
+	let out = "";
+	let last = 0;
+	for (let i = 0; i < dict.length; i++) {
+		const ch = dict.charCodeAt(i);
+		if (ch === 0x28) {
+			out += dict.slice(last, i) + " ";
+			let pDepth = 1;
+			i++;
+			for (; i < dict.length && pDepth > 0; i++) {
+				const c = dict.charCodeAt(i);
+				if (c === 0x5c) i++;
+				else if (c === 0x28) pDepth++;
+				else if (c === 0x29) pDepth--;
+			}
+			last = i;
+			i--;
+		} else if (ch === 0x3c) {
+			if (i + 1 < dict.length && dict.charCodeAt(i + 1) === 0x3c) {
+				i++;
+			} else {
+				const close = dict.indexOf(">", i + 1);
+				if (close < 0) break;
+				out += dict.slice(last, i) + " ";
+				last = close + 1;
+				i = close;
+			}
+		}
+	}
+	return last === 0 ? dict : out + dict.slice(last);
+}
+
+const INDIRECT_DECODE_KEY = /\/(?:DecodeParms|Predictor|Columns|Colors|BitsPerComponent)\s*(?:\[\s*)?\d+\s+\d+\s+R\b/;
+
 function numOf(dict: string, key: string): number | null {
 	const m = new RegExp(`/${key}\\s+(\\d+)(?!\\s+\\d+\\s+R\\b)\\b`).exec(dict);
 	return m ? Number(m[1]) : null;
@@ -228,9 +263,10 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 	const dictRes = extractDict(headText, objHead[0].length);
 	if (!dictRes) return null;
 	const { dict, end: dictEnd } = dictRes;
-	if (!/\/Type\s*\/XRef\b/.test(dict)) return null;
-	const w = numArrayOf(dict, "W");
-	const size = numOf(dict, "Size");
+	const clean = stripStrings(dict);
+	if (!/\/Type\s*\/XRef\b/.test(clean)) return null;
+	const w = numArrayOf(clean, "W");
+	const size = numOf(clean, "Size");
 	if (!w || w.length !== 3 || size === null) return null;
 	const [w0, w1, w2] = w as [number, number, number];
 	const entryWidth = w0 + w1 + w2;
@@ -238,7 +274,7 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 	const streamKw = /^\s*stream(\r\n|\n|\r)/.exec(headText.slice(dictEnd));
 	if (!streamKw) return null;
 	const streamStart = local + dictEnd + streamKw[0].length;
-	const declaredLen = numOf(dict, "Length");
+	const declaredLen = numOf(clean, "Length");
 	let streamEnd: number;
 	if (declaredLen !== null) {
 		streamEnd = streamStart + declaredLen;
@@ -249,27 +285,27 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 		if (endIdx < 0) return null;
 		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
 	}
-	if (/\/DecodeParms\s*(?:\[\s*)?\d+\s+\d+\s+R\b/.test(dict)) return null;
+	if (INDIRECT_DECODE_KEY.test(clean)) return null;
 	let raw = bytes.subarray(streamStart, streamEnd);
-	if (SINGLE_FLATE.test(dict)) {
+	if (SINGLE_FLATE.test(clean)) {
 		const inflated = await inflateZlib(raw);
 		if (!inflated) return null;
 		raw = inflated;
-	} else if (/\/Filter\b/.test(dict)) {
+	} else if (/\/Filter\b/.test(clean)) {
 		return null;
 	}
-	const predictor = numOf(dict, "Predictor") ?? 1;
+	const predictor = numOf(clean, "Predictor") ?? 1;
 	if (predictor >= 10 && predictor <= 15) {
-		if ((numOf(dict, "Colors") ?? 1) !== 1 || (numOf(dict, "BitsPerComponent") ?? 8) !== 8) return null;
-		const cols = numOf(dict, "Columns") ?? 1;
+		if ((numOf(clean, "Colors") ?? 1) !== 1 || (numOf(clean, "BitsPerComponent") ?? 8) !== 8) return null;
+		const cols = numOf(clean, "Columns") ?? 1;
 		const unfiltered = unfilterPng(raw, cols);
 		if (!unfiltered) return null;
 		raw = unfiltered;
 	} else if (predictor !== 1) {
 		return null;
 	}
-	const hasIndex = /\/Index\b/.test(dict);
-	const parsedIndex = numArrayOf(dict, "Index");
+	const hasIndex = /\/Index\b/.test(clean);
+	const parsedIndex = numArrayOf(clean, "Index");
 	if (hasIndex && !parsedIndex) return null;
 	const index = parsedIndex ?? [0, size];
 	if (index.length < 2 || index.length % 2 !== 0) return null;
@@ -288,26 +324,40 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 			pos += entryWidth;
 			const num = first + i;
 			if (offsets.has(num) || compressed.has(num) || free.has(num)) continue;
-			if (type === 0) free.add(num);
-			else if (type === 1) offsets.set(num, f1);
+			if (type === 1) offsets.set(num, f1);
 			else if (type === 2) compressed.set(num, [f1, f2]);
+			else free.add(num); // type 0 (free) or unknown type (>2, treated as null object per PDF 1.7 §7.5.8.3)
 		}
 	}
-	const prev = numOf(dict, "Prev");
+	const prev = numOf(clean, "Prev");
 	return { offsets, compressed, ...(free.size > 0 && { free }), trailer: dict, ...(prev !== null && { prev }) };
 }
 
-/** Merges older xref entries (`older`) into `base` without overwriting newer entries or resurrecting freed objects. */
-export function mergeXref(base: ParsedXref, older: ParsedXref): ParsedXref {
-	const taken = (k: number) => base.offsets.has(k) || !!base.compressed?.has(k) || !!base.free?.has(k);
-	for (const [k, v] of older.offsets) if (!taken(k)) base.offsets.set(k, v);
+/**
+ * Merges `older` into `base` without overwriting newer live entries.
+ * For `/Prev` chains (`hybrid = false`), objects freed in `base` are never resurrected.
+ * For same-revision hybrid `/XRefStm` merges (`hybrid = true`, PDF 1.7 §7.5.8.4), live entries
+ * in `/XRefStm` override hidden `f` placeholders in the companion classic xref table.
+ */
+export function mergeXref(base: ParsedXref, older: ParsedXref, hybrid = false): ParsedXref {
+	const live = (k: number) => base.offsets.has(k) || !!base.compressed?.has(k);
+	const taken = (k: number) => live(k) || (!hybrid && !!base.free?.has(k));
+	for (const [k, v] of older.offsets) {
+		if (taken(k)) continue;
+		base.free?.delete(k);
+		base.offsets.set(k, v);
+	}
 	if (older.compressed?.size) {
 		base.compressed ??= new Map();
-		for (const [k, v] of older.compressed) if (!taken(k)) base.compressed.set(k, v);
+		for (const [k, v] of older.compressed) {
+			if (taken(k)) continue;
+			base.free?.delete(k);
+			base.compressed.set(k, v);
+		}
 	}
 	if (older.free?.size) {
 		base.free ??= new Set();
-		for (const k of older.free) if (!taken(k)) base.free.add(k);
+		for (const k of older.free) if (!live(k)) base.free.add(k);
 	}
 	return base;
 }
@@ -320,14 +370,15 @@ export async function parseObjStm(bytes: Uint8Array, objNum: number): Promise<Ma
 	const dictRes = extractDict(headText, head[0].length);
 	if (!dictRes) return null;
 	const { dict, end: dictEnd } = dictRes;
-	if (!/\/Type\s*\/ObjStm\b/.test(dict)) return null;
-	const n = numOf(dict, "N");
-	const first = numOf(dict, "First");
+	const clean = stripStrings(dict);
+	if (!/\/Type\s*\/ObjStm\b/.test(clean)) return null;
+	const n = numOf(clean, "N");
+	const first = numOf(clean, "First");
 	if (n === null || first === null || n <= 0) return null;
 	const streamKw = /^\s*stream(\r\n|\n|\r)/.exec(headText.slice(dictEnd));
 	if (!streamKw) return null;
 	const streamStart = dictEnd + streamKw[0].length;
-	const declaredLen = numOf(dict, "Length");
+	const declaredLen = numOf(clean, "Length");
 	let streamEnd: number;
 	if (declaredLen !== null) {
 		streamEnd = streamStart + declaredLen;
@@ -337,14 +388,14 @@ export async function parseObjStm(bytes: Uint8Array, objNum: number): Promise<Ma
 		if (endIdx < 0) return null;
 		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
 	}
-	if (/\/DecodeParms\s*(?:\[\s*)?\d+\s+\d+\s+R\b/.test(dict)) return null;
-	if ((numOf(dict, "Predictor") ?? 1) !== 1) return null;
+	if (INDIRECT_DECODE_KEY.test(clean)) return null;
+	if ((numOf(clean, "Predictor") ?? 1) !== 1) return null;
 	let raw = bytes.subarray(streamStart, streamEnd);
-	if (SINGLE_FLATE.test(dict)) {
+	if (SINGLE_FLATE.test(clean)) {
 		const inflated = await inflateZlib(raw);
 		if (!inflated) return null;
 		raw = inflated;
-	} else if (/\/Filter\b/.test(dict)) {
+	} else if (/\/Filter\b/.test(clean)) {
 		return null;
 	}
 	if (first > raw.length) return null;
@@ -432,29 +483,34 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 		return stm?.get(num) ?? null;
 	};
 	const readManyTexts = async (nums: number[]): Promise<(string | null)[]> => {
-		const fetchList: [number, number][] = [];
+		const directFetch: [number, number][] = [];
+		const stmFetch: [number, number][] = [];
 		const seenStm = new Set<number>();
 		for (const num of nums) {
 			const direct = offsets.get(num);
-			if (direct !== undefined) fetchList.push([num, direct]);
+			if (direct !== undefined) directFetch.push([num, direct]);
 			else {
 				const comp = compressed?.get(num);
 				if (comp && !objStmCache.has(comp[0]) && !seenStm.has(comp[0])) {
 					const stmAt = offsets.get(comp[0]);
 					if (stmAt !== undefined) {
 						seenStm.add(comp[0]);
-						fetchList.push([comp[0], stmAt]);
+						stmFetch.push([comp[0], stmAt]);
 					}
 				}
 			}
 		}
-		const fetched = fetchList.length ? await reader.readMany(fetchList) : [];
+		// Fetch uncached /ObjStm containers through `reader.read` (64 KiB) rather than 4 KiB `readMany` so multi-ObjStm trees don't truncate.
+		const [directBytes, stmBytesList] = await Promise.all([
+			directFetch.length ? reader.readMany(directFetch) : Promise.resolve([] as (Uint8Array | null)[]),
+			Promise.all(stmFetch.map(([id, at]) => reader.read(id, at))),
+		]);
 		const directMap = new Map<number, Uint8Array | null>();
-		for (let i = 0; i < fetchList.length; i++) {
-			const [id] = fetchList[i]!;
-			const bytes = fetched[i] ?? null;
-			if (seenStm.has(id)) objStmCache.set(id, bytes ? await parseObjStm(bytes, id) : null);
-			else directMap.set(id, bytes);
+		for (let i = 0; i < directFetch.length; i++) directMap.set(directFetch[i]![0], directBytes[i] ?? null);
+		for (let i = 0; i < stmFetch.length; i++) {
+			const [id] = stmFetch[i]!;
+			const bytes = stmBytesList[i] ?? null;
+			objStmCache.set(id, bytes ? await parseObjStm(bytes, id) : null);
 		}
 		return nums.map((num) => {
 			const direct = directMap.get(num);
@@ -469,7 +525,13 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 	const catalog = await readObjText(rootNum!);
 	let nodeNum = catalog ? refOf(catalog, "Pages") : null;
 	const wanted: number[] = [];
-	const pushOffset = (off: number) => wanted.push(off);
+	const wantedSet = new Set<number>();
+	const pushOffset = (off: number) => {
+		if (!wantedSet.has(off)) {
+			wantedSet.add(off);
+			wanted.push(off);
+		}
+	};
 	let skip = typeof target === "number" ? target : -1;
 	let nodeText: string | null = null;
 	for (let depth = 0; depth < 8 && nodeNum !== null; depth++) {
