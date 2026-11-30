@@ -424,11 +424,13 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 	const wanted: number[] = [];
 	const pushOffset = (off: number) => wanted.push(off);
 	let skip = typeof target === "number" ? target : -1;
+	let nodeText: string | null = null;
 	for (let depth = 0; depth < 8 && nodeNum !== null; depth++) {
 		const nodeAt = offsetOf(nodeNum);
 		if (nodeAt === undefined) return null;
 		pushOffset(nodeAt);
-		const node = await readObjText(nodeNum);
+		const node = nodeText ?? (await readObjText(nodeNum));
+		nodeText = null;
 		const kids = node ? kidsOf(node) : null;
 		if (!kids || kids.length === 0) return null;
 		const kidAt = kids.map((k) => offsetOf(k));
@@ -441,21 +443,41 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 			for (let i = 0; i <= last; i++) pushOffset(kidAt[i]!);
 			return wanted;
 		}
-		// Subtrees: read every kid's /Count to find which one holds the target.
-		const texts = await readManyTexts(kids);
+		// Subtrees: when descending to the first page (skip === 0), only inspect kids from the left
+		// until a non-empty subtree/page is found instead of fanning out requests for every sibling subtree.
 		let next: number | null = null;
-		for (let i = 0; i < kids.length; i++) {
-			pushOffset(kidAt[i]!);
-			const t = texts[i];
-			if (!t) return null;
-			const n = /\/Type\s*\/Pages\b/.test(t) ? countOf(t) : 1;
-			if (n === null) return null;
-			if (skip < n) {
-				next = n > 1 || /\/Type\s*\/Pages\b/.test(t) ? kids[i]! : null;
-				if (next === null) return wanted;
-				break;
+		if (skip === 0) {
+			for (let i = 0; i < kids.length; i++) {
+				pushOffset(kidAt[i]!);
+				const t = await readObjText(kids[i]!);
+				if (!t) return null;
+				const isPages = /\/Type\s*\/Pages\b/.test(t);
+				const n = isPages ? countOf(t) : 1;
+				if (n === null) return null;
+				if (n > 0) {
+					next = n > 1 || isPages ? kids[i]! : null;
+					if (next === null) return wanted;
+					nodeText = t;
+					break;
+				}
 			}
-			skip -= n;
+		} else {
+			const texts = await readManyTexts(kids);
+			for (let i = 0; i < kids.length; i++) {
+				pushOffset(kidAt[i]!);
+				const t = texts[i];
+				if (!t) return null;
+				const isPages = /\/Type\s*\/Pages\b/.test(t);
+				const n = isPages ? countOf(t) : 1;
+				if (n === null) return null;
+				if (skip < n) {
+					next = n > 1 || isPages ? kids[i]! : null;
+					if (next === null) return wanted;
+					nodeText = t;
+					break;
+				}
+				skip -= n;
+			}
 		}
 		nodeNum = next;
 	}

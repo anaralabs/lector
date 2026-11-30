@@ -180,3 +180,43 @@ test("parseXrefAsync handles indirect /Length with endstream fallback, rejects m
 	const corrupt = enc(`%PDF-1.5\n5 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 4 >>\nstream\n\x78\x9c\xff\xff\nendstream\nendobj\nstartxref\n9\n%%EOF\n`);
 	assert.equal(await parseXrefAsync(corrupt, 0, 9), null);
 });
+
+test("pagePathObjects for target 0 walks only the leftmost subtree without fanning out sibling kids", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const offsets = new Map<number, number>();
+	const bodies = new Map<number, Uint8Array>();
+	const add = (num: number, body: string) => {
+		const off = num * 100;
+		offsets.set(num, off);
+		bodies.set(off, enc(`${num} 0 obj\n${body}\nendobj\n`));
+	};
+	add(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	const subtreeRefs = Array.from({ length: 20 }, (_, i) => `${10 + i} 0 R`).join(" ");
+	add(2, `<< /Type /Pages /Count 60 /Kids [${subtreeRefs}] >>`);
+	for (let i = 0; i < 20; i++) {
+		const p0 = 100 + i * 3;
+		add(10 + i, `<< /Type /Pages /Count 3 /Kids [${p0} 0 R ${p0 + 1} 0 R ${p0 + 2} 0 R] >>`);
+		for (let j = 0; j < 3; j++) add(p0 + j, "<< /Type /Page >>");
+	}
+	const readCalls: number[] = [];
+	let readManyCalls = 0;
+	const path = await pagePathObjects(
+		{ offsets, trailer: "<< /Root 1 0 R >>" },
+		0,
+		{
+			read: async (num, off) => {
+				readCalls.push(num);
+				return bodies.get(off) ?? null;
+			},
+			readMany: async (objs) => {
+				readManyCalls++;
+				return objs.map(([, off]) => bodies.get(off) ?? null);
+			},
+		},
+	);
+	assert.ok(path, "resolved target 0 path");
+	assert.equal(readManyCalls, 0, "must not fan out readMany across sibling subtrees for page 0");
+	assert.deepEqual(readCalls, [1, 2, 10]);
+	assert.ok(path.includes(offsets.get(100)!));
+	assert.ok(path.includes(offsets.get(102)!));
+});
