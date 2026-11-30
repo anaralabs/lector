@@ -512,3 +512,215 @@ test("viewers share a page-wide PDFium budget and each keeps at least one worker
 	for (let i = 0; i < 32; i++) live += budgetedWorkerCount(4, live);
 	assert.equal(live, PAGE_PDFIUM_BUDGET + 32 - PAGE_PDFIUM_BUDGET / 4);
 });
+
+test("form() picks a ready worker to report changes while lane 0 is recycling", async () => {
+	const { pool, ports, restarts, respawn } = trapSetup(2);
+	// Give lane 0 a bloated WASM heap so recycleBloated detaches lane 0 while lane 1 stays ready.
+	pool.request("t0", 10, { t: "tile", page: 5, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	pool.recycleBloated(200e6, new Set([0]));
+	assert.deepEqual(restarts, [{ index: 0, lowMemory: false }]);
+
+	const edit = pool.form({ page: 0, kind: "text", name: "fieldA", value: "hello" } as never);
+	const sentTo1 = ports[1]!.sent.filter((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>[];
+	assert.equal(sentTo1.length, 1);
+	assert.equal(sentTo1[0]!.report, true, "ready lane 1 reports while lane 0 is restarting");
+
+	// Lane 0 respawns before lane 1 answers: must not drop lane 1's pending form report.
+	const fresh0 = respawn(0);
+	const sentTo0 = fresh0.sent.filter((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>[];
+	assert.equal(sentTo0.length, 1);
+	assert.equal(sentTo0[0]!.report, false);
+
+	ports[1]!.reply({ t: "form", seq: sentTo1[0]!.seq, changed: [{ name: "fieldA", value: "hello" }], reset: false });
+	const res = await edit;
+	assert.deepEqual(res.changed, [{ name: "fieldA", value: "hello" }]);
+	assert.equal(res.reset, false);
+});
+
+test("trim() clears tracked loaded pages even on a busy lane because worker trim runs after the job", () => {
+	const { pool, ports, finish, tile } = setup(2);
+	// Make page 0 look decode-heavy on lane 0, then start another job on lane 0 and call trim().
+	tile("base", 0, 0, 1);
+	pool.pump();
+	finish(ports[0]!, 80);
+	tile("t1", 0, 10, 0.1);
+	pool.pump();
+	finish(ports[0]!, 1);
+	tile("t2", 0, 10, 0.1);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 0);
+
+	pool.trim();
+	assert.equal(ports[0]!.sent.at(-1)?.t, "trim");
+	finish(ports[0]!, 1);
+
+	// Dispatch page 5 onto lane 0, then request page 0 with affinity enabled:
+	// if trim() had kept page 0 in lane 0's cache, page 0 would queue behind lane 0 instead of running on idle lane 1.
+	pool.affinity = true;
+	tile("p5", 5, 1, 1);
+	tile("p0", 0, 2, 0.1);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 5);
+	assert.equal(ports[1]!.busy?.page, 0, "lane 1 takes page 0 because trim cleared lane 0's cached pages");
+});
+
+test("eager tile occupies its lane until completion and settles failed on an unrecovered trap without blaming queued jobs", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const eagerEvents: { page: number; failed?: boolean }[] = [];
+	const restarts: number[] = [];
+	const results = new Map<string, FromRaster["t"]>();
+	pool.onEagerTile = (res) => eagerEvents.push({ page: res.page, failed: res.failed });
+	pool.onRestart = (idx) => restarts.push(idx);
+
+	const eager = { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" };
+	ports[0]!.reply({ t: "opened", pageCount: 5, sizes: [[0, 612, 792]], info: { pageCount: 5, encrypted: false, hasForm: false }, eager });
+	ports[1]!.reply({ t: "opened", pageCount: 5, sizes: [], info: { pageCount: 5, encrypted: false, hasForm: false } });
+
+	// Request two tiles while lane 0 is still rendering the eager tile: lane 1 takes one, lane 0 stays untouched.
+	pool.request("a", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 512, h: 512 }, (r) => results.set("a", r.t));
+	pool.request("b", 11, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 512, h: 512 }, (r) => results.set("b", r.t));
+	pool.pump();
+	assert.equal(ports[0]!.sent.length, 0, "lane 0 is reserved while eager tile is rendering");
+	assert.equal(ports[1]!.busy?.page, 1);
+
+	// Unrecovered trap during eager tile on lane 0: restarts lane 0, reports eager failed, and does not blame queued job 'b'.
+	ports[0]!.reply({ t: "error", message: "trap in eager", code: "wasm-trap", phase: "render", page: 0, op: "FPDF_RenderPageBitmap", recovered: false, trap: "trap" });
+	assert.deepEqual(restarts, [0]);
+	assert.deepEqual(eagerEvents, [{ page: 0, failed: true }]);
+	assert.equal(results.has("b"), false, "queued job 'b' was not blamed for the eager trap");
+
+	// When lane 1 finishes 'a', it picks up 'b' cleanly.
+	const j1 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j1.id, buf: new ArrayBuffer(0), w: 512, h: 512, ms: 5, heap: 0 });
+	assert.equal(ports[1]!.busy?.page, 2);
+	const j2 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j2.id, buf: new ArrayBuffer(0), w: 512, h: 512, ms: 5, heap: 0 });
+	assert.equal(results.get("a"), "tile");
+	assert.equal(results.get("b"), "tile");
+});
+
+test("completing an eager tile releases its lane and dispatches waiting jobs", () => {
+	const ports = [new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const eager = { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" };
+	ports[0]!.reply({ t: "opened", pageCount: 5, sizes: [[0, 612, 792]], info: { pageCount: 5, encrypted: false, hasForm: false }, eager });
+	pool.request("next", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 512, h: 512 }, () => {});
+	pool.pump();
+	assert.equal(ports[0]!.sent.length, 0, "waiting behind eager tile");
+
+	ports[0]!.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(0), ms: 12, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
+	assert.equal(ports[0]!.busy?.page, 1, "queued job dispatched immediately after eager-tile arrives");
+});
+
+test("non-job error without msg.id (e.g. trim failure) never blames or fails an unrelated running tile", () => {
+	const { pool, ports, finish, failed, results, tile, respawn } = trapSetup(1);
+	pool.trim();
+	tile("t1", 3);
+	pool.pump();
+	const running = ports[0]!.busy!;
+	// Unrecovered non-job trap (id undefined) while tile t1 is in flight: restarts lane and re-queues t1 without consuming its retry budget.
+	ports[0]!.reply({ t: "error", message: "trim trap", code: "wasm-trap", phase: "render", op: "trim", recovered: false, trap: "trap" });
+	assert.deepEqual(failed, [], "page 3 was not blamed for the non-job error");
+	const fresh = respawn(0);
+	assert.equal(fresh.busy?.id, running.id, "t1 re-dispatched cleanly on respawned worker");
+	finish(fresh, 5);
+	assert.equal(results.get("t1"), "tile");
+});
+
+test("single-lane recycleBloated(allowLast=true) preserves form() and save() queued while respawning", async () => {
+	const { pool, ports, restarts, respawn } = trapSetup(1);
+	pool.request("t0", 10, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	pool.recycleBloated(200e6, new Set([0]), true);
+	assert.deepEqual(restarts, [{ index: 0, lowMemory: false }]);
+
+	// Queue both a form edit and a save while the sole lane is respawning.
+	const edit = pool.form({ page: 0, kind: "text", name: "a", value: "v" } as never);
+	const saved = pool.save();
+
+	const fresh = respawn(0);
+	const formMsg = fresh.sent.find((m) => m.t === "form") as Extract<ToRaster, { t: "form" }> | undefined;
+	const saveMsg = fresh.sent.find((m) => m.t === "save") as Extract<ToRaster, { t: "save" }> | undefined;
+	assert.ok(formMsg && formMsg.report === true, "form edit preserved with report: true");
+	assert.ok(saveMsg, "save request preserved across voluntary recycle");
+
+	fresh.reply({ t: "form", seq: formMsg.seq, changed: [{ name: "a", value: "v" }], reset: false });
+	fresh.reply({ t: "saved", id: saveMsg.id, buf: new ArrayBuffer(16) });
+	assert.deepEqual((await edit).changed, [{ name: "a", value: "v" }]);
+	assert.equal((await saved).byteLength, 16);
+});
+
+test("unrecovered save trap carrying save.id still requeues an unrelated running tile instead of leaking inflight", async () => {
+	const { pool, ports, finish, failed, results, tile, respawn } = trapSetup(1);
+	const savePromise = pool.save();
+	const saveMsg = ports[0]!.sent.find((m) => m.t === "save") as Extract<ToRaster, { t: "save" }>;
+	tile("t1", 4);
+	pool.pump();
+	const running = ports[0]!.busy!;
+	// Worker emits saved error + unrecovered wasm-trap carrying saveMsg.id while tile t1 is busy on the same lane.
+	ports[0]!.reply({ t: "saved", id: saveMsg.id, error: "save trap" });
+	ports[0]!.reply({ t: "error", message: "save trap", code: "wasm-trap", phase: "render", id: saveMsg.id, op: "save", recovered: false, trap: "trap" });
+	await assert.rejects(savePromise, /save trap/);
+	assert.deepEqual(failed, [], "page 4 was not blamed for the save trap");
+	const fresh = respawn(0);
+	assert.equal(fresh.busy?.id, running.id, "t1 was requeued and dispatched to the respawned worker");
+	finish(fresh, 5);
+	assert.equal(results.get("t1"), "tile");
+	assert.equal(pool.pending, 0);
+	assert.equal(pool.has("t1"), false);
+});
+
+test("recycleBloated preserves form/save order and never duplicates or drops mixed report:true/false edits", async () => {
+	const { pool, ports, respawn } = trapSetup(2);
+	// Record an initial form edit before recycle, then crash lane 1 so only lane 0 is ready.
+	const preEdit = pool.form({ page: 0, kind: "text", name: "init", value: "0" } as never);
+	const preMsg = ports[0]!.sent.find((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>;
+	ports[0]!.reply({ t: "form", seq: preMsg.seq, changed: [], reset: false });
+	await preEdit;
+
+	// Crash lane 1 so it is temporarily offline, then let lane 0 finish the retried tile with bloated heap.
+	pool.request("c1", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.request("c2", 10, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	const j1 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "error", message: "boom", code: "wasm-trap", phase: "render", id: j1.id, page: 2, recovered: false, trap: "trap" });
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	// Finish retried c2 on lane 0 so lane 0 is idle and bloated while lane 1 is still restarting.
+	const retryC2 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: retryC2.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+
+	// Now lane 1 is restarting (not ready) and lane 0 is idle + bloated; recycle lane 0 with allowLast=true.
+	pool.recycleBloated(200e6, new Set([0]), true);
+
+	// Queue form(a) [report:true on lane 0], save() [on lane 0], then bring lane 1 online so form(b) reports on lane 1 [report:false on lane 0].
+	const editA = pool.form({ page: 0, kind: "text", name: "a", value: "1" } as never);
+	const saved = pool.save();
+	const fresh1 = respawn(1);
+	const editB = pool.form({ page: 0, kind: "text", name: "b", value: "2" } as never);
+
+	const fresh0 = respawn(0);
+	const replay = fresh0.sent.filter((m) => m.t === "form" || m.t === "save");
+	assert.deepEqual(
+		replay.map((m) => (m.t === "form" ? `form:${(m.op as unknown as { name: string }).name}:${m.report}` : "save")),
+		["form:init:false", "form:a:true", "save", "form:b:false"],
+		"replay preserves pre-detach formOps followed by exact backlog order without duplicating or dropping edits",
+	);
+
+	// Settle waiters cleanly.
+	const aMsg = replay[1] as Extract<ToRaster, { t: "form" }>;
+	const sMsg = replay[2] as Extract<ToRaster, { t: "save" }>;
+	const bMsg = fresh1.sent.find((m) => m.t === "form" && m.report) as Extract<ToRaster, { t: "form" }>;
+	fresh0.reply({ t: "form", seq: aMsg.seq, changed: [{ name: "a", value: "1" }], reset: false });
+	fresh0.reply({ t: "saved", id: sMsg.id, buf: new ArrayBuffer(8) });
+	fresh1.reply({ t: "form", seq: bMsg.seq, changed: [{ name: "b", value: "2" }], reset: false });
+	assert.deepEqual((await editA).changed, [{ name: "a", value: "1" }]);
+	assert.equal((await saved).byteLength, 8);
+	assert.deepEqual((await editB).changed, [{ name: "b", value: "2" }]);
+});
