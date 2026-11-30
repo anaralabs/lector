@@ -5,14 +5,16 @@
 // loaded skips the parse and image decode, which dominate scanned pages.
 
 import type { FormOp } from "./forms";
-import type { DocumentInfo, ErrorCode, ErrorPhase, FromRaster, LoadFailureDetail, OpenTiming, SizeEntry, ToRaster } from "./protocol";
+import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, FromRaster, LoadFailureDetail, OpenTiming, SizeEntry, ToRaster } from "./protocol";
 
 export type TileResult = Extract<FromRaster, { t: "tile" }>;
+export type EagerTileResult = Extract<FromRaster, { t: "eager-tile" }>;
 export type TextResult = Extract<FromRaster, { t: "text" }>;
+export type ImagesResult = Extract<FromRaster, { t: "images" }>;
 export type SizesResult = Extract<FromRaster, { t: "sizes" }>;
 export type FormResult = Omit<Extract<FromRaster, { t: "form" }>, "t" | "seq">;
 
-type JobMsg = Extract<ToRaster, { t: "tile" } | { t: "text" } | { t: "outline" } | { t: "annots" } | { t: "figures" }>;
+type JobMsg = Extract<ToRaster, { t: "tile" } | { t: "text" } | { t: "images" } | { t: "outline" } | { t: "annots" } | { t: "figures" }>;
 type ErrorResult = Extract<FromRaster, { t: "error" }>;
 type OpenedResult = Extract<FromRaster, { t: "opened" }>;
 
@@ -47,6 +49,8 @@ interface Lane {
 	cancelling: boolean;
 	/** last reported WASM heap + block cache bytes */
 	heap: number;
+	wasmBytes: number;
+	cacheBytes: number;
 	/** form edits made before this worker opened the document, replayed once it has */
 	backlog: ToRaster[];
 	/** no longer used (its worker could not start or keep running PDFium) */
@@ -65,6 +69,8 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	pages: [],
 	cancelling: false,
 	heap: 0,
+	wasmBytes: 0,
+	cacheBytes: 0,
 	backlog: [],
 	retired: false,
 	restarts: from?.restarts ?? 0,
@@ -142,7 +148,8 @@ export class RasterPool {
 	private nextId = 1;
 	/** in-flight tile jobs the last plan no longer wanted (cancelled when visible work waits) */
 	private unwanted = new Set<number>();
-	onOpened: (pageCount: number, sizes: SizeEntry[], info: DocumentInfo, timing?: OpenTiming) => void = () => {};
+	onOpened: (pageCount: number, sizes: SizeEntry[], info: DocumentInfo, timing?: OpenTiming, eager?: EagerTileInfo) => void = () => {};
+	onEagerTile: (res: EagerTileResult) => void = () => {};
 	/**
 	 * While workers read the document over the network, a page another worker
 	 * already loaded costs a download to load again: its jobs stay there.
@@ -214,6 +221,16 @@ export class RasterPool {
 		return this.lanes.reduce((sum, l) => sum + l.heap, 0);
 	}
 
+	/** WASM linear memory across all PDFium workers, bytes */
+	get wasmHeapBytes() {
+		return this.lanes.reduce((sum, l) => sum + l.wasmBytes, 0);
+	}
+
+	/** block cache memory across all PDFium workers, bytes */
+	get cacheBytes() {
+		return this.lanes.reduce((sum, l) => sum + l.cacheBytes, 0);
+	}
+
 	has(key: string) {
 		if (this.queue.has(key)) return true;
 		for (const job of this.inflight.values()) if (job.key === key) return true;
@@ -243,6 +260,7 @@ export class RasterPool {
 		msg:
 			| Omit<Extract<ToRaster, { t: "tile" }>, "id">
 			| Omit<Extract<ToRaster, { t: "text" }>, "id">
+			| Omit<Extract<ToRaster, { t: "images" }>, "id">
 			| Omit<Extract<ToRaster, { t: "outline" }>, "id">
 			| Omit<Extract<ToRaster, { t: "annots" }>, "id">
 			| Omit<Extract<ToRaster, { t: "figures" }>, "id">
@@ -324,6 +342,46 @@ export class RasterPool {
 		});
 	}
 
+	/** Asks every ready worker to close unpinned pages and trim its block cache (e.g. when the tab is hidden). */
+	trim() {
+		for (const lane of this.lanes) {
+			if (!lane.ready || lane.retired) continue;
+			lane.pages = lane.busy && lane.busy.page >= 0 ? [lane.busy.page] : [];
+			lane.port.postMessage({ t: "trim" } satisfies ToRaster);
+		}
+	}
+
+	/**
+	 * Recycles one idle worker whose WASM linear memory exceeded `thresholdBytes`
+	 * (WASM heaps never shrink back to the OS), returning address space/RAM without
+	 * counting against crash restarts. Only recycles when another ready worker can
+	 * serve requests or `allowLast` is true (e.g. tab hidden).
+	 */
+	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false) {
+		if (!this.onRestart) return;
+		const readyCount = this.lanes.filter((l) => l.ready && !l.retired).length;
+		const canRecycleLast = allowLast && (typeof navigator === "undefined" || navigator.onLine !== false);
+		if (readyCount === 0 || (!canRecycleLast && readyCount < 2)) return;
+		const hasActiveWaiters = (lane: Lane) => {
+			for (const w of this.formWaiters.values()) if (w.lane === lane) return true;
+			for (const w of this.saveWaiters.values()) if (w.lane === lane) return true;
+			return false;
+		};
+		let target = -1;
+		let maxWasm = thresholdBytes;
+		for (let i = 0; i < this.lanes.length; i++) {
+			const l = this.lanes[i]!;
+			if (!l.ready || l.retired || l.busy || l.wasmBytes <= maxWasm || hasActiveWaiters(l)) continue;
+			if (!allowLast && l.pages.some((p) => visiblePages.has(p))) continue;
+			maxWasm = l.wasmBytes;
+			target = i;
+		}
+		if (target < 0) return;
+		const lane = this.lanes[target]!;
+		this.detach(lane);
+		this.onRestart(target, lane.lowMemory);
+	}
+
 	/** Retry opening the document with a password in every worker that has not opened it. */
 	unlock(password: string) {
 		for (const lane of this.lanes) if (!lane.ready && !lane.retired) lane.port.postMessage({ t: "unlock", password } satisfies ToRaster);
@@ -349,6 +407,9 @@ export class RasterPool {
 	pump() {
 		if (this.queue.size === 0) return;
 		const now = this.now();
+		// Fast exit when every ready lane is busy and no unwanted jobs can be cancelled.
+		const anyIdle = this.lanes.some((l) => l.ready && !l.busy);
+		if (!anyIdle && this.unwanted.size === 0) return;
 		const jobs = [...this.queue.values()].sort((a, b) => a.priority - b.priority);
 		const free = this.lanes.map((l) => (!l.ready ? Infinity : this.remaining(l, now)));
 		const pages = this.lanes.map((l) => new Set(l.pages));
@@ -385,7 +446,7 @@ export class RasterPool {
 			taken.add(lane);
 			this.dispatch(lane, job, now);
 		}
-		if (urgentWaiting) this.cancelUnwanted(urgentWaiting);
+		if (urgentWaiting) this.cancelUnwanted(urgentWaiting, now);
 	}
 
 	private dispatch(lane: Lane, job: Job, now: number) {
@@ -399,14 +460,15 @@ export class RasterPool {
 		lane.port.postMessage(job.msg);
 	}
 
-	/** Visible work is waiting behind tiles nobody wants any more: stop up to `n` of those. */
-	private cancelUnwanted(n: number) {
-		for (const lane of this.lanes) {
+	/** Visible work is waiting behind tiles nobody wants any more: stop up to `n` of those, longest remaining first. */
+	private cancelUnwanted(n: number, now: number) {
+		const candidates = this.lanes
+			.filter((lane) => lane.busy && !lane.cancelling && this.unwanted.has(lane.busy.msg.id))
+			.sort((a, b) => this.remaining(b, now) - this.remaining(a, now));
+		for (const lane of candidates) {
 			if (n === 0) return;
-			const job = lane.busy;
-			if (!job || lane.cancelling || !this.unwanted.has(job.msg.id)) continue;
 			lane.cancelling = true;
-			lane.port.postMessage({ t: "cancel", id: job.msg.id } satisfies ToRaster);
+			lane.port.postMessage({ t: "cancel", id: lane.busy!.msg.id } satisfies ToRaster);
 			n--;
 		}
 	}
@@ -455,6 +517,8 @@ export class RasterPool {
 		lane.pages = [];
 		lane.backlog = [];
 		lane.heap = 0;
+		lane.wasmBytes = 0;
+		lane.cacheBytes = 0;
 		this.dropWaiters(lane);
 	}
 
@@ -496,8 +560,14 @@ export class RasterPool {
 		const opened = this.lanes[this.primary()]?.opened;
 		if (this.didOpen || !opened) return;
 		this.didOpen = true;
-		const { wasmMs, wasmShared = false, openMs } = opened;
-		this.onOpened(opened.pageCount, opened.sizes, opened.info, wasmMs !== undefined && openMs !== undefined ? { wasmMs, wasmShared, openMs } : undefined);
+		const { wasmMs, wasmShared = false, openMs, sizesMs } = opened;
+		this.onOpened(
+			opened.pageCount,
+			opened.sizes,
+			opened.info,
+			wasmMs !== undefined && openMs !== undefined ? { wasmMs, wasmShared, openMs, ...(sizesMs !== undefined && { sizesMs }) } : undefined,
+			opened.eager,
+		);
 	}
 
 	private giveUp(msg: ErrorResult, code: ErrorCode) {
@@ -612,12 +682,24 @@ export class RasterPool {
 			this.pump();
 			return;
 		}
+		if (msg.t === "eager-tile") {
+			lane.heap = msg.heap;
+			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+			if (!msg.failed) lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, WORKER_PAGES);
+			this.onEagerTile(msg);
+			return;
+		}
 		if (msg.t === "error") {
 			if (msg.phase === "document-load" || msg.phase === "engine-load") this.loadFailed(lane, index, msg);
 			else this.jobFailed(lane, index, msg);
 			return;
 		}
-		if ("heap" in msg) lane.heap = msg.heap;
+		if ("heap" in msg) {
+			lane.heap = msg.heap;
+			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+		}
 		const job = this.inflight.get(msg.id);
 		this.inflight.delete(msg.id);
 		this.unwanted.delete(msg.id);

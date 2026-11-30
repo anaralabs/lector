@@ -43,14 +43,14 @@ const pageSizes: { w: number; h: number }[] = [];
 let sizeHint: SizeHint | undefined;
 /** a `sizes` job answers after this long with the pages read so far */
 const SIZES_SLICE_MS = 25;
+let sizeBuf = 0;
 function sizeOf(index: number) {
 	let size = pageSizes[index];
 	if (!size) {
-		const mem = P.pdfium.wasmExports.malloc(8);
-		P.FPDF_GetPageSizeByIndexF(doc, index, mem);
-		const wh = new Float32Array(heap().buffer, mem, 2);
+		if (!sizeBuf) sizeBuf = P.pdfium.wasmExports.malloc(8);
+		P.FPDF_GetPageSizeByIndexF(doc, index, sizeBuf);
+		const wh = new Float32Array(heap().buffer, sizeBuf, 2);
 		size = { w: wh[0]!, h: wh[1]! };
-		P.pdfium.wasmExports.free(mem);
 		pageSizes[index] = size;
 	}
 	return size;
@@ -116,6 +116,7 @@ const SLICE_MS = 12;
 let sliceEnd = 0;
 /** IFSDK_PAUSE { int version; FPDF_BOOL (*NeedToPauseNow)(IFSDK_PAUSE*); void* user; } */
 let pause = 0;
+let pauseTicks = 0;
 /** the tile job being rendered, and whether a cancel arrived for it */
 let rendering = 0;
 let cancelled = false;
@@ -130,7 +131,10 @@ const yieldToEvents = () =>
 
 function pauseStruct() {
 	if (!pause) {
-		const fn = (P.pdfium as unknown as { addFunction: (f: (...a: number[]) => number, sig: string) => number }).addFunction(() => (performance.now() > sliceEnd ? 1 : 0), "ii");
+		const fn = (P.pdfium as unknown as { addFunction: (f: (...a: number[]) => number, sig: string) => number }).addFunction(
+			() => ((++pauseTicks & 15) === 0 && performance.now() > sliceEnd ? 1 : 0),
+			"ii",
+		);
 		pause = P.pdfium.wasmExports.malloc(12);
 		const view = new Uint32Array(heap().buffer, pause, 3);
 		view[0] = 1;
@@ -191,6 +195,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 	let trapped = false;
 	try {
 		P.FPDFBitmap_FillRect(bmp, 0, 0, sw, sh, 0xffffffff);
+		pauseTicks = 0;
 		sliceEnd = performance.now() + SLICE_MS;
 		op = "FPDF_RenderPageBitmap";
 		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, dx, dy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
@@ -202,7 +207,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		}
 		P.FPDF_RenderPage_Close(page);
 		if (cancelled) {
-			send({ t: "cancelled", id: msg.id, heap: heapBytes() });
+			send({ t: "cancelled", id: msg.id, ...heapStats() });
 			return;
 		}
 		// Form fields: drawn by the form fill environment, which also generates
@@ -223,13 +228,13 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			// the browser may refuse bitmap memory: the pixels then travel as they are
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
 			if (bitmap) {
-				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, heap: heapBytes() }, [bitmap]);
+				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
 			}
-			send({ t: "tile", id: msg.id, buf, baked: true, w, h, ms: performance.now() - t0, heap: heapBytes() }, [buf]);
+			send({ t: "tile", id: msg.id, buf, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
-		send({ t: "tile", id: msg.id, buf, w, h, ms: performance.now() - t0, heap: heapBytes() }, [buf]);
+		send({ t: "tile", id: msg.id, buf, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		// the trapped instance is discarded whole: calling into it again could trap over the original error
 		trapped = !!trapKind(err);
@@ -248,14 +253,28 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 const transforms = new Map<number, Xf>();
 const inverses = new Map<number, Xf>();
 
-function transformFor(index: number): Xf {
+function transformFor(index: number, keepLoaded = true): Xf {
 	const hit = transforms.get(index);
 	if (hit) return hit;
 	const { w, h } = sizeOf(index);
-	const { xf, inverse } = pageTransform(P, heap, loadPage(index), w, h);
-	transforms.set(index, xf);
-	inverses.set(index, inverse);
-	return xf;
+	const cachedPage = pages.get(index);
+	if (cachedPage || keepLoaded) {
+		const { xf, inverse } = pageTransform(P, heap, cachedPage ?? loadPage(index), w, h);
+		transforms.set(index, xf);
+		inverses.set(index, inverse);
+		return xf;
+	}
+	// Temporary load for destination coordinate transform without evicting hot pages from the page LRU.
+	const temp = P.FPDF_LoadPage(doc, index);
+	if (!temp) return (x, y) => [x, h - y];
+	try {
+		const { xf, inverse } = pageTransform(P, heap, temp, w, h);
+		transforms.set(index, xf);
+		inverses.set(index, inverse);
+		return xf;
+	} finally {
+		P.FPDF_ClosePage(temp);
+	}
 }
 
 /** page points (top-left origin, as displayed) -> PDF user space */
@@ -289,7 +308,7 @@ function readDest(dest: number): Link["dest"] {
 	const y = floats[1]!;
 	P.pdfium.wasmExports.free(mem);
 	if (found && hasY && page < pageCount) {
-		const t = transformFor(page)(hasX ? x : 0, y)[1];
+		const t = transformFor(page, false)(hasX ? x : 0, y)[1];
 		if (Number.isFinite(t)) top = Math.max(0, t);
 	}
 	return { page, top };
@@ -392,14 +411,46 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	const xf = transformFor(msg.page);
 	const { codes, boxes } = readCharBoxes(P, heap, page, xf);
 	const links = readLinks(page, xf);
-	const { images, scans } = readImages(page, msg.page, xf);
+	// Only decode/classify page images when dark mode needs photo boxes; in light mode or search this avoids
+	// decoding full-resolution 300-600 DPI scanned page bitmaps into the WASM heap.
+	let images: Float32Array;
+	let scans = 0;
+	if (msg.images) {
+		const res = readImages(page, msg.page, xf);
+		images = res.images;
+		scans = res.scans;
+		imageBoxes.set(msg.page, images.slice());
+	} else {
+		images = new Float32Array(0);
+	}
 	const ctx = formContext();
 	const widgets = ctx ? readWidgets(ctx, msg.page, page) : [];
-	imageBoxes.set(msg.page, images.slice());
 	send(
-		{ t: "text", id: msg.id, page: msg.page, codes, boxes, links, images, scans, size: sizeOf(msg.page), widgets, ms: performance.now() - t0, heap: heapBytes() },
+		{ t: "text", id: msg.id, page: msg.page, codes, boxes, links, images, scans, size: sizeOf(msg.page), widgets, ms: performance.now() - t0, ...heapStats() },
 		[codes.buffer, boxes.buffer, images.buffer],
 	);
+}
+
+function extractImages(msg: Extract<ToRaster, { t: "images" }>) {
+	withPage(msg.page, (page) => {
+		const t0 = performance.now();
+		op = "readImages";
+		const xf = transformFor(msg.page);
+		const { images, scans } = readImages(page, msg.page, xf);
+		imageBoxes.set(msg.page, images.slice());
+		send({ t: "images", id: msg.id, page: msg.page, images, scans, ms: performance.now() - t0, ...heapStats() }, [images.buffer]);
+	});
+}
+
+function trimWorkerMemory() {
+	for (const [idx, page] of [...pages]) {
+		if (pinned.has(idx)) continue;
+		pages.delete(idx);
+		if (form) P.FORM_OnBeforeClosePage(page, form);
+		P.FPDF_ClosePage(page);
+	}
+	if (source?.kind === "blob") cache?.clear();
+	else cache?.trimTo(6 * 1024 * 1024);
 }
 
 type Matrix = [number, number, number, number, number, number];
@@ -432,9 +483,10 @@ const FPDFBitmap_BGRx = 3;
 const FPDFBitmap_BGRA = 4;
 
 /** Paper verdict for one image as painted (masks applied); see `paperVerdict`. */
-function classifyPaper(page: number, obj: number): { inked: boolean } | null {
-	let bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
-	if (!bmp) bmp = P.FPDFImageObj_GetBitmap(obj);
+function classifyPaper(page: number, obj: number, grayHint = false): { inked: boolean } | null {
+	// For 1-bit/grayscale scans, GetBitmap avoids expanding a 300-600 DPI scan into a 4x larger 32-bit BGRA WASM buffer.
+	let bmp = grayHint ? P.FPDFImageObj_GetBitmap(obj) : P.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
+	if (!bmp) bmp = grayHint ? P.FPDFImageObj_GetRenderedBitmap(doc, page, obj) : P.FPDFImageObj_GetBitmap(obj);
 	if (!bmp) return null;
 	try {
 		const format = P.FPDFBitmap_GetFormat(bmp);
@@ -457,6 +509,7 @@ function classifyPaper(page: number, obj: number): { inked: boolean } | null {
 interface ImageBox {
 	obj: number;
 	box: [number, number, number, number];
+	gray?: boolean;
 }
 
 /**
@@ -495,7 +548,7 @@ function scanImages(page: number, images: ImageBox[], pw: number, ph: number): S
 	}
 	let inked = false;
 	for (const i of group) {
-		const verdict = classifyPaper(page, images[i]!.obj);
+		const verdict = classifyPaper(page, images[i]!.obj, images[i]!.gray);
 		if (!verdict) return out;
 		inked ||= verdict.inked;
 	}
@@ -537,9 +590,12 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				continue;
 			}
 			if (type !== FPDF_PAGEOBJ_IMAGE) continue;
+			let gray = false;
 			if (P.FPDFImageObj_GetImageMetadata(obj, page, mem)) {
 				const meta = new Int32Array(heap().buffer, mem, 7);
 				if (meta[4] === 1 && meta[5] === 0) continue;
+				// bits_per_pixel === 1 (JBIG2/CCITTFax) or colorspace === 1 (DeviceGray)
+				gray = meta[4] === 1 || meta[5] === 1;
 			}
 			if (!P.FPDFPageObj_GetBounds(obj, mem, mem + 4, mem + 8, mem + 12)) continue;
 			const [l, b, r, t] = f32();
@@ -561,7 +617,7 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				y1 = Math.max(y1, py);
 			}
 			if (x1 - x0 < 1 || y1 - y0 < 1) continue;
-			found.push({ obj, box: [x0, y0, x1, y1] });
+			found.push({ obj, box: [x0, y0, x1, y1], gray });
 		}
 	};
 	walk(P.FPDFPage_CountObjects(page), (i) => P.FPDFPage_GetObject(page, i), [1, 0, 0, 1, 0, 0]);
@@ -616,7 +672,7 @@ function save(id: number) {
 // callback. Blocks come from a Blob shared by all workers (FileReaderSync) or
 // from HTTP range requests (sync XHR, allowed in workers), through a small LRU
 // cache. No worker holds a copy of the whole file.
-const BLOB_BLOCK = 64 * 1024;
+const BLOB_BLOCK = 256 * 1024;
 // Misses next to each other coalesce into one request, and sequential reads grow their read-ahead.
 const URL_BLOCK = RANGE_BLOCK;
 
@@ -658,7 +714,11 @@ function nextWhole(ms: number): Promise<Blob | null> {
 	});
 }
 
-const heapBytes = () => heap().length + (cache?.bytes ?? 0);
+const heapStats = () => {
+	const wasmBytes = heap().length;
+	const cacheBytes = cache?.bytes ?? 0;
+	return { heap: wasmBytes + cacheBytes, wasmBytes, cacheBytes };
+};
 
 function fetchBlock(start: number, end: number): Uint8Array {
 	const src = source!;
@@ -721,8 +781,12 @@ const share = (start: number, data: Uint8Array) => {
 	self.postMessage({ t: "block", start, data: copy }, [copy.buffer]);
 };
 
+const BLOB_CACHE_MAX = 4 * 1024 * 1024;
+const URL_CACHE_MAX = 24 * 1024 * 1024;
+
 function newCache() {
-	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { onFetched: share, granule: RANGE_GRANULE, maxRun: Math.max(1, RANGE_MAX_RUN / URL_BLOCK) });
+	const max = source?.kind === "blob" ? BLOB_CACHE_MAX : URL_CACHE_MAX;
+	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { max, onFetched: share, granule: RANGE_GRANULE, maxRun: Math.max(1, RANGE_MAX_RUN / URL_BLOCK) });
 }
 
 /** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
@@ -746,7 +810,7 @@ function initForm() {
 }
 
 type OpenFailure = { code: ErrorCode | "trap"; message: string; detail?: LoadFailureDetail };
-type OpenResult = { pageCount: number; sizes: SizeEntry[]; info: DocumentInfo };
+type OpenResult = { pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; sizesMs: number };
 
 /** One open from the source as it is. A trap leaves this PDFium unusable: only a fresh instance may run after it. */
 function attemptOpen(password: string | undefined): OpenResult | OpenFailure {
@@ -773,12 +837,14 @@ function attemptOpen(password: string | undefined): OpenResult | OpenFailure {
 		initForm();
 		pageCount = P.FPDF_GetPageCount(doc);
 		// Sizes come from the page tree without parsing page content.
+		const st0 = performance.now();
 		const sizes: SizeEntry[] = [];
 		for (const i of hintedPages()) {
 			const { w, h } = sizeOf(i);
 			sizes.push([i, w, h]);
 		}
-		return { pageCount, sizes, info: readInfo(password) };
+		const sizesMs = performance.now() - st0;
+		return { pageCount, sizes, info: readInfo(password), sizesMs };
 	} catch (err) {
 		const kind = trapKind(err);
 		if (!kind) throw err;
@@ -847,9 +913,76 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 			return false;
 		}
 		fileAccess = 0;
+		sizeBuf = 0;
 		return true;
 	}
 	return fresh;
+}
+
+const EAGER_BASE_MAX = 1024;
+type EagerJob = { t: "eager"; page: number; scale: number; w: number; h: number; bake?: { gamma: number; tone: number[] | null }; bakeTag: string };
+let eagerConfig: Extract<ToRaster, { t: "init" }>["eagerTile"];
+let enqueueEager: ((job: EagerJob) => void) | null = null;
+
+async function renderEagerTile(job: EagerJob) {
+	const t0 = performance.now();
+	const size = sizeOf(job.page);
+	const { w, h, scale } = job;
+	const pw = Math.round(size.w * scale);
+	const ph = Math.round(size.h * scale);
+	const page = loadPage(job.page);
+	const held = pinned.has(job.page);
+	pinned.add(job.page);
+	const bmp = P.FPDFBitmap_Create(w, h, 1);
+	let notes = noteIcons.get(job.page);
+	if (!notes) noteIcons.set(job.page, (notes = noteIconIndices(P, page)));
+	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
+	let trapped = false;
+	try {
+		P.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
+		pauseTicks = 0;
+		sliceEnd = performance.now() + SLICE_MS;
+		op = "FPDF_RenderPageBitmap";
+		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
+		while (status === FPDF_RENDER_TOBECONTINUED) {
+			await yieldToEvents();
+			sliceEnd = performance.now() + SLICE_MS;
+			status = P.FPDF_RenderPage_Continue(page, pause);
+		}
+		P.FPDF_RenderPage_Close(page);
+		op = "FPDF_FFLDraw";
+		if (form) P.FPDF_FFLDraw(form, bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+		op = "readPixels";
+		const buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), w, h, w, h, 1);
+		if (job.bake) {
+			const boxes: number[] = [];
+			if (job.bake.tone) {
+				op = "readImages";
+				const images = pageImages(page, job.page);
+				for (let i = 0; i < images.length; i += 4) boxes.push(images[i]! * scale, images[i + 1]! * scale, images[i + 2]! * scale, images[i + 3]! * scale);
+			}
+			const px = new Uint8ClampedArray(buf);
+			bakePixels(px, w, h, job.bake.gamma, job.bake.tone, boxes);
+			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			if (bitmap) {
+				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
+				return;
+			}
+			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
+			return;
+		}
+		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
+	} catch (err) {
+		trapped = !!trapKind(err);
+		throw err;
+	} finally {
+		if (!held) pinned.delete(job.page);
+		if (!trapped) {
+			showNotes?.();
+			P.FPDFBitmap_Destroy(bmp);
+			trimPages();
+		}
+	}
 }
 
 async function loadDocument(password: string | undefined, waitedOnline = false) {
@@ -868,9 +1001,21 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 		return;
 	}
 	openedPassword = password;
-	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, wasmMs, wasmShared, openMs: performance.now() - t0 });
+	let eager: { page: number; scale: number; w: number; h: number; baked: boolean; bakeTag: string } | undefined;
+	if (result.pageCount > 0 && eagerConfig && enqueueEager) {
+		const ep = Math.max(0, Math.min(result.pageCount - 1, Math.floor(eagerConfig.page) || 0));
+		const s = sizeOf(ep);
+		if (s.w > 0 && s.h > 0) {
+			const scale = 2 ** Math.floor(Math.log2(EAGER_BASE_MAX / Math.max(s.w, s.h)));
+			const w = Math.max(1, Math.round(s.w * scale));
+			const h = Math.max(1, Math.round(s.h * scale));
+			eager = { page: ep, scale, w, h, baked: !!eagerConfig.bake, bakeTag: eagerConfig.bakeTag ?? "" };
+		}
+	}
+	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs });
 	// The main thread starts the other workers now, so they parse from the blocks this one shared.
 	self.postMessage({ t: "opened" });
+	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag });
 }
 
 /** Drops every handle into the trapped instance, starts a fresh PDFium and reopens the document with its form edits. */
@@ -880,6 +1025,7 @@ async function recover(): Promise<boolean> {
 	formCtx = null;
 	pause = 0;
 	fileAccess = 0;
+	sizeBuf = 0;
 	rendering = 0;
 	cancelled = false;
 	pages.clear();
@@ -906,8 +1052,9 @@ async function recover(): Promise<boolean> {
 function hintedPages(): number[] {
 	const hint = sizeHint;
 	if (!hint) return [];
-	if (hint.all) return Array.from({ length: pageCount }, (_, i) => i);
-	const want = new Set<number>([0]);
+	if (hint.all || (hint.maxAll !== undefined && pageCount <= hint.maxAll)) return Array.from({ length: pageCount }, (_, i) => i);
+	const want = new Set<number>();
+	if (pageCount > 0) want.add(0);
 	const around = (p: number) => {
 		for (let i = p - 1; i <= p + 2; i++) if (i >= 0 && i < pageCount) want.add(i);
 	};
@@ -926,7 +1073,7 @@ function readSizes(msg: Extract<ToRaster, { t: "sizes" }>) {
 		sizes.push([i, w, h]);
 		if (performance.now() - t0 > SIZES_SLICE_MS) break;
 	}
-	send({ t: "sizes", id: msg.id, sizes, heap: heapBytes() });
+	send({ t: "sizes", id: msg.id, sizes, ...heapStats() });
 }
 
 function readInfo(password: string | undefined): DocumentInfo {
@@ -1033,8 +1180,9 @@ function loadPdfium(wasmUrl: string, compiled?: WebAssembly.Module): Promise<Pdf
 
 async function open(msg: Extract<ToRaster, { t: "init" }>) {
 	port = msg.port;
+	eagerConfig = msg.eagerTile;
 	// Jobs run one at a time; a tile render awaits between slices, so later messages queue behind it (a cancel does not).
-	const queue: ToRaster[] = [];
+	const queue: (ToRaster | EagerJob)[] = [];
 	let running = false;
 	const run = async () => {
 		if (running) return;
@@ -1042,18 +1190,25 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 		for (let m = queue.shift(); m; m = queue.shift()) {
 			op = m.t;
 			try {
-				if (m.t === "tile") await renderTile(m);
+				if (m.t === "eager") await renderEagerTile(m);
+				else if (m.t === "tile") await renderTile(m);
 				else if (m.t === "text") extractText(m);
+				else if (m.t === "images") extractImages(m);
 				else if (m.t === "outline") send({ t: "outline", id: m.id, items: readOutline(0, 0) });
 				else if (m.t === "annots") listAnnotations(m);
 				else if (m.t === "figures") listFigures(m);
 				else if (m.t === "sizes") readSizes(m);
+				else if (m.t === "trim") trimWorkerMemory();
 				else if (m.t === "unlock" && P && !doc && fileAccess) await loadDocument(m.password);
 				else if (m.t === "form") formEdit(m);
 				else if (m.t === "save") save(m.id);
 			} catch (err) {
 				const kind = trapKind(err);
 				const recovered = kind ? await recover() : true;
+				if (m.t === "eager") {
+					send({ t: "eager-tile", page: m.page, scale: m.scale, w: m.w, h: m.h, bakeTag: m.bakeTag, failed: true, ms: 0, ...heapStats() });
+					if (!kind || recovered) continue;
+				}
 				// A failed edit is not a failed job: the pool would blame whatever job this worker is running.
 				if (m.t === "form" || m.t === "save") {
 					console.error(err);
@@ -1075,11 +1230,22 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 		}
 		running = false;
 	};
+	enqueueEager = (job) => {
+		queue.unshift(job);
+		void run();
+	};
 	port.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		const m = ev.data;
 		if (!m || typeof m !== "object") return;
 		if (m.t === "cancel") {
 			if (m.id === rendering) cancelled = true;
+			else {
+				const idx = queue.findIndex((q) => q.t === "tile" && q.id === m.id);
+				if (idx >= 0) {
+					queue.splice(idx, 1);
+					send({ t: "cancelled", id: m.id, ...heapStats() });
+				}
+			}
 			return;
 		}
 		// Before pdfium is ready the password waits for the first open.
@@ -1136,10 +1302,13 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			}
 			return;
 		}
-		// The full file arrived: no more network round-trips. Cached blocks stay valid.
+		// The full file arrived: no more network round-trips. Shrink block cache to the local-blob cap.
 		if (source?.kind !== "url") return;
-		if (m.blob.size === fileLen) source = { kind: "blob", blob: m.blob };
-		else if (!doc) wholeBlob = m.blob;
+		if (m.blob.size === fileLen) {
+			source = { kind: "blob", blob: m.blob };
+			blockSize = BLOB_BLOCK;
+			cache?.setMax(BLOB_CACHE_MAX);
+		} else if (!doc) wholeBlob = m.blob;
 		return;
 	}
 	if (m.t === "block") {

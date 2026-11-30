@@ -52,12 +52,24 @@ export type DocSource =
  * (`all`), or only these pages (the rest are read later through `sizes` jobs).
  * `fraction`: also the pages around that fraction of the document.
  */
-export type SizeHint = { all: true } | { all: false; pages: number[]; fraction?: number };
+export type SizeHint = { all: true } | { all: false; pages: number[]; fraction?: number; /** read all pages upfront when pageCount <= maxAll */ maxAll?: number };
 
 export type ToRaster =
 	/** sizes: omitted for all but one worker (sizes are read as pages are used there) */
 	/** lowMemory: cap PDFium's memory lower (a retry after the browser could not reserve it) */
-	| { t: "init"; source: DocSource; port: MessagePort; wasmUrl: string; pdfiumJsUrl?: string; module?: WebAssembly.Module; password?: string; sizes?: SizeHint; lowMemory?: boolean }
+	/** eagerTile: render this page's base tile immediately after `opened` without waiting for a core round-trip */
+	| {
+			t: "init";
+			source: DocSource;
+			port: MessagePort;
+			wasmUrl: string;
+			pdfiumJsUrl?: string;
+			module?: WebAssembly.Module;
+			password?: string;
+			sizes?: SizeHint;
+			lowMemory?: boolean;
+			eagerTile?: { page: number; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string };
+	  }
 	/** sent to the worker itself (not the port): the full file arrived, read from it from now on */
 	| { t: "source"; blob: Blob }
 	/** sent to the worker itself: the bytes of one range request another worker made */
@@ -80,7 +92,9 @@ export type ToRaster =
 			/** render at 1/reduce of the resolution and scale it up (a retry after running out of memory) */
 			reduce?: number;
 	  }
-	| { t: "text"; id: number; page: number }
+	| { t: "text"; id: number; page: number; /** also read raster image boxes for dark-mode photo preservation (default false) */ images?: boolean }
+	/** read raster image boxes for dark-mode photo preservation on demand */
+	| { t: "images"; id: number; page: number }
 	| { t: "outline"; id: number; page: -1 }
 	/** the page's markup annotations (highlights, notes, ink, ...) */
 	| { t: "annots"; id: number; page: number }
@@ -90,6 +104,8 @@ export type ToRaster =
 	| { t: "sizes"; id: number; page: number; pages: number[] }
 	/** stop the running tile job `id` (it answers `cancelled`; a job that already finished answers as usual) */
 	| { t: "cancel"; id: number }
+	/** shed cached pages and block buffers when the tab is hidden */
+	| { t: "trim" }
 	/** a form edit, sent to every worker in the same order; only `report` workers answer */
 	| { t: "form"; seq: number; op: FormOp; report: boolean }
 	/** the document bytes with their form edits */
@@ -136,6 +152,8 @@ export interface OpenTiming {
 	wasmShared: boolean;
 	/** PDFium opening the document and reading the page sizes */
 	openMs: number;
+	/** reading initial page sizes inside `openMs` */
+	sizesMs?: number;
 }
 
 /** The shape of a document PDFium could not open, for diagnosis without its content. */
@@ -156,10 +174,19 @@ export interface LoadFailureDetail {
 /** [page, w, h] */
 export type SizeEntry = [number, number, number];
 
+export interface EagerTileInfo {
+	page: number;
+	scale: number;
+	w: number;
+	h: number;
+	baked: boolean;
+	bakeTag: string;
+}
+
 export type FromRaster =
 	/** sizes: the pages read so far (all of them for `{ all: true }`) */
-	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo } & Partial<OpenTiming>)
-	| { t: "sizes"; id: number; sizes: SizeEntry[]; heap: number }
+	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; eager?: EagerTileInfo } & Partial<OpenTiming>)
+	| { t: "sizes"; id: number; sizes: SizeEntry[]; heap: number; wasmBytes?: number; cacheBytes?: number }
 	| {
 			t: "error";
 			message: string;
@@ -175,7 +202,8 @@ export type FromRaster =
 			trap?: TrapKind;
 	  }
 	/** heap: the worker's WASM heap plus its block cache, in bytes */
-	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number }
+	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
 	| {
 			t: "text";
 			id: number;
@@ -195,11 +223,14 @@ export type FromRaster =
 			widgets: FormWidget[];
 			ms: number;
 			heap: number;
+			wasmBytes?: number;
+			cacheBytes?: number;
 	  }
+	| { t: "images"; id: number; page: number; images: Float32Array; scans: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
 	| { t: "outline"; id: number; items: OutlineItem[] }
 	| { t: "annots"; id: number; page: number; items: PdfAnnotation[] }
 	| { t: "figures"; id: number; page: number; items: PageFigure[] }
-	| { t: "cancelled"; id: number; heap: number }
+	| { t: "cancelled"; id: number; heap: number; wasmBytes?: number; cacheBytes?: number }
 	/** fields whose value a form edit changed; `reset`: a button that may have changed any field */
 	| { t: "form"; seq: number; changed: { name: string; value: string }[]; reset: boolean }
 	| { t: "saved"; id: number; buf?: ArrayBuffer; error?: string };
