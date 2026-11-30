@@ -579,22 +579,22 @@ async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: nu
 	};
 	let xref = await readXrefAt(startxref, true);
 	if (!xref) return;
-	// Follow hybrid /XRefStm and up to 3 /Prev incremental xref hops if needed.
+	// Follow hybrid /XRefStm (same-revision) and up to 3 /Prev incremental xref hops if needed.
 	let hops = 0;
-	const queue: number[] = [];
-	if (xref.xrefStm !== undefined) queue.push(xref.xrefStm);
-	if (xref.prev !== undefined) queue.push(xref.prev);
+	const queue: { at: number; hybrid: boolean }[] = [];
+	if (xref.xrefStm !== undefined) queue.push({ at: xref.xrefStm, hybrid: true });
+	if (xref.prev !== undefined) queue.push({ at: xref.prev, hybrid: false });
 	const seen = new Set<number>([startxref]);
 	while (queue.length > 0 && hops < 3) {
-		const nextAt = queue.shift()!;
+		const { at: nextAt, hybrid } = queue.shift()!;
 		if (seen.has(nextAt)) continue;
 		seen.add(nextAt);
 		hops++;
 		const older = await readXrefAt(nextAt, false);
 		if (!older) continue;
-		xref = mergeXref(xref, older);
-		if (older.xrefStm !== undefined && !seen.has(older.xrefStm)) queue.push(older.xrefStm);
-		if (older.prev !== undefined && !seen.has(older.prev)) queue.push(older.prev);
+		xref = mergeXref(xref, older, hybrid);
+		if (older.xrefStm !== undefined && !seen.has(older.xrefStm)) queue.unshift({ at: older.xrefStm, hybrid: true });
+		if (older.prev !== undefined && !seen.has(older.prev)) queue.push({ at: older.prev, hybrid: false });
 	}
 	const objStmNums = new Set<number>();
 	const objStmOffsets = new Set<number>();
@@ -1061,7 +1061,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		});
 		const SHARED_SEEDS_MAX = 24 * 1024 * 1024;
 		const recordShared = (start: number, bytes: Uint8Array) => {
-			if (spawnedRest || blob || sharedSeedBytes + bytes.byteLength > SHARED_SEEDS_MAX) return;
+			if (n <= 1 || spawnedRest || blob || sharedSeedBytes + bytes.byteLength > SHARED_SEEDS_MAX) return;
 			sharedSeeds.push([start, bytes.slice()]);
 			sharedSeedBytes += bytes.byteLength;
 		};
@@ -1182,6 +1182,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			isFirstOpened = true;
 			resolveFirstOpenedRaw();
 		};
+		cleanups.push(resolveFirstOpened);
 		const waitFirstOpened = () => {
 			if (isFirstOpened) return Promise.resolve();
 			return new Promise<void>((resolve) => {
@@ -1248,10 +1249,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					? `@${initialOpts.gamma}|${initialOpts.paper.join()}|${initialOpts.ink.join()}`
 					: `@${initialOpts.gamma}`;
 		let initialLanesInited = 0;
+		let initialLanesLost = 0;
 		let lanesTaken = 0;
 		let lostWorkers = 0;
 		const maybeClearSharedSeeds = () => {
-			if (initialLanesInited + lostWorkers >= n) {
+			if (initialLanesInited + initialLanesLost >= n) {
 				sharedSeeds.length = 0;
 				sharedSeedBytes = 0;
 			}
@@ -1301,13 +1303,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				}
 			}, () => {});
 		};
-		const workerLost = (name: string, ev: ErrorEvent) => {
+		const workerLost = (name: string, ev: ErrorEvent, initial = false) => {
 			spawnRemaining();
+			if (initial) initialLanesLost++;
 			if (++lostWorkers === n) workerFailed(name, ev);
 			maybeClearSharedSeeds();
 		};
 		const spawnRaster = (k: number) => {
-			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev));
+			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true));
 			rasterWorkers.push(current);
 			void booted.then((worker) => {
 				if (destroyed) return;
@@ -1322,12 +1325,18 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			spawnedRest = true;
 			clearWatchdog();
 			for (let k = 1; k < n; k++) spawnRaster(k);
+			maybeClearSharedSeeds();
 		};
-		// Start lane 0 immediately; stagger secondary workers until the first opens (or 300ms if lane 0 fails to boot) to avoid N-way WASM init contention on TTFP.
+		// Start lane 0 immediately; stagger secondary workers until the first opens (or 300ms if lane 0 fails to boot,
+		// and at most STAGGER_MAX_MS if lane 0 booted and stalled) to avoid N-way WASM init contention on TTFP.
 		if (n > 0) spawnRaster(0);
 		if (n > 1) {
 			staggerWatchdog = setTimeout(() => {
-				if (!destroyed && lanesTaken === 0) spawnRemaining();
+				if (destroyed || spawnedRest) return;
+				if (lanesTaken === 0) spawnRemaining();
+				else staggerWatchdog = setTimeout(() => {
+					if (!destroyed) spawnRemaining();
+				}, STAGGER_MAX_MS);
 			}, 300);
 			void firstOpened.then(() => spawnRemaining());
 		}
@@ -1718,7 +1727,12 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		};
 		const send = (msg: InputMsg) => {
 			if (msg.type === "wheel" && !core && !msg.ctrl) {
-				if (pendingWheel && pendingWheel.mode === msg.mode) {
+				const sameDir =
+					pendingWheel &&
+					pendingWheel.mode === msg.mode &&
+					(pendingWheel.dx === 0 || msg.dx === 0 || Math.sign(pendingWheel.dx) === Math.sign(msg.dx)) &&
+					(pendingWheel.dy === 0 || msg.dy === 0 || Math.sign(pendingWheel.dy) === Math.sign(msg.dy));
+				if (sameDir && pendingWheel) {
 					pendingWheel.dx += msg.dx;
 					pendingWheel.dy += msg.dy;
 					pendingWheel.x = msg.x;

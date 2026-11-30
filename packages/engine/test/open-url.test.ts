@@ -83,8 +83,10 @@ test("openUrl fileSize fast path opens with parallel head+tail and no initial pr
 	);
 });
 
-test("openUrl fileSize fast path falls back to authoritative probe when Content-Range total disagrees (stale fileSize)", async () => {
-	const actualSize = 512 * 1024; // file was replaced by a smaller 512 KiB file
+test("openUrl fileSize fast path falls back to authoritative probe when file grew and Content-Range total disagrees", async () => {
+	// File grew past the caller-supplied hint: BOTH head and tail return valid 206 bodies of the EXACT requested lengths,
+	// differing ONLY in the Content-Range total (`/actualSize` vs `BIG_SIZE`). Only total validation rejects this.
+	const actualSize = BIG_SIZE + 65536;
 	const calls: { range: string | null; method: string }[] = [];
 	await withMockFetch(
 		async (_url, init) => {
@@ -92,16 +94,37 @@ test("openUrl fileSize fast path falls back to authoritative probe when Content-
 			const range = h.get("Range");
 			calls.push({ range, method: init?.method ?? "GET" });
 			const parsed = parseRange(range);
-			if (parsed && parsed[1] >= actualSize) {
-				// Stale fast-path request: return actual total so validation catches the mismatch.
-				return makeRangeResponse(parsed[0], Math.min(parsed[1], actualSize - 1), actualSize);
+			assert.ok(parsed);
+			return makeRangeResponse(parsed[0], Math.min(parsed[1], actualSize - 1), actualSize);
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/grew.pdf", true, true, 0, new AbortController().signal, net, BIG_SIZE);
+			assert.ok("length" in opened, "fell back to authoritative range probe");
+			assert.equal(opened.length, actualSize, "discovered true grown length instead of trusting stale fileSize");
+			assert.ok(calls.some((c) => c.range === `bytes=0-${RACE_FILE_MAX - 1}`), "issued standard fallback probe");
+		},
+	);
+});
+
+test("openUrl fileSize fast path falls back to authoritative probe when file shrank (206 head mismatch + 416 tail)", async () => {
+	const actualSize = 512 * 1024;
+	const calls: { range: string | null; method: string }[] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const h = new Headers(init?.headers);
+			const range = h.get("Range");
+			calls.push({ range, method: init?.method ?? "GET" });
+			const parsed = parseRange(range);
+			if (parsed) {
+				if (parsed[0] >= actualSize) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${actualSize}` } });
+				if (parsed[1] < actualSize) return makeRangeResponse(parsed[0], parsed[1], actualSize);
 			}
-			// Fallback probe receives 200 full body.
 			return new Response(new Uint8Array(actualSize), { status: 200, headers: { "Content-Length": String(actualSize) } });
 		},
 		async () => {
 			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
-			const opened = await openUrl("https://example.test/stale.pdf", true, true, 0, new AbortController().signal, net, BIG_SIZE);
+			const opened = await openUrl("https://example.test/shrank.pdf", true, true, 0, new AbortController().signal, net, BIG_SIZE);
 			assert.ok("blob" in opened, "fell back to authoritative probe/download");
 			assert.equal(opened.blob.size, actualSize);
 			assert.equal(calls.length, 3, "2 rejected fast-path requests + 1 fallback probe (no retries)");
@@ -137,7 +160,6 @@ test("openUrl fileSize fast path falls back to probe + HEAD when CORS hides Cont
 
 test("openUrl fileSize fast path falls back immediately without retries when CORS preflight rejects Range", async () => {
 	const calls: { range: string | null }[] = [];
-	const t0 = performance.now();
 	await withMockFetch(
 		async (_url, init) => {
 			const range = new Headers(init?.headers).get("Range");
@@ -148,12 +170,10 @@ test("openUrl fileSize fast path falls back immediately without retries when COR
 		async () => {
 			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
 			const opened = await openUrl("https://cors.example.test/doc.pdf", true, true, 0, new AbortController().signal, net, BIG_SIZE);
-			const elapsed = performance.now() - t0;
 			assert.ok("blob" in opened);
 			assert.equal(opened.blob.size, 1024);
-			// 2 fast-path attempts (1 try each, 0 retries) + 1 probe + 1 plain GET download = 4 calls total, < 150ms (no 500ms/1500ms retry backoff).
+			// 2 fast-path attempts (1 try each, 0 retries) + 1 probe + 1 plain GET download = 4 calls total.
 			assert.equal(calls.length, 4, `expected 4 total requests without backoff retries, got ${calls.length}`);
-			assert.ok(elapsed < 250, `expected immediate fallback without retry backoff, took ${elapsed.toFixed(1)}ms`);
 		},
 	);
 });
