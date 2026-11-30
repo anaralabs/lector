@@ -152,6 +152,7 @@ export class TileCache {
 				check.onsuccess = () => {
 					const live = check.result as Entry | undefined;
 					if (live) store.put({ ...live, at: Date.now() }, id);
+					else this.keys.delete(key);
 				};
 				done(tx).catch(() => {});
 			}
@@ -245,8 +246,7 @@ export class TileCache {
 			finishWrite();
 		};
 		await done(tx);
-		if (this.off) return;
-		this.keys.add(key);
+		if (!this.off) this.keys.add(key);
 		if (needsEvict) await this.evict(db);
 	}
 
