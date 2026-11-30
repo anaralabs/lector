@@ -61,8 +61,9 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXr
 	}
 	const trailer = /^\s*trailer\s*(<<[\s\S]*?>>)\s*startxref/.exec(text.slice(pos))?.[1];
 	if (!trailer) return null;
-	const prev = numOf(trailer, "Prev");
-	const xrefStm = numOf(trailer, "XRefStm");
+	const strippedTrailer = stripStrings(trailer);
+	const prev = numOf(strippedTrailer, "Prev");
+	const xrefStm = numOf(strippedTrailer, "XRefStm");
 	return { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
 }
 
@@ -520,7 +521,7 @@ export async function pagePathObjects(xref: ParsedXref, target: number | ((pageC
 		});
 	};
 
-	const rootNum = refOf(trailer, "Root");
+	const rootNum = refOf(stripStrings(trailer), "Root");
 	if (offsetOf(rootNum) === undefined) return null;
 	const catalog = await readObjText(rootNum!);
 	let nodeNum = catalog ? refOf(catalog, "Pages") : null;
