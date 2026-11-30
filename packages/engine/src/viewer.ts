@@ -649,15 +649,9 @@ export async function openUrl(
 		const tail = store.bytes(tailStart, fileSize);
 		if (first && tail) {
 			const lin = readLinearization(first, fileSize);
-			let pagePath: Promise<void> | null = null;
 			if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
-			else if (!firstPage) await prefetchPagePath(store, tailStart, target).catch(() => {});
-			else pagePath = prefetchPagePath(store, tailStart, target).catch(() => {});
-			const seeds = store.seeds();
-			if (!pagePath) return { length: fileSize, seeds };
-			const sent = new Set(seeds.map(([start]) => start));
-			const late = pagePath.then(() => [...store.blocks].filter(([start]) => !sent.has(start)));
-			return { length: fileSize, seeds, late };
+			else await prefetchPagePath(store, tailStart, target).catch(() => {});
+			return { length: fileSize, seeds: store.seeds() };
 		}
 	}
 	const askedAt = epochNow();
@@ -753,25 +747,14 @@ async function openRanges(
 	const first = store.bytes(0, Math.min(HEAD_BYTES, length));
 	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
 	const lin = readLinearization(first, length);
-	let pagePath: Promise<void> | null = null;
 	if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, length)]]);
-	else if (!firstPage) await prefetchPagePath(store, tailStart, target).catch(() => {});
-	else pagePath = prefetchPagePath(store, tailStart, target).catch(() => {});
-	if (!(head instanceof FileStream)) {
-		if (!pagePath) return { length, seeds: store.seeds() };
-		const seeds = store.seeds();
-		const sent = new Set(seeds.map(([start]) => start));
-		const late = pagePath.then(() => [...store.blocks].filter(([start]) => !sent.has(start)));
-		return { length, seeds, late };
-	}
+	else await prefetchPagePath(store, tailStart, target).catch(() => {});
+	if (!(head instanceof FileStream)) return { length, seeds: store.seeds() };
 	head.seeded = Math.floor(Math.min(head.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 	store.add(0, head.buf.slice(0, head.seeded));
 	const seeds = store.seeds();
 	const sent = new Set(seeds.map(([start]) => start));
-	const late =
-		far || pagePath
-			? Promise.all([far, pagePath]).then(() => [...store.blocks].filter(([start]) => !sent.has(start)))
-			: undefined;
+	const late = far ? far.then(() => [...store.blocks].filter(([start]) => !sent.has(start))) : undefined;
 	return { length, seeds, stream: head, late };
 }
 
