@@ -615,3 +615,43 @@ test("completing an eager tile releases its lane and dispatches waiting jobs", (
 	ports[0]!.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(0), ms: 12, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
 	assert.equal(ports[0]!.busy?.page, 1, "queued job dispatched immediately after eager-tile arrives");
 });
+
+test("non-job error without msg.id (e.g. trim failure) never blames or fails an unrelated running tile", () => {
+	const { pool, ports, finish, failed, results, tile, respawn } = trapSetup(1);
+	pool.trim();
+	tile("t1", 3);
+	pool.pump();
+	const running = ports[0]!.busy!;
+	// Unrecovered non-job trap (id undefined) while tile t1 is in flight: restarts lane and re-queues t1 without consuming its retry budget.
+	ports[0]!.reply({ t: "error", message: "trim trap", code: "wasm-trap", phase: "render", op: "trim", recovered: false, trap: "trap" });
+	assert.deepEqual(failed, [], "page 3 was not blamed for the non-job error");
+	const fresh = respawn(0);
+	assert.equal(fresh.busy?.id, running.id, "t1 re-dispatched cleanly on respawned worker");
+	finish(fresh, 5);
+	assert.equal(results.get("t1"), "tile");
+});
+
+test("single-lane recycleBloated(allowLast=true) preserves form() and save() queued while respawning", async () => {
+	const { pool, ports, restarts, respawn } = trapSetup(1);
+	pool.request("t0", 10, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	pool.recycleBloated(200e6, new Set([0]), true);
+	assert.deepEqual(restarts, [{ index: 0, lowMemory: false }]);
+
+	// Queue both a form edit and a save while the sole lane is respawning.
+	const edit = pool.form({ page: 0, kind: "text", name: "a", value: "v" } as never);
+	const saved = pool.save();
+
+	const fresh = respawn(0);
+	const formMsg = fresh.sent.find((m) => m.t === "form") as Extract<ToRaster, { t: "form" }> | undefined;
+	const saveMsg = fresh.sent.find((m) => m.t === "save") as Extract<ToRaster, { t: "save" }> | undefined;
+	assert.ok(formMsg && formMsg.report === true, "form edit preserved with report: true");
+	assert.ok(saveMsg, "save request preserved across voluntary recycle");
+
+	fresh.reply({ t: "form", seq: formMsg.seq, changed: [{ name: "a", value: "v" }], reset: false });
+	fresh.reply({ t: "saved", id: saveMsg.id, buf: new ArrayBuffer(16) });
+	assert.deepEqual((await edit).changed, [{ name: "a", value: "v" }]);
+	assert.equal((await saved).byteLength, 16);
+});

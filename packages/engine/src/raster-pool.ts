@@ -61,6 +61,8 @@ interface Lane {
 	lowMemory: boolean;
 	/** eager base tile currently rendering on this worker right after `opened` */
 	eager: EagerTileInfo | null;
+	/** detached voluntarily for memory recycling (not a crash restart) */
+	recycling: boolean;
 	opened?: OpenedResult;
 }
 
@@ -78,6 +80,7 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	restarts: from?.restarts ?? 0,
 	lowMemory: from?.lowMemory ?? false,
 	eager: null,
+	recycling: false,
 });
 
 /**
@@ -198,9 +201,28 @@ export class RasterPool {
 			port.close();
 			return;
 		}
-		this.dropWaiters(old);
 		const lane = newLane(port, old);
-		lane.backlog = this.formOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false }));
+		if (old.recycling) {
+			// Voluntary memory recycle: preserve any form/save requests queued while this slot was respawning.
+			const reportedSeqs = new Map<number, ToRaster>();
+			const pendingSaves: ToRaster[] = [];
+			for (const m of old.backlog) {
+				if (m.t === "form" && m.report) reportedSeqs.set(m.seq, m);
+				else if (m.t === "save") pendingSaves.push(m);
+			}
+			const reportedCount = reportedSeqs.size;
+			const baseOps = reportedCount > 0 ? this.formOps.slice(0, Math.max(0, this.formOps.length - reportedCount)) : this.formOps;
+			lane.backlog = [
+				...baseOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false })),
+				...reportedSeqs.values(),
+				...pendingSaves,
+			];
+			for (const w of this.formWaiters.values()) if (w.lane === old) w.lane = lane;
+			for (const w of this.saveWaiters.values()) if (w.lane === old) w.lane = lane;
+		} else {
+			this.dropWaiters(old);
+			lane.backlog = this.formOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false }));
+		}
 		this.lanes[index] = lane;
 		this.listen(lane, index);
 	}
@@ -362,9 +384,9 @@ export class RasterPool {
 	 */
 	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false) {
 		if (!this.onRestart) return;
+		if (typeof navigator !== "undefined" && navigator.onLine === false) return;
 		const readyCount = this.lanes.filter((l) => l.ready && !l.retired).length;
-		const canRecycleLast = allowLast && (typeof navigator === "undefined" || navigator.onLine !== false);
-		if (readyCount === 0 || (!canRecycleLast && readyCount < 2)) return;
+		if (readyCount === 0 || (!allowLast && readyCount < 2)) return;
 		const hasActiveWaiters = (lane: Lane) => {
 			for (const w of this.formWaiters.values()) if (w.lane === lane) return true;
 			for (const w of this.saveWaiters.values()) if (w.lane === lane) return true;
@@ -382,6 +404,7 @@ export class RasterPool {
 		if (target < 0) return;
 		const lane = this.lanes[target]!;
 		this.detach(lane);
+		lane.recycling = true;
 		this.onRestart(target, lane.lowMemory);
 	}
 
@@ -613,16 +636,25 @@ export class RasterPool {
 	 * its page is skipped. Only a pool with no worker left fails the document.
 	 */
 	private jobFailed(lane: Lane, index: number, msg: ErrorResult) {
-		const job = this.settle(lane);
-		if (msg.code === "wasm-trap" && !msg.recovered) {
+		const isJobErr = msg.id !== undefined;
+		const restarting = msg.code === "wasm-trap" && !msg.recovered;
+		// Only attribute the error to `lane.busy` when `msg.id` identifies that job; non-job errors
+		// (e.g. from `trim`, `form`, `save`, or `eager`) must not blame or fail an unrelated running tile.
+		const job = isJobErr && lane.busy?.msg.id === msg.id ? this.settle(lane) : null;
+		const displaced = !isJobErr && restarting && lane.busy ? this.settle(lane) : null;
+		if (restarting) {
 			if (lane.restarts < WORKER_RESTARTS) this.restart(index, msg.trap === "oom");
 			else this.retire(index);
 		}
-		this.dropEager(lane);
+		if (!isJobErr || restarting) this.dropEager(lane);
 		if (this.lanes.every((l) => l.retired)) {
 			this.giveUp(msg, "wasm-trap");
 			job?.onDone(msg);
-		} else if (job) this.retryOrSkip(job, msg);
+			displaced?.onDone(msg);
+		} else {
+			if (displaced && !this.queue.has(displaced.key)) this.queue.set(displaced.key, displaced);
+			if (job) this.retryOrSkip(job, msg);
+		}
 		this.pump();
 		if (this.pending === 0) this.onIdle();
 	}

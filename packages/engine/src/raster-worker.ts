@@ -111,6 +111,7 @@ function send(msg: FromRaster, transfer: Transferable[] = []) {
 }
 
 const FPDF_RENDER_TOBECONTINUED = 1;
+const FPDF_RENDER_DONE = 2;
 /** a render yields this often (ms) so a cancel can reach it */
 const SLICE_MS = 12;
 let sliceEnd = 0;
@@ -946,6 +947,10 @@ async function renderEagerTile(job: EagerJob) {
 			status = P.FPDF_RenderPage_Continue(page, pause);
 		}
 		P.FPDF_RenderPage_Close(page);
+		if (status !== FPDF_RENDER_DONE) {
+			send({ t: "eager-tile", page: job.page, scale, w, h, bakeTag: job.bakeTag, failed: true, ms: performance.now() - t0, ...heapStats() });
+			return;
+		}
 		op = "FPDF_FFLDraw";
 		if (form) P.FPDF_FFLDraw(form, bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
 		op = "readPixels";
@@ -1001,7 +1006,7 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 	if (result.pageCount > 0 && eagerConfig && enqueueEager) {
 		const ep = Math.max(0, Math.min(result.pageCount - 1, Math.floor(eagerConfig.page) || 0));
 		const s = sizeOf(ep);
-		if (s.w > 0 && s.h > 0) {
+		if (Number.isFinite(s.w) && Number.isFinite(s.h) && s.w > 0 && s.h > 0) {
 			const scale = 2 ** Math.floor(Math.log2(EAGER_BASE_MAX / Math.max(s.w, s.h)));
 			const w = Math.max(1, Math.round(s.w * scale));
 			const h = Math.max(1, Math.round(s.h * scale));
@@ -1206,6 +1211,10 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 						send({ t: "eager-tile", page: m.page, scale: m.scale, w: m.w, h: m.h, bakeTag: m.bakeTag, failed: true, ms: 0, ...heapStats() });
 						continue;
 					}
+				}
+				if (m.t === "trim") {
+					console.error(err);
+					if (!kind || recovered) continue;
 				}
 				// A failed edit is not a failed job: the pool would blame whatever job this worker is running.
 				if (m.t === "form" || m.t === "save") {
