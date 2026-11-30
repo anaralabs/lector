@@ -45,13 +45,12 @@ export class Canvas2DCompositor implements Compositor {
 	onLost: () => void = () => {};
 	onRestored: () => void = () => {};
 	private ac = new AbortController();
+	readonly canvas: Canvas;
 	/** the context lives in CPU memory (after a GPU loss, or without hardware WebGL2) */
 	readonly cpu: boolean;
 
-	constructor(
-		readonly canvas: Canvas,
-		cpu = false,
-	) {
+	constructor(canvas: Canvas, cpu = false) {
+		this.canvas = canvas;
 		const opened = open2d(canvas, cpu);
 		this.ctx = opened.ctx;
 		this.cpu = opened.cpu;

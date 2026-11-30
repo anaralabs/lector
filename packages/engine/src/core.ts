@@ -719,15 +719,22 @@ export class ViewerCore {
 	private sharpWait: { cause: "zoom" | "jump" | "load"; since: number } | null = null;
 	private lastView: { zoom: number; page: number; fit: Fit } = { zoom: 0, page: -1, fit: false };
 
+	private emit: (e: CoreEvent) => void;
+	private raf: (cb: (t: number) => void) => void;
+	private software: boolean;
+
 	constructor(
 		canvas: HTMLCanvasElement | OffscreenCanvas,
 		ports: MessagePort[],
-		private emit: (e: CoreEvent) => void,
-		private raf: (cb: (t: number) => void) => void,
+		emit: (e: CoreEvent) => void,
+		raf: (cb: (t: number) => void) => void,
 		options: Partial<CoreOptions> = {},
 		/** no GPU behind the browser (software GL or no WebGL2): `adaptive: "auto"` starts at low-resolution motion */
-		private software = false,
+		software = false,
 	) {
+		this.emit = emit;
+		this.raf = raf;
+		this.software = software;
 		this.opts = { ...defaultOptions, ...options };
 		this.motion = new MotionPolicy(this.opts.adaptive, software);
 		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback);
@@ -756,6 +763,7 @@ export class ViewerCore {
 		if (!next) return;
 		for (const tile of this.tiles.values()) {
 			if (tile.tex) {
+				if (this.gl.kind === "canvas2d") this.gl.free(tile.tex, tile.w, tile.h);
 				tile.tex = null;
 				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
 			}
@@ -856,6 +864,8 @@ export class ViewerCore {
 		this.imagesPending.clear();
 		this.highlightsByPage.clear();
 		this.textWaiters.clear();
+		this.annotations.clear();
+		this.figures.clear();
 		this.gl.dispose();
 		this.emit = () => {};
 	}
@@ -865,6 +875,7 @@ export class ViewerCore {
 		if (this.disposed) return;
 		for (const tile of this.tiles.values()) {
 			if (tile.tex) {
+				if (this.gl.kind === "canvas2d") this.gl.free(tile.tex, tile.w, tile.h);
 				tile.tex = null;
 				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
 			}
@@ -914,7 +925,17 @@ export class ViewerCore {
 		const key = this.eagerKey;
 		this.eagerKey = null;
 		const pixels = res.bitmap ?? (res.buf ? new Uint8Array(res.buf) : null);
-		if (this.disposed || res.failed || !pixels || !!res.baked !== (this.gl.kind === "canvas2d") || (res.bakeTag ?? "") !== this.bakeTag()) {
+		if (
+			this.disposed ||
+			res.failed ||
+			!pixels ||
+			res.page < 0 ||
+			res.page >= this.pages.length ||
+			this.estimated[res.page] ||
+			this.dirt.edited(res.page) ||
+			!!res.baked !== (this.gl.kind === "canvas2d") ||
+			(res.bakeTag ?? "") !== this.bakeTag()
+		) {
 			if (pixels) this.release(pixels, true);
 			if (key) {
 				const tile = this.tiles.get(key);
@@ -1881,6 +1902,7 @@ export class ViewerCore {
 			this.emitSelection(true);
 		} finally {
 			this.pinnedTextRanges.delete(pin);
+			this.trimTexts(-1);
 		}
 	}
 
@@ -2095,6 +2117,15 @@ export class ViewerCore {
 	private figures = new Map<number, Promise<PageFigure[]>>();
 	private thumbs = new Map<string, { promise: Promise<{ buf: ArrayBuffer; w: number; h: number } | null>; waiters: number }>();
 
+	private trimSettledCache<T>(map: Map<number, Promise<T>>, prefix: string, limit: number) {
+		if (map.size <= limit) return;
+		for (const page of map.keys()) {
+			if (map.size <= limit) return;
+			if (this.pool.has(`${prefix}:${page}`)) continue;
+			map.delete(page);
+		}
+	}
+
 	private cancelled = new Set<number>();
 
 	/**
@@ -2135,6 +2166,7 @@ export class ViewerCore {
 		if (!q) return result(true);
 		const AHEAD = 6;
 		let lastProgress = performance.now();
+		let emittedHits = false;
 		let slice = performance.now();
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
@@ -2213,8 +2245,10 @@ export class ViewerCore {
 				break;
 			}
 			const now = performance.now();
-			if (onProgress && now - lastProgress >= 60) {
+			const firstHits = !emittedHits && (exactCount > 0 || fuzzyCount > 0);
+			if (onProgress && (firstHits || now - lastProgress >= 60)) {
 				lastProgress = now;
+				if (exactCount > 0 || fuzzyCount > 0) emittedHits = true;
 				onProgress(result(false));
 			}
 			// Yield frequently while animating so 120Hz scroll/zoom never drops frames during search.
@@ -2282,11 +2316,14 @@ export class ViewerCore {
 					this.annotations.set(req.page, job);
 				} else {
 					job = new Promise((resolve) => {
-						this.pool.request(`annots:${req.page}`, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => resolve(res.t === "annots" ? res.items : []));
+						this.pool.request(`annots:${req.page}`, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => {
+							resolve(res.t === "annots" ? res.items : []);
+							this.trimSettledCache(this.annotations, "annots", 64);
+						});
 						this.pool.pump();
 					});
 					this.annotations.set(req.page, job);
-					while (this.annotations.size > 64) this.annotations.delete(this.annotations.keys().next().value!);
+					this.trimSettledCache(this.annotations, "annots", 64);
 				}
 				return job;
 			}
@@ -2298,11 +2335,14 @@ export class ViewerCore {
 					this.figures.set(req.page, job);
 				} else {
 					job = new Promise((resolve) => {
-						this.pool.request(`figures:${req.page}`, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => resolve(res.t === "figures" ? res.items : []));
+						this.pool.request(`figures:${req.page}`, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => {
+							resolve(res.t === "figures" ? res.items : []);
+							this.trimSettledCache(this.figures, "figures", 64);
+						});
 						this.pool.pump();
 					});
 					this.figures.set(req.page, job);
-					while (this.figures.size > 64) this.figures.delete(this.figures.keys().next().value!);
+					this.trimSettledCache(this.figures, "figures", 64);
 				}
 				return job;
 			}
@@ -2444,6 +2484,7 @@ export class ViewerCore {
 			this.emitSelection(true);
 		} finally {
 			this.pinnedTextRanges.delete(pin);
+			this.trimTexts(-1);
 		}
 	}
 
@@ -2467,6 +2508,7 @@ export class ViewerCore {
 		const same =
 			range && this.selRange && comparePoints(range[0], this.selRange[0]) === 0 && comparePoints(range[1], this.selRange[1]) === 0;
 		if (!force && (same || (!range && !this.selRange))) return;
+		const prevRange = this.selRange;
 		this.selRange = range;
 		this.selRects = [];
 		if (range) {
@@ -2479,6 +2521,7 @@ export class ViewerCore {
 				this.selRects.push({ page, rects: this.selPieces(page, text, from, to).flatMap(([a, z]) => text.rects(a, z)) });
 			}
 		}
+		if (prevRange && (!range || range[0].page > prevRange[0].page || range[1].page < prevRange[1].page)) this.trimTexts(-1);
 		this.requestFrame();
 	}
 
@@ -2654,11 +2697,11 @@ export class ViewerCore {
 		this.textPending.set(page, priority);
 		if (queued !== undefined) {
 			// already requested: only raise its priority (a press is waiting on it)
-			this.pool.request(`text:${page}`, priority, { t: "text", page, ...(wantImages && { images: true }) }, () => {});
+			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, () => {});
 			this.pool.pump();
 			return;
 		}
-		this.pool.request(`text:${page}`, priority, { t: "text", page, ...(wantImages && { images: true }) }, (res) => {
+		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, (res) => {
 			this.textPending.delete(page);
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.
@@ -2783,7 +2826,8 @@ export class ViewerCore {
 			tile.loading = false;
 			if (this.disposed || this.tiles.get(tile.key) !== tile || tile.tex || tile.arrived || !bitmap || bitmap.width !== tile.w || bitmap.height !== tile.h) {
 				if (bitmap) this.release(bitmap, true);
-				if (!tile.tex && !tile.arrived && !tile.failed) this.placeholders.add(tile);
+				if (this.disposed) return;
+				if (this.tiles.get(tile.key) === tile && !tile.tex && !tile.arrived && !tile.failed) this.placeholders.add(tile);
 				// a miss renders it as usual on the next plan
 				this.requestFrame();
 				return;
@@ -2816,24 +2860,28 @@ export class ViewerCore {
 			this.firstTileRasterMs ||= r.ms;
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
+			if (this.tiles.get(key) !== tile || tile.tex || tile.arrived) {
+				this.release(pixels, true);
+				return;
+			}
 			// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
 			// Never after an edit: the cache holds the document as it was opened.
 			if (this.cache && !this.dirt.any && r.ms >= CACHE_MIN_MS && scale === this.baseScale(page)) {
-				if (pixels instanceof Uint8Array) this.cache.put(page, scale, pixels, w, h, r.baked ? tag : "");
-				else if (typeof createImageBitmap === "function") {
+				if (pixels instanceof Uint8Array) {
+					this.cache.put(page, scale, pixels, w, h, r.baked ? tag : "");
+					if (this.cache.queued) this.cacheWhenIdle();
+				} else if (typeof createImageBitmap === "function") {
 					// Give TileCache its own ImageBitmap handle so Canvas2DCompositor.free() can deterministically close its copy.
 					void createImageBitmap(pixels).then(
 						(copy) => {
-							if (!this.disposed && this.cache) this.cache.put(page, scale, copy, w, h, r.baked ? tag : "", true);
-							else copy.close();
+							if (!this.disposed && this.cache && !this.dirt.any) {
+								this.cache.put(page, scale, copy, w, h, r.baked ? tag : "", true);
+								if (this.cache.queued) this.cacheWhenIdle();
+							} else copy.close();
 						},
 						() => {},
 					);
 				}
-			}
-			if (this.tiles.get(key) !== tile || tile.tex || tile.arrived) {
-				this.release(pixels, true);
-				return;
 			}
 			tile.arrived = true;
 			this.placeholders.delete(tile);
@@ -2986,7 +3034,7 @@ export class ViewerCore {
 	}
 
 	private dropTile(tile: Tile) {
-		this.tiles.delete(tile.key);
+		if (this.tiles.get(tile.key) === tile) this.tiles.delete(tile.key);
 		this.placeholders.delete(tile);
 		this.tilesByPage.get(tile.page)?.delete(tile);
 		if (tile.tex) {
@@ -3335,7 +3383,8 @@ export class ViewerCore {
 				for (let i = reordered ? 0 : Math.max(0, start); i < to; i++) {
 					const t = list[i]!;
 					if (clipped) {
-						if (t.x / t.scale >= cr || (t.x + t.w) / t.scale <= cl || t.y / t.scale >= cb || (t.y + t.h) / t.scale <= ct) continue;
+						const pad = 1 / S;
+						if (t.x / t.scale > cr + pad || (t.x + t.w) / t.scale < cl - pad || t.y / t.scale > cb + pad || (t.y + t.h) / t.scale < ct - pad) continue;
 					}
 					if (reordered && i === firstFallback) {
 						if (!holes!.length) break;
