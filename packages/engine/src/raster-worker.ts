@@ -1223,7 +1223,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 					else if (m.t === "save") send({ t: "saved", id: m.id, error: String((err as Error)?.message ?? err) });
 					if (recovered) continue;
 				}
-				const id = "id" in m ? m.id : undefined;
+				const id = m.t !== "save" && "id" in m ? m.id : undefined;
 				const phase = m.t === "text" ? "text" : "render";
 				const page = "page" in m && m.page >= 0 ? m.page : undefined;
 				if (!kind) {

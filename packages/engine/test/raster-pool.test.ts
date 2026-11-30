@@ -655,3 +655,72 @@ test("single-lane recycleBloated(allowLast=true) preserves form() and save() que
 	assert.deepEqual((await edit).changed, [{ name: "a", value: "v" }]);
 	assert.equal((await saved).byteLength, 16);
 });
+
+test("unrecovered save trap carrying save.id still requeues an unrelated running tile instead of leaking inflight", async () => {
+	const { pool, ports, finish, failed, results, tile, respawn } = trapSetup(1);
+	const savePromise = pool.save();
+	const saveMsg = ports[0]!.sent.find((m) => m.t === "save") as Extract<ToRaster, { t: "save" }>;
+	tile("t1", 4);
+	pool.pump();
+	const running = ports[0]!.busy!;
+	// Worker emits saved error + unrecovered wasm-trap carrying saveMsg.id while tile t1 is busy on the same lane.
+	ports[0]!.reply({ t: "saved", id: saveMsg.id, error: "save trap" });
+	ports[0]!.reply({ t: "error", message: "save trap", code: "wasm-trap", phase: "render", id: saveMsg.id, op: "save", recovered: false, trap: "trap" });
+	await assert.rejects(savePromise, /save trap/);
+	assert.deepEqual(failed, [], "page 4 was not blamed for the save trap");
+	const fresh = respawn(0);
+	assert.equal(fresh.busy?.id, running.id, "t1 was requeued and dispatched to the respawned worker");
+	finish(fresh, 5);
+	assert.equal(results.get("t1"), "tile");
+	assert.equal(pool.pending, 0);
+	assert.equal(pool.has("t1"), false);
+});
+
+test("recycleBloated preserves form/save order and never duplicates or drops mixed report:true/false edits", async () => {
+	const { pool, ports, respawn } = trapSetup(2);
+	// Record an initial form edit before recycle, then crash lane 1 so only lane 0 is ready.
+	const preEdit = pool.form({ page: 0, kind: "text", name: "init", value: "0" } as never);
+	const preMsg = ports[0]!.sent.find((m) => m.t === "form") as Extract<ToRaster, { t: "form" }>;
+	ports[0]!.reply({ t: "form", seq: preMsg.seq, changed: [], reset: false });
+	await preEdit;
+
+	// Crash lane 1 so it is temporarily offline, then let lane 0 finish the retried tile with bloated heap.
+	pool.request("c1", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.request("c2", 10, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	pool.pump();
+	const j0 = ports[0]!.busy!;
+	const j1 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "error", message: "boom", code: "wasm-trap", phase: "render", id: j1.id, page: 2, recovered: false, trap: "trap" });
+	ports[0]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+	// Finish retried c2 on lane 0 so lane 0 is idle and bloated while lane 1 is still restarting.
+	const retryC2 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: retryC2.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 300e6, wasmBytes: 300e6, cacheBytes: 0 });
+
+	// Now lane 1 is restarting (not ready) and lane 0 is idle + bloated; recycle lane 0 with allowLast=true.
+	pool.recycleBloated(200e6, new Set([0]), true);
+
+	// Queue form(a) [report:true on lane 0], save() [on lane 0], then bring lane 1 online so form(b) reports on lane 1 [report:false on lane 0].
+	const editA = pool.form({ page: 0, kind: "text", name: "a", value: "1" } as never);
+	const saved = pool.save();
+	const fresh1 = respawn(1);
+	const editB = pool.form({ page: 0, kind: "text", name: "b", value: "2" } as never);
+
+	const fresh0 = respawn(0);
+	const replay = fresh0.sent.filter((m) => m.t === "form" || m.t === "save");
+	assert.deepEqual(
+		replay.map((m) => (m.t === "form" ? `form:${(m.op as unknown as { name: string }).name}:${m.report}` : "save")),
+		["form:init:false", "form:a:true", "save", "form:b:false"],
+		"replay preserves pre-detach formOps followed by exact backlog order without duplicating or dropping edits",
+	);
+
+	// Settle waiters cleanly.
+	const aMsg = replay[1] as Extract<ToRaster, { t: "form" }>;
+	const sMsg = replay[2] as Extract<ToRaster, { t: "save" }>;
+	const bMsg = fresh1.sent.find((m) => m.t === "form" && m.report) as Extract<ToRaster, { t: "form" }>;
+	fresh0.reply({ t: "form", seq: aMsg.seq, changed: [{ name: "a", value: "1" }], reset: false });
+	fresh0.reply({ t: "saved", id: sMsg.id, buf: new ArrayBuffer(8) });
+	fresh1.reply({ t: "form", seq: bMsg.seq, changed: [{ name: "b", value: "2" }], reset: false });
+	assert.deepEqual((await editA).changed, [{ name: "a", value: "1" }]);
+	assert.equal((await saved).byteLength, 8);
+	assert.deepEqual((await editB).changed, [{ name: "b", value: "2" }]);
+});

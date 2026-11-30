@@ -203,19 +203,13 @@ export class RasterPool {
 		}
 		const lane = newLane(port, old);
 		if (old.recycling) {
-			// Voluntary memory recycle: preserve any form/save requests queued while this slot was respawning.
-			const reportedSeqs = new Map<number, ToRaster>();
-			const pendingSaves: ToRaster[] = [];
-			for (const m of old.backlog) {
-				if (m.t === "form" && m.report) reportedSeqs.set(m.seq, m);
-				else if (m.t === "save") pendingSaves.push(m);
-			}
-			const reportedCount = reportedSeqs.size;
-			const baseOps = reportedCount > 0 ? this.formOps.slice(0, Math.max(0, this.formOps.length - reportedCount)) : this.formOps;
+			// Voluntary memory recycle: detach() cleared old.backlog, so every form/save queued since then
+			// sits in old.backlog in arrival order. Prepend only the earlier formOps that preceded detach().
+			const queuedForms = old.backlog.filter((m) => m.t === "form").length;
+			const baseOps = this.formOps.slice(0, Math.max(0, this.formOps.length - queuedForms));
 			lane.backlog = [
 				...baseOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false })),
-				...reportedSeqs.values(),
-				...pendingSaves,
+				...old.backlog,
 			];
 			for (const w of this.formWaiters.values()) if (w.lane === old) w.lane = lane;
 			for (const w of this.saveWaiters.values()) if (w.lane === old) w.lane = lane;
@@ -641,7 +635,7 @@ export class RasterPool {
 		// Only attribute the error to `lane.busy` when `msg.id` identifies that job; non-job errors
 		// (e.g. from `trim`, `form`, `save`, or `eager`) must not blame or fail an unrelated running tile.
 		const job = isJobErr && lane.busy?.msg.id === msg.id ? this.settle(lane) : null;
-		const displaced = !isJobErr && restarting && lane.busy ? this.settle(lane) : null;
+		const displaced = !job && restarting && lane.busy ? this.settle(lane) : null;
 		if (restarting) {
 			if (lane.restarts < WORKER_RESTARTS) this.restart(index, msg.trap === "oom");
 			else this.retire(index);
