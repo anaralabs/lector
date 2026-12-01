@@ -9,7 +9,7 @@ import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
-import { paperVerdict } from "./scan-paper";
+import { type BitmapView, mayBeStencilMask, paperVerdict } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
@@ -505,23 +505,36 @@ const FPDFBitmap_BGR = 2;
 const FPDFBitmap_BGRx = 3;
 const FPDFBitmap_BGRA = 4;
 
+/** Maximum local un-transformed image area (pt²) for GetRenderedBitmap probing (guards oversized page-level image bounds). */
+const RENDERED_PROBE_MAX_AREA = 2_000_000;
+
+function bitmapToView(bmp: number): BitmapView | null {
+	const format = P.FPDFBitmap_GetFormat(bmp);
+	const bpp = format === FPDFBitmap_Gray ? 1 : format === FPDFBitmap_BGR ? 3 : format === FPDFBitmap_BGRx || format === FPDFBitmap_BGRA ? 4 : 0;
+	if (!bpp) return null;
+	const offset = P.FPDFBitmap_GetBuffer(bmp);
+	if (!offset) return null;
+	const width = P.FPDFBitmap_GetWidth(bmp);
+	const height = P.FPDFBitmap_GetHeight(bmp);
+	const stride = P.FPDFBitmap_GetStride(bmp);
+	return {
+		data: heap(),
+		offset,
+		width,
+		height,
+		stride,
+		bpp,
+		alpha: format === FPDFBitmap_BGRA,
+	};
+}
+
 /** Paper verdict for one image as painted (masks applied); see `paperVerdict`. */
 function classifyPaper(page: number, obj: number): { inked: boolean } | null {
 	const bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj) || P.FPDFImageObj_GetBitmap(obj);
 	if (!bmp) return null;
 	try {
-		const format = P.FPDFBitmap_GetFormat(bmp);
-		const bpp = format === FPDFBitmap_Gray ? 1 : format === FPDFBitmap_BGR ? 3 : format === FPDFBitmap_BGRx || format === FPDFBitmap_BGRA ? 4 : 0;
-		if (!bpp) return null;
-		return paperVerdict({
-			data: heap(),
-			offset: P.FPDFBitmap_GetBuffer(bmp),
-			width: P.FPDFBitmap_GetWidth(bmp),
-			height: P.FPDFBitmap_GetHeight(bmp),
-			stride: P.FPDFBitmap_GetStride(bmp),
-			bpp,
-			alpha: format === FPDFBitmap_BGRA,
-		});
+		const view = bitmapToView(bmp);
+		return view ? paperVerdict(view) : null;
 	} finally {
 		P.FPDFBitmap_Destroy(bmp);
 	}
@@ -530,6 +543,8 @@ function classifyPaper(page: number, obj: number): { inked: boolean } | null {
 interface ImageBox {
 	obj: number;
 	box: [number, number, number, number];
+	/** Precomputed from the already-decoded rendered bitmap when available, avoiding a second decode. */
+	verdict?: { inked: boolean } | null;
 }
 
 /**
@@ -568,7 +583,8 @@ function scanImages(page: number, images: ImageBox[], pw: number, ph: number): S
 	}
 	let inked = false;
 	for (const i of group) {
-		const verdict = classifyPaper(page, images[i]!.obj);
+		const im = images[i]!;
+		const verdict = im.verdict !== undefined ? im.verdict : classifyPaper(page, im.obj);
 		if (!verdict) return out;
 		inked ||= verdict.inked;
 	}
@@ -596,9 +612,12 @@ function pageImages(page: number, index: number) {
 
 function readImages(page: number, index: number, xf: Xf): { images: Float32Array; scans: number } {
 	const found: ImageBox[] = [];
+	const size = sizeOf(index);
+	const pageArea = size.w * size.h;
 	const mem = P.pdfium.wasmExports.malloc(28); // FS_MATRIX / 4 bounds / FPDF_IMAGEOBJ_METADATA
 	const f32 = () => new Float32Array(heap().buffer, mem, 6);
 	let visited = 0;
+	let walkTrapped = false;
 	const walk = (count: number, get: (i: number) => number, m: Matrix, depth: number) => {
 		for (let i = 0; i < count && found.length < MAX_IMAGES && visited < MAX_IMAGE_WALK_OBJECTS; i++) {
 			visited++;
@@ -613,12 +632,9 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				continue;
 			}
 			if (type !== FPDF_PAGEOBJ_IMAGE) continue;
-			if (P.FPDFImageObj_GetImageMetadata(obj, page, mem)) {
-				const meta = new Int32Array(heap().buffer, mem, 7);
-				if (meta[4] === 1 && meta[5] === 0) continue;
-			}
 			if (!P.FPDFPageObj_GetBounds(obj, mem, mem + 4, mem + 8, mem + 12)) continue;
 			const [l, b, r, t] = f32();
+			const localArea = Math.abs(r! - l!) * Math.abs(t! - b!);
 			// Bounds are in the parent form's space; map all four corners to the page.
 			let x0 = Infinity;
 			let y0 = Infinity;
@@ -637,12 +653,52 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				y1 = Math.max(y1, py);
 			}
 			if (x1 - x0 < 1 || y1 - y0 < 1) continue;
-			found.push({ obj, box: [x0, y0, x1, y1] });
+			const cov =
+				pageArea > 0
+					? (Math.max(0, Math.min(size.w, x1) - Math.max(0, x0)) * Math.max(0, Math.min(size.h, y1) - Math.max(0, y0))) / pageArea
+					: 0;
+			let verdict: { inked: boolean } | null | undefined;
+			let stencil = false;
+			// Probe the downsampled rendered bitmap first for direct page-level non-tiny images whose local matrix
+			// is bounded (GetRenderedBitmap ignores parent Form XObject scale and avoids GetImageMetadata's full-res JPX decode).
+			if (depth === 0 && cov >= SCAN_TILE_MIN_FRACTION && localArea <= RENDERED_PROBE_MAX_AREA) {
+				const bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
+				let bmpTrapped = false;
+				try {
+					const view = bmp ? bitmapToView(bmp) : null;
+					if (!view || mayBeStencilMask(view)) {
+						if (P.FPDFImageObj_GetImageMetadata(obj, page, mem)) {
+							const meta = new Int32Array(heap().buffer, mem, 7);
+							if (meta[4] === 1 && meta[5] === 0) stencil = true;
+						}
+						// GetImageMetadata may grow WASM linear memory and detach the previous HEAPU8 buffer.
+						if (view) view.data = heap();
+					}
+					if (!stencil && view && cov >= SCAN_COVERAGE_MIN) {
+						verdict = paperVerdict(view);
+					}
+				} catch (err) {
+					bmpTrapped = !!trapKind(err);
+					throw err;
+				} finally {
+					if (!bmpTrapped && bmp) P.FPDFBitmap_Destroy(bmp);
+				}
+			} else if (P.FPDFImageObj_GetImageMetadata(obj, page, mem)) {
+				const meta = new Int32Array(heap().buffer, mem, 7);
+				if (meta[4] === 1 && meta[5] === 0) stencil = true;
+			}
+			if (stencil) continue;
+			found.push({ obj, box: [x0, y0, x1, y1], ...(verdict !== undefined && { verdict }) });
 		}
 	};
-	walk(P.FPDFPage_CountObjects(page), (i) => P.FPDFPage_GetObject(page, i), [1, 0, 0, 1, 0, 0], 0);
-	P.pdfium.wasmExports.free(mem);
-	const size = sizeOf(index);
+	try {
+		walk(P.FPDFPage_CountObjects(page), (i) => P.FPDFPage_GetObject(page, i), [1, 0, 0, 1, 0, 0], 0);
+	} catch (err) {
+		walkTrapped = !!trapKind(err);
+		throw err;
+	} finally {
+		if (!walkTrapped) P.pdfium.wasmExports.free(mem);
+	}
 	const scans = scanImages(page, found, size.w, size.h);
 	const out: number[] = [];
 	found.forEach((im, i) => {

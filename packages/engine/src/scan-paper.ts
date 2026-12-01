@@ -86,6 +86,43 @@ export function paperVerdict(b: BitmapView): { inked: boolean } | null {
 	return paper ? { inked: ink >= 1 } : null;
 }
 
+/**
+ * Fast pre-filter for 1-bit stencil masks (`/ImageMask true`, no colour space)
+ * using an already-rendered downsampled bitmap. A solid-fill 1-bit stencil mask
+ * paints all opaque pixels (`alpha >= 250`) with a single solid RGB fill colour
+ * (so opaque samples span at most 1 distinct colour, even when masked areas are
+ * transparent). Returns `false` as soon as >4 distinct opaque RGB values are
+ * seen inside the edge inset — skipping `FPDFImageObj_GetImageMetadata` (whose
+ * PDFium implementation decodes huge JPX/JPEG2000 images, including MRC
+ * masked foreground layers, at full native resolution into the WASM heap).
+ * Note: a 1-bit mask filled with a multi-colour shading/gradient (>4 opaque
+ * colours) intentionally returns `false` so multi-colour graphics keep their
+ * colours in dark mode rather than being inverted as monochrome ink.
+ */
+export function mayBeStencilMask(b: BitmapView): boolean {
+	const { data, offset, width, height, stride, bpp, alpha } = b;
+	if (width <= 0 || height <= 0) return true;
+	const ix = width > 16 ? inset(width) : 0;
+	const iy = height > 16 ? inset(height) : 0;
+	const w = width - 2 * ix;
+	const h = height - 2 * iy;
+	if (w <= 0 || h <= 0) return true;
+	const stepX = Math.max(1, Math.floor(w / 64));
+	const stepY = Math.max(1, Math.floor(h / 64));
+	const colors = new Set<number>();
+	for (let y = 0; y < h; y += stepY) {
+		const row = offset + (iy + y) * stride;
+		for (let x = 0; x < w; x += stepX) {
+			const o = row + (ix + x) * bpp;
+			if (alpha && bpp === 4 && data[o + 3]! < 250) continue;
+			const rgb = bpp === 1 ? data[o]! : data[o]! | (data[o + 1]! << 8) | (data[o + 2]! << 16);
+			colors.add(rgb);
+			if (colors.size > 4) return false;
+		}
+	}
+	return true;
+}
+
 function inset(n: number) {
 	return Math.min(
 		Math.floor((n - 1) / 2),

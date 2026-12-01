@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type BitmapView, paperVerdict } from "../src/scan-paper.ts";
+import { performance } from "node:perf_hooks";
+import { type BitmapView, mayBeStencilMask, paperVerdict } from "../src/scan-paper.ts";
 
 type Px = (x: number, y: number) => [number, number, number, number];
 
@@ -93,4 +94,73 @@ test("a colourful photo is not paper", () => {
 		255,
 	]);
 	assert.equal(paperVerdict(photo), null);
+});
+
+test("mayBeStencilMask skips full-res metadata decode on multi-color opaque & MRC masked scans while preserving 1-bit stencil masks", () => {
+	// Transparent 1-bit stencil mask (alpha=0 background + single solid dark fill): must return true.
+	const stencil = bitmap(200, 200, 4, (x, y) => ((x + y) % 5 === 0 ? [20, 20, 20, 255] : [0, 0, 0, 0]));
+	assert.equal(mayBeStencilMask(stencil), true);
+
+	// Solid-color opaque mask (1 unique color): must return true.
+	const solid = bitmap(128, 128, 4, () => [0, 0, 0, 255]);
+	assert.equal(mayBeStencilMask(solid), true);
+
+	// 1-bit grayscale ink-on-white (2 unique colors): must return true.
+	const gray2 = bitmap(256, 256, 1, (x, y) => ((x & 1) === 0 ? [0, 0, 0, 255] : [255, 255, 255, 255]));
+	assert.equal(mayBeStencilMask(gray2), true);
+
+	// Degenerate 0x0 and 1x1 bitmaps: conservative true.
+	assert.equal(mayBeStencilMask({ data: new Uint8Array(0), offset: 0, width: 0, height: 0, stride: 0, bpp: 4, alpha: true }), true);
+	assert.equal(mayBeStencilMask(bitmap(1, 1, 4, () => [12, 34, 56, 255])), true);
+
+	// Opaque multi-color photo or 24-bit scan (>4 distinct RGB values): safe to skip GetImageMetadata.
+	const scan24 = bitmap(400, 400, 4, (x, y) => [210 + ((x * 7 + y) % 45), 205 + ((x + y * 5) % 45), 200 + ((x * 3 + y * 3) % 45), 255]);
+	assert.equal(mayBeStencilMask(scan24), false);
+
+	// Deskewed 24-bit scan with transparent corner wedges & antialiased border: inset ignores edges -> false.
+	const deskewed = bitmap(400, 400, 4, (x, y) => (x < 6 || y < 6 ? [0, 0, 0, 0] : [200 + (x % 50), 195 + (y % 50), 190 + ((x + y) % 50), 255]));
+	assert.equal(mayBeStencilMask(deskewed), false);
+
+	// MRC masked 24-bit foreground scan (transparent /Mask background + multi-color opaque ink strokes): must return false!
+	const mrcFg = bitmap(320, 320, 4, (x, y) => (x % 15 < 3 && y % 15 < 3 ? [20 + (x % 40), 15 + (y % 40), 10 + ((x + y) % 40), 255] : [0, 0, 0, 0]));
+	assert.equal(mayBeStencilMask(mrcFg), false);
+
+	// BGR (bpp=3) and BGRx (bpp=4, alpha=false with byte 3 = 0) with non-zero offset and padded stride.
+	const bgrStride = 64 * 3 + 16;
+	const bgrBuf = new Uint8Array(32 + bgrStride * 64);
+	for (let y = 0; y < 64; y++) {
+		for (let x = 0; x < 64; x++) {
+			const o = 32 + y * bgrStride + x * 3;
+			bgrBuf[o] = (x * 3) & 255;
+			bgrBuf[o + 1] = (y * 3) & 255;
+			bgrBuf[o + 2] = ((x + y) * 2) & 255;
+		}
+	}
+	assert.equal(mayBeStencilMask({ data: bgrBuf, offset: 32, width: 64, height: 64, stride: bgrStride, bpp: 3, alpha: false }), false);
+
+	const bgrxStride = 64 * 4 + 8;
+	const bgrxBuf = new Uint8Array(16 + bgrxStride * 64);
+	for (let y = 0; y < 64; y++) {
+		for (let x = 0; x < 64; x++) {
+			const o = 16 + y * bgrxStride + x * 4;
+			bgrxBuf[o] = (x * 5) & 255;
+			bgrxBuf[o + 1] = (y * 5) & 255;
+			bgrxBuf[o + 2] = 128;
+			bgrxBuf[o + 3] = 0; // ignored when alpha=false (BGRx)
+		}
+	}
+	assert.equal(mayBeStencilMask({ data: bgrxBuf, offset: 16, width: 64, height: 64, stride: bgrxStride, bpp: 4, alpha: false }), false);
+
+	// Adversarial large bitmaps (4096x4096): both worst-case uniform (no early exit) and multi-color stay well under 50ms.
+	const big = new Uint8Array(4096 * 4096 * 4);
+	big.fill(255);
+	const tUniform = performance.now();
+	assert.equal(mayBeStencilMask({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), true);
+	assert.ok(performance.now() - tUniform < 50, "mayBeStencilMask worst-case uniform 4096x4096 scan must stay well under 50ms");
+
+	const big32 = new Uint32Array(big.buffer);
+	for (let i = 0; i < big32.length; i++) big32[i] = 0xff000000 | ((i * 2654435761) >>> 8);
+	const tMulti = performance.now();
+	assert.equal(mayBeStencilMask({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), false);
+	assert.ok(performance.now() - tMulti < 50, "mayBeStencilMask multi-color 4096x4096 scan must stay well under 50ms");
 });
