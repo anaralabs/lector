@@ -1082,8 +1082,11 @@ export class ViewerCore {
 	}
 
 	private backgroundSizes(center: number, priority = 700) {
-		// Background reads wait for the first paint: they would share its bandwidth.
-		if (this.unknown === 0 || (priority === 700 && (this.sizesWanted.size > 0 || !this.painted))) return;
+		// Background reads wait for the first paint (and local bytes in range mode, unless a
+		// scroll-to fraction is waiting on exact doc height: scattered /Page dicts would
+		// otherwise crawl most of the file over synchronous Range XHRs).
+		if (this.unknown === 0) return;
+		if (priority === 700 && (this.sizesWanted.size > 0 || !this.painted || (this.pool.affinity && this.pendingFraction === null))) return;
 		const out: number[] = [];
 		for (let d = 0; out.length < SIZES_BATCH && d < this.pages.length; d++) {
 			if (this.estimated[center + d] && !this.sizesWanted.has(center + d)) out.push(center + d);
@@ -1331,7 +1334,8 @@ export class ViewerCore {
 		const f = this.flight;
 		if (!f) return false;
 		if (f.start < 0) {
-			const ready = f.pages.every((p) => this.hasPageBitmap(p));
+			const waitPages = this.pool.affinity ? this.pagesIn(this.viewRect(0, f.to)) : f.pages;
+			const ready = waitPages.every((p) => this.hasPageBitmap(p));
 			if (!ready && performance.now() - f.requested < FLIGHT_WAIT_MS) return true;
 			f.start = now;
 		}
@@ -1938,8 +1942,17 @@ export class ViewerCore {
 				return;
 			}
 			case "remote":
-				if (cmd.on) this.pool.affinity = true;
-				else this.pool.releaseAffinity();
+				if (cmd.on) {
+					this.pool.affinity = true;
+					if (this.canAim()) this.requestFrame();
+				} else {
+					this.pool.releaseAffinity();
+					if (this.unknown > 0 && this.painted) {
+						this.backgroundSizes(this.currentPage());
+						this.pool.pump();
+					}
+					if (this.canAim()) this.requestFrame();
+				}
 				return;
 			case "scroll-to": {
 				if (!Number.isFinite(cmd.fraction)) return;
@@ -3017,6 +3030,7 @@ export class ViewerCore {
 			if (res.t === "error") {
 				tile.failed = true;
 				this.placeholders.delete(tile);
+				this.requestFrame();
 			}
 			if (res.t !== "tile") return;
 			const r = res as TileResult;
@@ -3091,11 +3105,15 @@ export class ViewerCore {
 		this.pinned.clear();
 		// Near the texture budget, keep what is cached ahead but stop fetching more.
 		const roomAhead = this.gl.textureBytes < this.budgetBytes() * 0.8;
+		const remote = this.pool.affinity;
+		// While remote pages are still opening, flying, or waiting to paint sharp, keep all
+		// Range bandwidth on the visible/target pages instead of competing with offscreen look-ahead.
+		const remoteBusy = remote && (!this.painted || this.sharpWait !== null || !!flight);
 		const view = this.viewRect(0, cam);
-		const ahead = this.viewRect(flight ? 0.25 : 0.75, cam);
+		const ahead = this.viewRect(remoteBusy ? 0 : remote || flight ? 0.25 : 0.75, cam);
 		const visible = this.pagesIn(this.viewRect());
 		const targetVisible = flight ? this.pagesIn(view) : visible;
-		const near = this.pagesIn(ahead);
+		const near = remoteBusy ? targetVisible : this.pagesIn(ahead);
 		const cx = (view.x0 + view.x1) / 2;
 		const cy = (view.y0 + view.y1) / 2;
 		// Pages whose size is still an estimate get their size first, and no tiles until then.
@@ -3119,13 +3137,15 @@ export class ViewerCore {
 			this.ensureTile(p, s, 0, 0, w, h, priority, keep, pin);
 		};
 
-		// 0. flight: base bitmaps along the path and at the destination (±1 page) first
+		// 0. flight: base bitmaps along the path and at the destination (±1 page when local) first
 		if (flight) {
-			const want = new Set(flight.pages);
+			const want = new Set(remote ? targetVisible : flight.pages);
 			for (const p of targetVisible) {
 				want.add(p);
-				if (p > 0) want.add(p - 1);
-				if (p < this.layout.length - 1) want.add(p + 1);
+				if (!remote) {
+					if (p > 0) want.add(p - 1);
+					if (p < this.layout.length - 1) want.add(p + 1);
+				}
 			}
 			for (const p of want) baseTile(p, -1 + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6, true);
 			for (const p of targetVisible) this.requestText(p, 5);
@@ -3133,19 +3153,20 @@ export class ViewerCore {
 
 		// 1. a whole-page base bitmap for everything near the viewport: never blank.
 		// Pages past the look-ahead come after the visible sharp tiles.
-		const first = Math.max(0, (near[0] ?? 0) - 3);
-		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + 3);
+		const pad = remoteBusy ? 0 : remote ? 1 : 3;
+		const first = Math.max(0, (near[0] ?? 0) - pad);
+		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + pad);
 		const nearSet = new Set(near);
 		for (let p = first; p <= last; p++) baseTile(p, (nearSet.has(p) ? 0 : 25) + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6);
 
 		// 2. sharp tiles: visible first (by distance from centre), then look-ahead.
-		// In flight, what passes by mid-way comes after the destination.
-		const passing = flight && flight.to.zoom === this.cam.zoom ? ([visible, this.viewRect(), 20] as const) : null;
+		// In flight, what passes by mid-way comes after the destination (skipped while remote to protect destination bandwidth).
+		const passing = !remote && flight && flight.to.zoom === this.cam.zoom ? ([visible, this.viewRect(), 20] as const) : null;
 		// 2D: raster spent mid-zoom or far ahead of a moving camera takes the CPU the frames need.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
 			...(passing ? [passing] : []),
-			...(adaptive && moving ? [] : [[near, ahead, 30] as const]),
+			...(remoteBusy || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
@@ -3376,10 +3397,11 @@ export class ViewerCore {
 		this.trackMotion(now);
 		const visible = this.plan(now);
 		this.uploadArrived(visible);
-		const sharp = this.draw(visible, now);
+		const { sharp, settled } = this.draw(visible, now);
 		if (this.marksAnimating(now)) moving = true;
 		this.evict(this.frameId);
-		this.reportSharp(sharp && this.motionDpr(now) === this.dpr);
+		const fullDpr = this.motionDpr(now) === this.dpr;
+		this.reportSharp(sharp && fullDpr, settled && fullDpr);
 
 		this.cpuTimes.push(performance.now() - cpu0);
 		this.reportView(visible);
@@ -3432,14 +3454,23 @@ export class ViewerCore {
 		if (ms > 100) this.over100++;
 	}
 
-	private reportSharp(sharp: boolean) {
+	private reportSharp(sharp: boolean, settled: boolean) {
 		const wait = this.sharpWait;
 		if (!wait || this.flight) return;
 		const t = performance.now();
-		if (t - wait.since > 15000) this.sharpWait = null;
-		else if (sharp && t - this.lastZoomChange >= ZOOM_SETTLE_MS) {
+		if (t - wait.since > 15000) {
 			this.sharpWait = null;
-			this.emit({ type: "sharp", cause: wait.cause, ms: t - wait.since });
+			if (this.pool.affinity) this.requestFrame();
+		} else if (t - this.lastZoomChange >= ZOOM_SETTLE_MS) {
+			if (sharp) {
+				this.sharpWait = null;
+				this.emit({ type: "sharp", cause: wait.cause, ms: t - wait.since });
+				if (this.pool.affinity) this.requestFrame();
+			} else if (settled) {
+				// Visible pages finished (some tiles failed): release remoteBusy without emitting a false sharp event.
+				this.sharpWait = null;
+				if (this.pool.affinity) this.requestFrame();
+			}
 		}
 	}
 
@@ -3462,9 +3493,10 @@ export class ViewerCore {
 		return false;
 	}
 
-	/** Returns whether every visible page is drawn at the target scale. */
+	/** Returns whether every visible page is drawn at target scale (`sharp`), and whether all visible target tiles have either drawn or failed (`settled`). */
 	private draw(visible: number[], now: number) {
 		let sharp = true;
+		let settled = true;
 		const gl = this.gl;
 		const zooming = !!this.flight || now - this.lastZoomChange < ZOOM_SETTLE_MS;
 		// 2D mid-zoom: a CPU's bilinear blits cost per pixel, so draw at most 1x and let the browser stretch it until the zoom settles.
@@ -3508,18 +3540,24 @@ export class ViewerCore {
 			const vx1 = view.x1 - r.x;
 			const vy1 = view.y1 - r.y;
 			const ready: Tile[] = [];
+			const settledTiles: Tile[] = [];
 			const edited = this.dirt.edited(p);
 			const stale = new Set<Tile>();
 			const base = this.baseScale(p);
 			for (const t of this.tilesByPage.get(p) ?? []) {
-				if (!t.tex) continue;
+				if (!t.tex && !t.failed) continue;
 				if (t.x / t.scale > vx1 || (t.x + t.w) / t.scale < vx0 || t.y / t.scale > vy1 || (t.y + t.h) / t.scale < vy0) continue;
+				if (t.failed) {
+					settledTiles.push(t);
+					continue;
+				}
 				if (edited && this.isStale(t)) {
 					// A pre-edit tile only stands in for its own replacement, never from another zoom level.
 					if (t.scale !== target && t.scale > base) continue;
 					stale.add(t);
 				}
 				ready.push(t);
+				settledTiles.push(t);
 			}
 			if (this.settling.has(p) && stale.size === 0) {
 				this.settling.delete(p);
@@ -3536,7 +3574,14 @@ export class ViewerCore {
 				start = this.firstCovering(p, ready);
 				if (zooming) while (end > start + 1 && ready[end - 1]!.scale !== ready[start]!.scale) end--;
 			}
-			if (!covered && !(target <= base && ready.some((t) => t.scale === base))) sharp = false;
+			const pageSharp = !this.estimated[p] && (covered || (target <= base && ready.some((t) => t.scale === base)));
+			if (!pageSharp) {
+				sharp = false;
+				const pageSettled =
+					!this.estimated[p] &&
+					(this.coveredByTarget(p, settledTiles, target) || (target <= base && settledTiles.some((t) => t.scale === base)));
+				if (!pageSettled) settled = false;
+			}
 			// 2D, at rest: the target tiles go down first and the fallbacks only fill the target's holes, so no pixel is blitted twice.
 			const holes = this.gl.kind === "canvas2d" && !covered && !zooming ? this.targetHoles(p, ready, target, sx, sy, S) : null;
 			const order = holes ? [...ready.slice(start, end).filter((t) => t.scale === target), ...ready.slice(start, end).filter((t) => t.scale !== target)] : ready;
@@ -3573,6 +3618,9 @@ export class ViewerCore {
 					if (!this.painted) {
 						this.painted = true;
 						this.emit({ type: "painted", page: p, timing: { firstTileAt: this.firstTileAt || epochNow(), paintedAt: epochNow(), cacheHits: this.cacheHits, firstTileRasterMs: this.firstTileRasterMs } });
+						if ((this.unknown > 0 && (!this.pool.affinity || this.pendingFraction !== null)) || (this.pool.affinity && this.sharpWait === null)) {
+							this.requestFrame();
+						}
 					}
 				}
 				if (reordered && firstFallback >= 0) gl.clipRects?.(null);
@@ -3689,7 +3737,7 @@ export class ViewerCore {
 				gl.drawCircle(e.x * d, knob * d, HANDLE_R * d, c);
 			});
 		}
-		return sharp;
+		return { sharp, settled };
 	}
 
 	/**

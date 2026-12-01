@@ -639,3 +639,208 @@ test("failed fuzzy re-extraction never increments fuzzyCount or truncates valid 
 		core.dispose();
 	}
 });
+
+test("remote range mode skips idle backgroundSizes crawl and offscreen ±3 look-ahead until visible pages paint sharp or full Blob arrives", () => {
+	const canvas = fake2dCanvas();
+	const port = new FakePort();
+	const events: CoreEvent[] = [];
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas as unknown as HTMLCanvasElement,
+		[port as unknown as MessagePort],
+		(e) => events.push(e),
+		(cb) => rafs.push(cb),
+		{ compositor: "canvas2d" },
+	);
+	try {
+		// Viewport height 550 with 600pt page 0: view sees only page 0, while 0.25 look-ahead reaches page 1.
+		core.handle({ type: "resize", w: 612, h: 550, dpr: 1 });
+		// Mark remote BEFORE opened (matches viewer.ts opening flow).
+		core.command({ type: "remote", on: true });
+		// Only page 0 has a known size; pages 1..99 are estimated.
+		port.reply({
+			t: "opened",
+			pageCount: 100,
+			sizes: [[0, 612, 600]],
+			info: { pageCount: 100, encrypted: false, hasForm: false },
+		});
+
+		const sizesJobs = port.sent.filter((m): m is Extract<ToRaster, { t: "sizes" }> => m.t === "sizes");
+		const tileJobs = port.sent.filter((m): m is Extract<ToRaster, { t: "tile" }> => m.t === "tile");
+		assert.equal(sizesJobs.length, 0, "remoteBusy must not request sizes for offscreen pages before page 0 paints sharp");
+		assert.ok(tileJobs.length > 0 && tileJobs.every((m) => m.page === 0), `remoteBusy must only render visible page 0, got pages: ${tileJobs.map((m) => m.page)}`);
+
+		// Drain initial page-0 tile/text jobs so the single fake worker lane becomes idle.
+		while (port.sent.length) {
+			const msg = port.sent.shift()!;
+			if (msg.t === "tile") port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
+			else if (msg.t === "text") port.reply({ t: "text", id: msg.id, page: msg.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 600 }, widgets: [], ms: 1, heap: 0 });
+		}
+
+		// Simulate painted=true and sharpWait cleared (visible page 0 is sharp).
+		const internal = core as unknown as { painted: boolean; sharpWait: unknown; plan: (t: number) => void; unknown: number };
+		internal.painted = true;
+		internal.sharpWait = null;
+		port.sent.length = 0;
+		internal.plan(performance.now());
+		const afterSharpSizes = port.sent.filter((m): m is Extract<ToRaster, { t: "sizes" }> => m.t === "sizes");
+		const allRequestedPages = afterSharpSizes.flatMap((m) => m.pages);
+		assert.ok(allRequestedPages.length > 0 && allRequestedPages.length <= 3, `after sharp in remote mode, only near pages should request sizes (not 48-page backgroundSizes crawl), got ${allRequestedPages.length}`);
+		assert.ok(allRequestedPages.every((p) => p <= 3), `remote mode must not crawl far pages, got max=${Math.max(0, ...allRequestedPages)}`);
+
+		// Resolve those near sizes: callback must NOT chain into idle backgroundSizes while still remote!
+		const sentBeforeReply = port.sent.length;
+		for (const msg of afterSharpSizes) {
+			port.reply({ t: "sizes", id: msg.id, sizes: msg.pages.map((p) => [p, 612, 792] as [number, number, number]) });
+		}
+		const chainedRemoteSizes = port.sent.slice(sentBeforeReply).filter((m) => m.t === "sizes");
+		assert.equal(chainedRemoteSizes.length, 0, "completing near sizes in remote mode must not trigger idle 48-page backgroundSizes crawl");
+
+		// Drain any queued tile/text jobs so the single worker lane is idle before remote: false.
+		while (port.sent.length) {
+			const msg = port.sent.shift()!;
+			if (msg.t === "tile") port.reply({ t: "tile", id: msg.id, buf: new ArrayBuffer(msg.w * msg.h * 4), w: msg.w, h: msg.h, ms: 1, heap: 0 });
+			else if (msg.t === "text") port.reply({ t: "text", id: msg.id, page: msg.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+		}
+
+		// When the full Blob arrives (remote: false), backgroundSizes must immediately resume to resolve remaining pages locally.
+		core.command({ type: "remote", on: false });
+		const localSizes = port.sent.filter((m): m is Extract<ToRaster, { t: "sizes" }> => m.t === "sizes");
+		assert.ok(localSizes.length > 0 && localSizes[0]!.pages.length >= 40, `remote: false must immediately resume backgroundSizes batch, got ${localSizes.map((m) => m.pages.length)}`);
+	} finally {
+		core.dispose();
+	}
+});
+
+test("remote mode edge cases: pre-paint remote:false resumes backgroundSizes after paint, failed tile unlocks sharpWait without false sharp event, and animated remote flight does not stall on intermediate pages", () => {
+	const origOffscreen = globalThis.OffscreenCanvas;
+	(globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = class {
+		width: number;
+		height: number;
+		constructor(w: number, h: number) {
+			this.width = w;
+			this.height = h;
+		}
+		getContext() {
+			return { drawImage() {}, putImageData() {}, getImageData: () => ({ data: new Uint8ClampedArray(this.width * this.height * 4) }) };
+		}
+	};
+	try {
+	// 1. remote:false arrives before first paint -> first paint must schedule follow-up frame to start backgroundSizes.
+	{
+		const canvas = fake2dCanvas();
+		const port = new FakePort();
+		const rafs: ((t: number) => void)[] = [];
+		const core = new ViewerCore(canvas as unknown as HTMLCanvasElement, [port as unknown as MessagePort], () => {}, (cb) => rafs.push(cb), { compositor: "canvas2d" });
+		try {
+			core.handle({ type: "resize", w: 612, h: 400, dpr: 1 });
+			core.command({ type: "remote", on: true });
+			port.reply({ t: "opened", pageCount: 100, sizes: [[0, 612, 792]], info: { pageCount: 100, encrypted: false, hasForm: false } });
+			core.command({ type: "remote", on: false });
+			for (let i = 0; i < 6; i++) {
+				while (port.sent.length) {
+					const m = port.sent.shift()!;
+					if (m.t === "tile") port.reply({ t: "tile", id: m.id, bitmap: { width: m.w, height: m.h, close() {} } as unknown as ImageBitmap, baked: true, w: m.w, h: m.h, ms: 1, heap: 0 });
+					else if (m.t === "text") port.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					else if (m.t === "sizes") port.reply({ t: "sizes", id: m.id, sizes: m.pages.map((p) => [p, 612, 792] as [number, number, number]) });
+				}
+				const fn = rafs.shift();
+				if (fn) fn(performance.now());
+			}
+			const internal = core as unknown as { painted: boolean; unknown: number };
+			assert.equal(internal.painted, true);
+			assert.ok(internal.unknown < 99, `expected backgroundSizes to resolve pages after first paint, unknown=${internal.unknown}`);
+		} finally {
+			core.dispose();
+		}
+	}
+
+	// 2. Failed visible tile releases sharpWait (without emitting false sharp event) so remote look-ahead resumes for neighbor pages.
+	{
+		const canvas = fake2dCanvas();
+		const port = new FakePort();
+		const events: CoreEvent[] = [];
+		const rafs: ((t: number) => void)[] = [];
+		const core = new ViewerCore(canvas as unknown as HTMLCanvasElement, [port as unknown as MessagePort], (e) => events.push(e), (cb) => rafs.push(cb), { compositor: "canvas2d" });
+		try {
+			core.handle({ type: "resize", w: 612, h: 900, dpr: 1 });
+			core.command({ type: "remote", on: true });
+			// Page 0 (0..792) and page 1 (804..1104) are visible; page 2 starts at y=1116, outside view (~0..950) and inside viewRect(0.25) (~0..1187).
+			port.reply({ t: "opened", pageCount: 20, sizes: [[0, 612, 792], [1, 612, 300]], info: { pageCount: 20, encrypted: false, hasForm: false } });
+			const requestedSizes: number[] = [];
+			for (let step = 0; step < 8; step++) {
+				while (port.sent.length) {
+					const m = port.sent.shift()!;
+					if (m.t === "tile") {
+						if (m.page === 0) port.reply({ t: "error", id: m.id, message: "bad page", code: "wasm-trap", phase: "render", recovered: true });
+						else port.reply({ t: "tile", id: m.id, bitmap: { width: m.w, height: m.h, close() {} } as unknown as ImageBitmap, baked: true, w: m.w, h: m.h, ms: 1, heap: 0 });
+					} else if (m.t === "text") {
+						port.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					} else if (m.t === "sizes") {
+						requestedSizes.push(...m.pages);
+						port.reply({ t: "sizes", id: m.id, sizes: m.pages.map((p) => [p, 612, 792] as [number, number, number]) });
+					}
+				}
+				const fn = rafs.shift();
+				if (fn) fn(performance.now());
+			}
+			const internal = core as unknown as { sharpWait: unknown };
+			assert.equal(internal.sharpWait, null, "sharpWait must clear when visible pages settle with a failed tile");
+			assert.equal(events.some((e) => e.type === "sharp"), false, "must not emit a false sharp event when page 0 failed");
+			assert.ok(requestedSizes.includes(2), `remote look-ahead must unlock for neighbor page 2, got sizes=${JSON.stringify(requestedSizes)}`);
+		} finally {
+			core.dispose();
+		}
+	}
+
+	// 3. Remote animated flight starts immediately once destination targetVisible bitmap arrives (does not stall 80ms on omitted intermediate flight.pages).
+	{
+		const canvas = fake2dCanvas();
+		const port = new FakePort();
+		const rafs: ((t: number) => void)[] = [];
+		const core = new ViewerCore(canvas as unknown as HTMLCanvasElement, [port as unknown as MessagePort], () => {}, (cb) => rafs.push(cb), { compositor: "canvas2d" });
+		try {
+			core.handle({ type: "resize", w: 612, h: 600, dpr: 1 });
+			core.command({ type: "remote", on: true });
+			port.reply({ t: "opened", pageCount: 30, sizes: Array.from({ length: 30 }, (_, i) => [i, 612, 792] as [number, number, number]), info: { pageCount: 30, encrypted: false, hasForm: false } });
+			// Paint page 0 first.
+			for (let i = 0; i < 4; i++) {
+				while (port.sent.length) {
+					const m = port.sent.shift()!;
+					if (m.t === "tile") port.reply({ t: "tile", id: m.id, bitmap: { width: m.w, height: m.h, close() {} } as unknown as ImageBitmap, baked: true, w: m.w, h: m.h, ms: 1, heap: 0 });
+					else if (m.t === "text") port.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+				}
+				const fn = rafs.shift();
+				if (fn) fn(performance.now());
+			}
+			// Trigger animated reveal to page 20.
+			core.command({ type: "reveal", page: 20, rect: { x: 100, y: 200, w: 200, h: 40 }, animate: true, flight: 1 });
+			// Frame 1 plans destination tile for page 20; reply to it; frame 2 must start the flight immediately (start >= 0).
+			const t0 = performance.now();
+			const f1 = rafs.shift();
+			if (f1) f1(t0);
+			const tilePages: number[] = [];
+			while (port.sent.length) {
+				const m = port.sent.shift()!;
+				if (m.t === "tile") {
+					tilePages.push(m.page);
+					port.reply({ t: "tile", id: m.id, bitmap: { width: m.w, height: m.h, close() {} } as unknown as ImageBitmap, baked: true, w: m.w, h: m.h, ms: 1, heap: 0 });
+				} else if (m.t === "text") {
+					port.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+				}
+			}
+			const f2 = rafs.shift();
+			if (f2) f2(t0 + 16);
+			const f3 = rafs.shift();
+			if (f3) f3(t0 + 32);
+			const internal = core as unknown as { flight: { start: number } | null };
+			assert.ok(tilePages.includes(20) && !tilePages.includes(19), `remote flight should only fetch destination page 20, got ${JSON.stringify(tilePages)}`);
+			assert.ok(internal.flight && internal.flight.start >= 0, "remote flight must start immediately once destination bitmap arrives");
+		} finally {
+			core.dispose();
+		}
+	}
+	} finally {
+		(globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = origOffscreen;
+	}
+});
