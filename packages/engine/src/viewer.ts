@@ -283,8 +283,27 @@ const RATE_SAMPLE_MS = 150;
 /** also read, in parallel, while racing a mid-size file's whole download: pdfTeX's object streams often reach further back, and a round trip costs more than the bytes */
 const RACE_TAIL_BYTES = 1024 * 1024;
 
+/** Lightweight parsed xref metadata retained during Range mode so post-open jumps can coalesce page resources without retaining file bytes. */
+export interface RangeXref {
+	xref: ParsedXref;
+	completeXref: boolean;
+	startxref: number;
+	boundaryOffsets: number[];
+	objStmNums: Set<number>;
+	objStmOffsets: Set<number>;
+	length: number;
+	/** Insertion-ordered granule offsets already seeded in workers (bounded to worker BlockCache capacity). */
+	known: Set<number>;
+	/** Recently prefetched page indices. */
+	pages: Set<number>;
+	/** Small LRU of page-tree/resource dictionary granules (<= 2 MiB) so repeated jumps skip re-fetching tree nodes. */
+	dictCache: Map<number, Uint8Array>;
+}
+
 /** `late`: seeds still arriving when the workers start */
-type Opened = { blob: Blob; mode: "download" | "whole" } | { length: number; seeds: [number, Uint8Array][]; stream?: FileStream; late?: Promise<[number, Uint8Array][]> };
+type Opened =
+	| { blob: Blob; mode: "download" | "whole" }
+	| { length: number; seeds: [number, Uint8Array][]; stream?: FileStream; late?: Promise<[number, Uint8Array][]>; rangeXref?: RangeXref };
 
 /** PDF requests the main thread made while opening, and when the first answered */
 export interface NetCount {
@@ -573,6 +592,193 @@ const OBJECT_BYTES = 4 * 1024;
 const NODE_BYTES = 64 * 1024;
 /** a cross-reference table larger than this is left to the workers */
 const MAX_XREF_BYTES = 4 * 1024 * 1024;
+/** matches worker URL_CACHE_MAX (24 MiB / 16 KiB granules) */
+const KNOWN_GRANULES_MAX = 1536;
+/** small bounded cache of page-tree / resource dictionary granules (2 MiB) */
+const DICT_CACHE_MAX_GRANULES = 128;
+
+export function markKnownGranules(known: Set<number>, start: number, byteLength: number, length: number, pages?: Set<number>): void {
+	if (!Number.isFinite(start) || !Number.isFinite(byteLength) || !Number.isFinite(length) || start < 0 || byteLength <= 0 || length <= 0) return;
+	const end = Math.min(length, start + byteLength);
+	for (let s = Math.ceil(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
+		// Only mark complete granules (or the final EOF granule), matching BlockCache.store and SeedBlocks.add.
+		if (Math.min(length, s + RANGE_GRANULE) > end) break;
+		if (known.has(s)) {
+			known.delete(s);
+			known.add(s);
+			continue;
+		}
+		known.add(s);
+		if (known.size > KNOWN_GRANULES_MAX) {
+			const oldest = known.values().next().value;
+			if (oldest !== undefined) known.delete(oldest);
+			// Once the 24 MiB worker LRU begins evicting, earlier prefetched pages may no longer be fully resident.
+			pages?.clear();
+		}
+	}
+}
+
+/** Splits `spans` to only granule-aligned ranges absent from `known`. */
+export function filterMissingSpans(spans: [number, number][], known: Set<number>, length: number): [number, number][] {
+	if (!Number.isFinite(length) || length <= 0) return [];
+	const missing: number[] = [];
+	const seen = new Set<number>();
+	for (const [start, end] of spans) {
+		if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+		const clampedStart = Math.max(0, start);
+		const clampedEnd = Math.min(end, length);
+		if (clampedEnd <= clampedStart) continue;
+		for (let s = Math.floor(clampedStart / RANGE_GRANULE) * RANGE_GRANULE; s < clampedEnd; s += RANGE_GRANULE) {
+			if (known.has(s) || seen.has(s)) continue;
+			seen.add(s);
+			missing.push(s);
+		}
+	}
+	missing.sort((a, b) => a - b);
+	const out: [number, number][] = [];
+	for (const s of missing) {
+		const e = Math.min(length, s + RANGE_GRANULE);
+		const last = out[out.length - 1];
+		if (last && last[1] === s) last[1] = e;
+		else out.push([s, e]);
+	}
+	return out;
+}
+
+/** Coalesces contiguous newly-fetched granules (absent from `skip`) into contiguous [start, bytes] chunks for worker broadcast. */
+export function coalesceGranuleRuns(blocks: Map<number, Uint8Array>, skip?: Set<number>, include?: Set<number>): [number, Uint8Array][] {
+	const starts = [...blocks.keys()].filter((s) => (!include || include.has(s)) && !skip?.has(s)).sort((a, b) => a - b);
+	if (!starts.length) return [];
+	const runs: [number, Uint8Array][] = [];
+	let i = 0;
+	while (i < starts.length) {
+		const runStart = starts[i]!;
+		let runEnd = runStart + blocks.get(runStart)!.length;
+		let j = i + 1;
+		while (j < starts.length && starts[j] === runEnd) {
+			runEnd += blocks.get(starts[j]!)!.length;
+			j++;
+		}
+		if (j === i + 1) {
+			runs.push([runStart, blocks.get(runStart)!]);
+		} else {
+			const merged = new Uint8Array(runEnd - runStart);
+			let off = 0;
+			for (let k = i; k < j; k++) {
+				const chunk = blocks.get(starts[k]!)!;
+				merged.set(chunk, off);
+				off += chunk.length;
+			}
+			runs.push([runStart, merged]);
+		}
+		i = j;
+	}
+	return runs;
+}
+
+function detachGranule(bytes: Uint8Array): Uint8Array {
+	return bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength ? bytes : bytes.slice();
+}
+
+function putDictGranule(dictCache: Map<number, Uint8Array>, start: number, bytes: Uint8Array) {
+	if (dictCache.has(start)) {
+		const existing = dictCache.get(start)!;
+		dictCache.delete(start);
+		dictCache.set(start, existing);
+		return;
+	}
+	dictCache.set(start, detachGranule(bytes));
+	if (dictCache.size > DICT_CACHE_MAX_GRANULES) {
+		const oldest = dictCache.keys().next().value;
+		if (oldest !== undefined) dictCache.delete(oldest);
+	}
+}
+
+function recordPathDictGranules(dictCache: Map<number, Uint8Array>, store: SeedBlocks, offsets: number[], objStmOffsets: Set<number>) {
+	for (const off of offsets) {
+		const end = Math.min(store.length, off + (objStmOffsets.has(off) ? NODE_BYTES : OBJECT_BYTES));
+		for (let s = Math.floor(off / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
+			const b = store.blocks.get(s);
+			if (b) putDictGranule(dictCache, s, b);
+		}
+	}
+}
+
+/**
+ * Prefetches coalesced page-tree, /Contents, and nested /XObject spans for a
+ * post-open jump to `page` using the retained `RangeXref`, skipping granules
+ * already present in worker caches and broadcasting only granules needed for `page`.
+ */
+export async function prefetchPageFromXref(
+	rangeXref: RangeXref,
+	url: string,
+	page: number,
+	net: NetCount,
+	signal: AbortSignal,
+): Promise<{ runs: [number, Uint8Array][]; complete: boolean }> {
+	if (signal.aborted || !Number.isInteger(page) || page < 0) return { runs: [], complete: false };
+	const store = new SeedBlocks(url, rangeXref.length, net, signal);
+	for (const [s, b] of rangeXref.dictCache) store.blocks.set(s, b);
+	const touched = new Set<number>();
+	const touchSpan = (start: number, end: number, cacheDict = false) => {
+		const clampedEnd = Math.min(end, rangeXref.length);
+		for (let s = Math.floor(Math.max(0, start) / RANGE_GRANULE) * RANGE_GRANULE; s < clampedEnd; s += RANGE_GRANULE) {
+			const b = store.blocks.get(s);
+			if (!b) continue;
+			touched.add(s);
+			if (cacheDict) putDictGranule(rangeXref.dictCache, s, b);
+		}
+	};
+	const read = async (_num: number, offset: number, size = NODE_BYTES) => {
+		await store.ensure([[offset, offset + size]]);
+		touchSpan(offset, offset + size, true);
+		return store.bytes(offset, offset + size);
+	};
+	const path = await pagePathResources(
+		rangeXref.xref,
+		page,
+		{
+			read: (num, offset) => read(num, offset),
+			readMany: async (objects) => {
+				const spans: [number, number][] = objects.map(([id, o]) => [o, o + (rangeXref.objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]);
+				await store.ensure(spans);
+				for (const [s, e] of spans) touchSpan(s, e, true);
+				return spans.map(([s, e]) => store.bytes(s, e));
+			},
+			readHeaders: async (objects) => {
+				const spans: [number, number][] = objects.map(([, o]) => [o, o + RANGE_GRANULE]);
+				await store.ensure(spans);
+				for (const [s, e] of spans) touchSpan(s, e, false);
+				return spans.map(([s, e]) => store.bytes(s, e));
+			},
+		},
+		{ fileLength: rangeXref.length, completeXref: rangeXref.completeXref, xrefOffset: rangeXref.startxref, boundaryOffsets: rangeXref.boundaryOffsets },
+	);
+	if (signal.aborted || !path) return { runs: [], complete: false };
+	const pageSpans: [number, number][] = [];
+	const unique = new Set(path.offsets);
+	for (const o of unique) pageSpans.push([o, o + (rangeXref.objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
+	const missingDicts = filterMissingSpans(pageSpans, rangeXref.known, rangeXref.length);
+	const missingRes = filterMissingSpans(path.spans, rangeXref.known, rangeXref.length);
+	const toFetch = [...missingDicts, ...missingRes];
+	if (toFetch.length) {
+		await store.ensure(toFetch);
+		for (const [s, e] of missingDicts) touchSpan(s, e, true);
+		for (const [s, e] of missingRes) touchSpan(s, e, false);
+	}
+	if (signal.aborted) return { runs: [], complete: false };
+	let complete = true;
+	for (const [s, e] of toFetch) {
+		for (let g = Math.floor(s / RANGE_GRANULE) * RANGE_GRANULE; g < e; g += RANGE_GRANULE) {
+			if (!store.blocks.has(g)) {
+				complete = false;
+				break;
+			}
+		}
+		if (!complete) break;
+	}
+	return { runs: coalesceGranuleRuns(store.blocks, rangeXref.known, touched), complete };
+}
 
 /**
  * PDFium reaches a page through the page tree, reading each kid before it
@@ -586,7 +792,7 @@ async function prefetchPagePath(
 	target: number | ((count: number) => number),
 	stream: FileStream | null = null,
 	rttMs = 0,
-): Promise<Blob | null> {
+): Promise<{ whole: Blob | null; rangeXref: RangeXref } | null> {
 	const tail = store.bytes(tailStart, Number.MAX_SAFE_INTEGER);
 	if (!tail) return null;
 	const startxref = findStartxref(tail);
@@ -684,12 +890,26 @@ async function prefetchPagePath(
 		},
 		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
 	);
-	if (!path) return null;
+	const rangeXref: RangeXref = {
+		xref,
+		completeXref,
+		startxref,
+		boundaryOffsets,
+		objStmNums,
+		objStmOffsets,
+		length: store.length,
+		known: new Set(),
+		pages: new Set(),
+		dictCache: new Map(),
+	};
+	if (!path) return { whole: null, rangeXref };
+	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
+	if (typeof target === "number" && Number.isInteger(target) && target >= 0) rangeXref.pages.add(target);
 	const pageSpans: [number, number][] = [];
 	const unique = new Set(path.offsets);
 	for (const o of unique) pageSpans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
 	await store.ensure(pageSpans);
-	if (!path.spans.length) return null;
+	if (!path.spans.length) return { whole: null, rangeXref };
 	if (stream && !stream.stopped) {
 		const ready = Math.floor(Math.min(stream.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 		if (ready > 0) store.add(0, stream.buf.slice(0, ready));
@@ -703,7 +923,7 @@ async function prefetchPagePath(
 		if (plan === "whole") {
 			// Finishing the whole-file stream beats range-fetching heavy resources; return its Blob directly so openRanges settles as "whole" without a microtask race.
 			const whole = await stream.whole;
-			if (whole) return whole;
+			if (whole) return { whole, rangeXref };
 		} else if (plan === "stop-stream") {
 			// Stop the competing whole-file stream so heavy figure ranges get full link bandwidth.
 			stream.stop();
@@ -711,7 +931,7 @@ async function prefetchPagePath(
 		}
 	}
 	await store.ensure(path.spans);
-	return null;
+	return { whole: null, rangeXref };
 }
 
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
@@ -740,11 +960,17 @@ export async function openUrl(
 		const first = store.bytes(0, headSpan[1]);
 		const tail = store.bytes(tailStart, fileSize);
 		if (first && tail) {
+			let rangeXref: RangeXref | undefined;
 			const lin = readLinearization(first, fileSize);
 			if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
-			else await prefetchPagePath(store, tailStart, target).catch(() => {});
+			else {
+				const prefetched = await prefetchPagePath(store, tailStart, target).catch(() => null);
+				rangeXref = prefetched?.rangeXref;
+			}
 			if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
-			return { length: fileSize, seeds: store.seeds() };
+			const seeds = store.seeds();
+			if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, fileSize, rangeXref.pages);
+			return { length: fileSize, seeds, ...(rangeXref && { rangeXref }) };
 		}
 		if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 	}
@@ -840,19 +1066,26 @@ async function openRanges(
 	await Promise.all([tail, store.ensure([[0, Math.min(HEAD_BYTES, length)]])]);
 	const first = store.bytes(0, Math.min(HEAD_BYTES, length));
 	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
+	let rangeXref: RangeXref | undefined;
 	const lin = readLinearization(first, length);
 	if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, length)]]);
 	else {
-		const whole = await prefetchPagePath(store, tailStart, target, head instanceof FileStream ? head : null, rttMs).catch(() => null);
-		if (whole) return { blob: whole, mode: "whole" };
+		const prefetched = await prefetchPagePath(store, tailStart, target, head instanceof FileStream ? head : null, rttMs).catch(() => null);
+		if (prefetched?.whole) return { blob: prefetched.whole, mode: "whole" };
+		rangeXref = prefetched?.rangeXref;
 	}
-	if (!(head instanceof FileStream)) return { length, seeds: store.seeds() };
+	if (!(head instanceof FileStream)) {
+		const seeds = store.seeds();
+		if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, length, rangeXref.pages);
+		return { length, seeds, ...(rangeXref && { rangeXref }) };
+	}
 	head.seeded = Math.floor(Math.min(head.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 	store.add(0, head.buf.slice(0, head.seeded));
 	const seeds = store.seeds();
+	if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, length, rangeXref.pages);
 	const sent = new Set(seeds.map(([start]) => start));
 	const late = far ? far.then(() => [...store.blocks].filter(([start]) => !sent.has(start))) : undefined;
-	return { length, seeds, stream: head, late };
+	return { length, seeds, stream: head, late, ...(rangeXref && { rangeXref }) };
 }
 
 function isPending(source: ViewerSource): source is PromiseLike<string | ArrayBuffer | Uint8Array> {
@@ -964,6 +1197,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	const net: NetCount = { requests: 0, firstByteAt: 0, bytes: 0 };
 	let stream: FileStream | null = null;
 	let lateSeeds: Promise<[number, Uint8Array][]> | null = null;
+	let rangeXref: RangeXref | null = null;
 	const target = coreOptions.initialTarget;
 	const targetPage = target && "page" in target ? target.page : (coreOptions.initialPage ?? 0);
 	const targetFraction = target && "fraction" in target ? target.fraction : undefined;
@@ -998,6 +1232,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else {
 				stream = opened.stream ?? null;
 				lateSeeds = opened.late ?? null;
+				rangeXref = opened.rangeXref ?? null;
 			}
 			loadMode = "blob" in opened ? opened.mode : stream ? "race" : "range";
 			fetchBytes = blob?.size ?? (opened as { seeds: [number, Uint8Array][] }).seeds.reduce((sum, [, b]) => sum + b.length, 0);
@@ -1116,6 +1351,21 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			teardown(new EngineError(message, "worker", phase, sourceUrl));
 			handleEvent({ type: "error", message, code: "worker", phase });
 		};
+		let jumpAbort: AbortController | null = null;
+		let jumpCancel: (() => void) | null = null;
+		const cancelJumpPrefetch = () => {
+			if (!jumpAbort) return;
+			jumpAbort.abort();
+			jumpAbort = null;
+			const cancel = jumpCancel;
+			jumpCancel = null;
+			cancel?.();
+		};
+		cleanups.push(() => {
+			cancelJumpPrefetch();
+			rangeXref?.dictCache.clear();
+			rangeXref = null;
+		});
 		let fullFetch: Promise<Blob> | null = null;
 		const arrived = (b: Blob) => {
 			if (blob) return blob;
@@ -1123,6 +1373,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (docSource?.kind === "url") docSource.seeds = undefined;
 			stream?.stop();
 			stream = null;
+			rangeXref?.dictCache.clear();
+			rangeXref = null;
+			// Abort any in-flight range jump prefetch without cancelling the jump itself so it proceeds immediately on the full Blob.
+			jumpAbort?.abort();
 			sharedSeeds.length = 0;
 			sharedSeedBytes = 0;
 			for (const w of rasterWorkers) w().postMessage({ t: "source", blob: b });
@@ -1172,6 +1426,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						const start = s.seeded;
 						s.seeded = upTo;
 						const chunk = s.buf.subarray(start, upTo);
+						if (rangeXref) markKnownGranules(rangeXref.known, start, chunk.byteLength, rangeXref.length, rangeXref.pages);
 						recordShared(start, chunk);
 						for (const w of rasterWorkers) {
 							const data = chunk.slice();
@@ -1183,6 +1438,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				void lateSeeds?.then((seeds) => {
 					if (destroyed || blob) return;
 					for (const [start, bytes] of seeds) {
+						if (rangeXref) markKnownGranules(rangeXref.known, start, bytes.byteLength, rangeXref.length, rangeXref.pages);
 						recordShared(start, bytes);
 						for (const w of rasterWorkers) {
 							const data = bytes.slice();
@@ -1318,6 +1574,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (ev.data?.t !== "block") return;
 			workerRequests++;
 			workerBytes += ev.data.data.length;
+			if (rangeXref) markKnownGranules(rangeXref.known, ev.data.start, ev.data.data.length, rangeXref.length, rangeXref.pages);
 			recordShared(ev.data.start, ev.data.data);
 			for (const w of rasterWorkers) if (w() !== ev.target) w().postMessage(ev.data);
 		};
@@ -1481,6 +1738,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		/** Rejects every waiting request, `loaded` and unlock with `err`; later requests reject right away. */
 		const fail = (err: EngineError) => {
 			dead ??= err;
+			cancelJumpPrefetch();
 			if (!opened) rejectLoaded(err);
 			for (const resolve of unlocks.splice(0)) resolve(false);
 			for (const resolve of flights.values()) resolve(false);
@@ -1822,6 +2080,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 		};
 		const send = (msg: InputMsg) => {
+			if (msg.type === "wheel" || msg.type === "gesture" || (msg.type === "pointer" && msg.phase === "down") || msg.type === "key") cancelJumpPrefetch();
 			if (msg.type === "wheel" && !core && !msg.ctrl) {
 				const sameDir =
 					pendingWheel &&
@@ -1856,6 +2115,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else postToCore({ t: "input", msg });
 		};
 		const command = (cmd: Command) => {
+			if (cmd.type === "zoom" || cmd.type === "fit-width" || cmd.type === "fit-page" || cmd.type === "scroll-to" || cmd.type === "scroll-by") cancelJumpPrefetch();
 			flushInput();
 			if (core) core.command(cmd);
 			else postToCore({ t: "command", cmd });
@@ -1881,6 +2141,56 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				flights.set(id, resolve);
 				command(make(id));
 			});
+		const flightWithPrefetch = (page: number, make: (id: number) => Command): Promise<boolean> => {
+			cancelJumpPrefetch();
+			if (destroyed || dead) return Promise.resolve(false);
+			const xr = rangeXref;
+			if (blob || docSource?.kind !== "url" || !xr || !Number.isInteger(page) || page < 0 || (layout.length > 0 && page >= layout.length) || xr.pages.has(page)) {
+				return flight(make);
+			}
+			// Interrupt any active or queued flight inside core immediately so a superseded jump never lands while this one prefetches.
+			if (flights.size > 0) command({ type: "cancel-flight" });
+			const url = docSource.url;
+			return new Promise<boolean>((resolve) => {
+				const ac = new AbortController();
+				let cancelled = false;
+				const onNetworkAbort = () => ac.abort();
+				network.signal.addEventListener("abort", onNetworkAbort, { once: true });
+				jumpAbort = ac;
+				jumpCancel = () => {
+					cancelled = true;
+					network.signal.removeEventListener("abort", onNetworkAbort);
+					resolve(false);
+				};
+				void prefetchPageFromXref(xr, url, page, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal)
+					.then(({ runs, complete }) => {
+						if (cancelled || destroyed || dead || blob || !rangeXref) return;
+						for (const [start, bytes] of runs) {
+							markKnownGranules(xr.known, start, bytes.byteLength, xr.length, xr.pages);
+							recordShared(start, bytes);
+							for (const w of rasterWorkers) {
+								const data = bytes.slice();
+								w().postMessage({ t: "block", start, data }, [data.buffer]);
+							}
+						}
+						if (complete) xr.pages.add(page);
+					})
+					.catch(() => {})
+					.finally(() => {
+						network.signal.removeEventListener("abort", onNetworkAbort);
+						if (jumpAbort === ac) {
+							jumpAbort = null;
+							jumpCancel = null;
+						}
+						if (cancelled) return;
+						if (destroyed || dead) {
+							resolve(false);
+							return;
+						}
+						void flight(make).then(resolve);
+					});
+			});
+		};
 		let nextRequest = 1;
 		const request = <T>(req: Request, started?: (id: number) => void) =>
 			new Promise<T>((resolve, reject) => {
@@ -2159,9 +2469,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			},
 			fitWidth: () => command({ type: "fit-width" }),
 			fitPage: () => command({ type: "fit-page" }),
-			goToPage: (page, top, o) => flight((id) => ({ type: "goto", page, top, animate: o?.animate, offset: o?.offset, flight: id })),
+			goToPage: (page, top, o) => flightWithPrefetch(page, (id) => ({ type: "goto", page, top, animate: o?.animate, offset: o?.offset, flight: id })),
 			reveal: (page, rect, o) =>
-				flight((id) => ({ type: "reveal", page, rect, animate: o?.animate, align: o?.align, ifNeeded: o?.ifNeeded, offset: o?.offset, flight: id })),
+				flightWithPrefetch(page, (id) => ({ type: "reveal", page, rect, animate: o?.animate, align: o?.align, ifNeeded: o?.ifNeeded, offset: o?.offset, flight: id })),
 			scrollState: () => {
 				const last = layout[layout.length - 1];
 				const docH = last ? last.y + last.h + resolved.pageGap : 0;

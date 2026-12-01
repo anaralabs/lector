@@ -29,7 +29,7 @@ export async function load(url, c, n) {
 `;
 register(`data:text/javascript,${encodeURIComponent(loader)}`);
 
-const { openUrl } = await import("../src/viewer.ts");
+const { coalesceGranuleRuns, filterMissingSpans, markKnownGranules, openUrl, prefetchPageFromXref } = await import("../src/viewer.ts");
 
 const BIG_SIZE = RACE_FILE_MAX + 1024 * 1024; // 33 MiB
 
@@ -431,6 +431,185 @@ test("openUrl lets fast whole-file FileStream win without duplicate figure range
 			assert.ok("seeds" in opened, "recovered via range reads after whole stream dropped");
 			const seedSet = new Set(opened.seeds.map(([s]) => s));
 			assert.ok(seedSet.has(Math.floor((offsets.get(5)! + 7_000_000) / 16384) * 16384), "image bytes fetched via range fallback");
+		},
+	);
+});
+
+test("filterMissingSpans, coalesceGranuleRuns, and markKnownGranules track worker cache window cleanly", () => {
+	const G = 16384;
+	const known = new Set<number>([G, 2 * G]);
+	const missing = filterMissingSpans(
+		[
+			[0, 5 * G],
+			[100, 100], // empty unaligned -> ignored
+			[500, 100], // inverted -> ignored
+			[-100, 1000], // negative start -> clamped to 0
+			[Number.NEGATIVE_INFINITY, 1000], // non-finite -> ignored
+		],
+		known,
+		10 * G,
+	);
+	assert.deepEqual(missing, [
+		[0, G],
+		[3 * G, 5 * G],
+	]);
+
+	const blocks = new Map<number, Uint8Array>([
+		[0, new Uint8Array(G).fill(1)],
+		[G, new Uint8Array(G).fill(2)], // already known -> skipped
+		[3 * G, new Uint8Array(G).fill(3)],
+		[4 * G, new Uint8Array(G).fill(4)],
+		[8 * G, new Uint8Array(G).fill(9)], // not in include set -> skipped
+	]);
+	const runs = coalesceGranuleRuns(blocks, known, new Set([0, G, 3 * G, 4 * G]));
+	assert.equal(runs.length, 2);
+	assert.equal(runs[0]![0], 0);
+	assert.equal(runs[0]![1].length, G);
+	assert.equal(runs[1]![0], 3 * G);
+	assert.equal(runs[1]![1].length, 2 * G);
+	assert.equal(runs[1]![1][0], 3);
+	assert.equal(runs[1]![1][G], 4);
+
+	// Incomplete non-EOF granule is NOT marked known; complete EOF granule IS marked known.
+	const partial = new Set<number>();
+	markKnownGranules(partial, 0, G + 4000, 10 * G);
+	assert.deepEqual([...partial], [0], "trailing partial non-EOF granule not marked known");
+	markKnownGranules(partial, 0, G + 4000, G + 4000);
+	assert.deepEqual([...partial], [0, G], "trailing EOF granule marked known");
+	markKnownGranules(partial, -G, G, 10 * G);
+	assert.equal(partial.has(-G), false, "negative start ignored");
+
+	// Exceeding the 24 MiB worker LRU granule cap evicts oldest granules and clears prefetched pages.
+	const lru = new Set<number>();
+	const pages = new Set<number>([0, 5]);
+	markKnownGranules(lru, 0, 1537 * G, 2000 * G, pages);
+	assert.equal(lru.size, 1536);
+	assert.equal(lru.has(0), false, "oldest granule evicted");
+	assert.equal(pages.size, 0, "prefetched page set cleared once worker LRU starts evicting");
+});
+
+test("openUrl retains rangeXref and prefetchPageFromXref coalesces post-open jump figure spans while skipping known granules", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const parts: Uint8Array[] = [];
+	const offsets = new Map<number, number>();
+	let cur = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cur += b.length;
+	};
+	const addObj = (num: number, body: Uint8Array | string) => {
+		offsets.set(num, cur);
+		push(enc(`${num} 0 obj\n`));
+		push(typeof body === "string" ? enc(body) : body);
+		push(enc("\nendobj\n"));
+	};
+	push(enc("%PDF-1.7\n"));
+	const imgRefs = Array.from({ length: 12 }, (_, i) => `/I${i} ${100 + i} 0 R`).join(" ");
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	addObj(2, "<< /Type /Pages /Count 2 /Kids [3 0 R 8 0 R] >>");
+	addObj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+	addObj(4, "<< /Length 10 >>\nstream\n0123456789\nendstream");
+	addObj(8, "<< /Type /Page /Parent 2 0 R /Contents 9 0 R /Resources 10 0 R >>");
+	addObj(9, "<< /Length 10 >>\nstream\nabcdefghij\nendstream");
+	addObj(10, "<< /XObject << /F1 11 0 R >> >>");
+	addObj(11, `<< /Type /XObject /Subtype /Form /Resources << /XObject << ${imgRefs} >> >> /Length 4 >>\nstream\ntest\nendstream`);
+	const fillerA = new Uint8Array(5 * 1024 * 1024);
+	addObj(50, new Uint8Array([...enc(`<< /Length ${fillerA.length} >>\nstream\n`), ...fillerA, ...enc("\nendstream")]));
+	const imgPayload = new Uint8Array(128 * 1024);
+	for (let i = 0; i < 12; i++) {
+		const h = enc(`<< /Type /XObject /Subtype /Image /Length ${imgPayload.length} >>\nstream\n`);
+		const t = enc("\nendstream");
+		const full = new Uint8Array(h.length + imgPayload.length + t.length);
+		full.set(h, 0);
+		full.set(imgPayload, h.length);
+		full.set(t, h.length + imgPayload.length);
+		addObj(100 + i, full);
+	}
+	const fillerB = new Uint8Array(2 * 1024 * 1024);
+	addObj(51, new Uint8Array([...enc(`<< /Length ${fillerB.length} >>\nstream\n`), ...fillerB, ...enc("\nendstream")]));
+	const xrefAt = cur;
+	const maxObj = Math.max(...offsets.keys());
+	let xrefStr = `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) {
+		xrefStr += `${String(offsets.get(i) ?? 0).padStart(10, "0")} 00000 ${offsets.has(i) ? "n" : "f"} \n`;
+	}
+	xrefStr += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	push(enc(xrefStr));
+	const pdfBytes = new Uint8Array(cur);
+	let off = 0;
+	for (const p of parts) {
+		pdfBytes.set(p, off);
+		off += p.length;
+	}
+
+	const jumpReqs: [number, number][] = [];
+	let recordingJump = false;
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], pdfBytes.length - 1);
+			if (start === 0 && parsed[1] === RACE_FILE_MAX - 1) {
+				let sent = false;
+				const body = new ReadableStream<Uint8Array>({
+					async pull(ctrl) {
+						if (!sent) {
+							sent = true;
+							ctrl.enqueue(pdfBytes.subarray(0, 65536));
+							return;
+						}
+						await new Promise((r) => setTimeout(r, 4000));
+						ctrl.close();
+					},
+				});
+				return new Response(body, {
+					status: 206,
+					headers: { "Content-Range": `bytes 0-${pdfBytes.length - 1}/${pdfBytes.length}`, "Content-Length": String(pdfBytes.length) },
+				});
+			}
+			if (recordingJump) jumpReqs.push([start, end]);
+			return new Response(pdfBytes.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${pdfBytes.length}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/jump.pdf", true, true, 0, new AbortController().signal, net);
+			assert.ok("seeds" in opened && opened.rangeXref, "openUrl retained rangeXref for post-open jumps");
+			opened.stream?.stop();
+			const xr = opened.rangeXref!;
+			const imgStart = Math.floor(offsets.get(100)! / 16384) * 16384;
+			assert.equal(xr.known.has(imgStart), false, "Page 2 images were not downloaded during Page 1 open");
+
+			// Post-open jump to Page 2 (index 1) coalesces all 12 images into 1 single Range request!
+			recordingJump = true;
+			const res1 = await prefetchPageFromXref(xr, "https://example.test/jump.pdf", 1, { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+			assert.equal(res1.complete, true);
+			const bigReqs = jumpReqs.filter(([s, e]) => e - s > 512 * 1024);
+			assert.equal(bigReqs.length, 1, `expected 1 coalesced multi-image Range request, got ${JSON.stringify(jumpReqs)}`);
+			assert.ok(res1.runs.some(([s, b]) => s <= offsets.get(100)! && s + b.length >= offsets.get(111)!), "returned coalesced run covers all 12 images");
+			for (const [s, b] of res1.runs) markKnownGranules(xr.known, s, b.length, xr.length, xr.pages);
+			// Dict cache entries are detached single-granule buffers (never pinning multi-granule buffers).
+			for (const b of xr.dictCache.values()) {
+				assert.equal(b.byteOffset, 0);
+				assert.equal(b.buffer.byteLength, b.byteLength);
+			}
+
+			// Second jump to Page 2 skips all already-known image granules (zero multi-KB image fetches).
+			jumpReqs.length = 0;
+			const res2 = await prefetchPageFromXref(xr, "https://example.test/jump.pdf", 1, { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+			assert.equal(res2.runs.length, 0, "no duplicate blocks returned when all granules are already known");
+			assert.equal(jumpReqs.filter(([s, e]) => e - s > 512 * 1024).length, 0, "no duplicate multi-image fetches");
+
+			// Pre-aborted signal & negative/NaN page indices return cleanly with 0 network requests.
+			const netGuard = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const ab = new AbortController();
+			ab.abort();
+			assert.deepEqual(await prefetchPageFromXref(xr, "https://example.test/jump.pdf", 1, netGuard, ab.signal), { runs: [], complete: false });
+			assert.deepEqual(await prefetchPageFromXref(xr, "https://example.test/jump.pdf", -1, netGuard, new AbortController().signal), { runs: [], complete: false });
+			assert.deepEqual(await prefetchPageFromXref(xr, "https://example.test/jump.pdf", Number.NaN, netGuard, new AbortController().signal), { runs: [], complete: false });
+			assert.equal(netGuard.requests, 0, "aborted / invalid page indices make zero network requests");
 		},
 	);
 });

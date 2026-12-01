@@ -764,3 +764,31 @@ test("pageCacheLimit shrinks open-page cache under high WASM linear memory press
 	pool.pump();
 	assert.equal(ports[1]!.sent.length, sent1Before + 1, "page 0 stayed warm on lane 1 after page: -1 outline/sizes jobs");
 });
+
+test("remote affinity keeps cold unseen page on a single lane even past REMOTE_PAGE_MS until first tile finishes and shares blocks", () => {
+	const { pool, ports, tile, finish, advance } = setup(4);
+	pool.affinity = true;
+	// Queue 4 tiles for cold Page 5 + 1 tile for cold Page 6.
+	tile("p5-0", 5, 10, 0.25);
+	tile("p5-1", 5, 11, 0.25);
+	tile("p5-2", 5, 12, 0.25);
+	tile("p5-3", 5, 13, 0.25);
+	tile("p6-0", 6, 14, 0.25);
+	pool.pump();
+	// Only lane 0 takes cold Page 5; lane 1 takes Page 6; lanes 2 & 3 stay idle rather than duplicating Page 5 downloads!
+	assert.equal(ports[0]!.busy?.page, 5);
+	assert.equal(ports[1]!.busy?.page, 6);
+	assert.equal(ports[2]!.busy, undefined);
+	assert.equal(ports[3]!.busy, undefined);
+
+	// Even after 5 seconds (> REMOTE_PAGE_MS = 400ms) while lane 0 is still downloading Page 5, lanes 2 & 3 must NOT touch Page 5.
+	advance(5000);
+	pool.pump();
+	assert.equal(ports[2]!.busy, undefined, "idle lane 2 does not duplicate cold Page 5 downloads while lane 0 is fetching it");
+	assert.equal(ports[3]!.busy, undefined, "idle lane 3 does not duplicate cold Page 5 downloads while lane 0 is fetching it");
+
+	// Once lane 0 finishes Page 5's first tile (sharing its blocks via relay), remaining tiles of Page 5 can now proceed.
+	finish(ports[0]!, 5000);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 5);
+});

@@ -246,6 +246,8 @@ export type Command =
 	| { type: "remote"; on: boolean }
 	/** `flight`: id echoed in the `flight` event when the camera lands (or is interrupted) */
 	| { type: "goto"; page: number; top?: number; animate?: boolean; flight?: number; offset?: number }
+	/** cancel any active or queued camera flight (e.g. a newer jump is prefetching before dispatching) */
+	| { type: "cancel-flight" }
 	/**
 	 * Bring `rect` (page points) into view: its top lands at `align` (default 0.3 of
 	 * the viewport height), x only moves if it does not fit, and the zoom only drops
@@ -1953,6 +1955,10 @@ export class ViewerCore {
 			case "goto": {
 				const { page, top, offset } = cmd;
 				this.fly(cmd.flight ?? 0, cmd.animate ?? false, () => this.gotoTarget(page, top, offset));
+				return;
+			}
+			case "cancel-flight": {
+				this.cancelFlight("jump");
 				return;
 			}
 			case "reveal": {
