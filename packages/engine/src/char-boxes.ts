@@ -40,6 +40,17 @@ export function boxFor(xf: Xf, x0: number, y0: number, x1: number, y1: number): 
 	return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
 }
 
+/**
+ * Converts a PDF destination's user-space Y coordinate to top-down page points
+ * using only the page height (avoiding an eager FPDF_LoadPage on unvisited pages).
+ */
+export function destTopFromHeight(h: number, y: number): number | undefined {
+	if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(y)) return undefined;
+	const top = h - y;
+	if (top > h) return undefined;
+	return Math.max(0, top);
+}
+
 /** FPDFText_LoadPage in reading order: PDFium orders a /Rotate page's text by its displayed layout. Char boxes stay in user space. */
 export function loadTextPage(P: Pdfium, page: number): number {
 	const rotation = P.FPDFPage_GetRotation(page);
