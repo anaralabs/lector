@@ -465,21 +465,54 @@ export class RasterPool {
 		const jobs = [...this.queue.values()].sort((a, b) => a.priority - b.priority);
 		const free = this.lanes.map((l) => (!l.ready || l.eager ? Infinity : this.remaining(l, now)));
 		const pages = this.lanes.map((l) => new Set(l.pages));
+		// While an unmeasured cold page's whole-page probe (`frac >= 1` or eager base) is still running,
+		// avoid replicating sibling jobs of that same page across all idle workers before `heavyPages` can trigger.
+		// In RAM mode during an eager whole-page open, allow at most 1 fast visible tile (priority < 20) on a second
+		// worker so first-paint never stalls behind a slow whole-page eager render while still capping cold fan-out at 2 workers.
+		const coldProbe = new Map<number, number>();
+		const eagerCold = new Set<number>();
+		const eagerHelper = new Map<number, number>();
+		for (let i = 0; i < this.lanes.length; i++) {
+			const l = this.lanes[i]!;
+			if (l.retired) continue;
+			if (l.eager && l.eager.page >= 0 && !this.costs.has(l.eager.page)) eagerCold.add(l.eager.page);
+			const b = l.busy;
+			if (b && b.msg.t === "tile" && b.page >= 0 && !this.costs.has(b.page) && free[i] !== Infinity) {
+				if (b.frac >= 1) coldProbe.set(b.page, i);
+				if (!eagerHelper.has(b.page)) eagerHelper.set(b.page, i);
+			}
+		}
 		const taken = new Set<Lane>();
 		let urgentWaiting = 0;
-		for (let j = 0; j < jobs.length && j < LOOKAHEAD; j++) {
+		let considered = 0;
+		for (let j = 0; j < jobs.length && considered < LOOKAHEAD; j++) {
 			const job = jobs[j]!;
+			const isEagerCold = job.page >= 0 && eagerCold.has(job.page);
+			// In remote mode, never duplicate Range XHRs for a page already rendering eagerly on lane 0.
+			// In local mode, hold non-tile jobs (text/images/etc.) and non-urgent tiles while eager renders.
+			if (isEagerCold && (this.affinity || job.msg.t !== "tile" || job.priority >= URGENT)) continue;
 			// While range-loading a cold page (no tile has finished and shared its blocks yet), keep all jobs for
 			// that page on a single active lane so sibling workers never duplicate synchronous Range XHRs in parallel.
-			const coldRemoteOwner =
-				this.affinity && job.page >= 0 && !this.costs.has(job.page)
-					? pages.findIndex((p, idx) => free[idx] !== Infinity && p.has(job.page))
+			// In local/RAM mode, keep sibling jobs of a cold page on its whole-page probe lane until the first tile finishes.
+			const coldOwner =
+				job.page >= 0 && !this.costs.has(job.page)
+					? this.affinity
+						? pages.findIndex((p, idx) => free[idx] !== Infinity && p.has(job.page))
+						: isEagerCold
+							? (eagerHelper.get(job.page) ?? -1)
+							: (coldProbe.get(job.page) ?? -1)
 					: -1;
+			// Do not burn LOOKAHEAD slots on cold-page jobs pinned to an already busy/taken probe lane so other pages can dispatch.
+			if (coldOwner >= 0 && (this.lanes[coldOwner]!.busy || taken.has(this.lanes[coldOwner]!))) {
+				if (job.priority < URGENT) urgentWaiting++;
+				continue;
+			}
+			considered++;
 			let best = -1;
 			let bestAt = Infinity;
 			for (let i = 0; i < this.lanes.length; i++) {
 				if (free[i] === Infinity) continue;
-				if (coldRemoteOwner >= 0 && i !== coldRemoteOwner) continue;
+				if (coldOwner >= 0 && i !== coldOwner) continue;
 				const warm = pages[i]!.has(job.page);
 				const ownerElsewhere = !warm && job.page >= 0 && pages.some((p, idx) => idx !== i && free[idx] !== Infinity && p.has(job.page));
 				const at = free[i]! + this.cost(job, warm, ownerElsewhere);
@@ -492,7 +525,7 @@ export class RasterPool {
 			// Selection waits on text: it never queues behind a busy worker while another sits idle (unless that means a download or heavy-page duplication).
 			const isEphemeralText = job.msg.t === "text" && !!job.msg.ephemeral;
 			if (job.msg.t === "text" && (this.lanes[best]!.busy || taken.has(this.lanes[best]!))) {
-				const avoidSpread = this.affinity || this.heavyPages.has(job.page);
+				const avoidSpread = this.affinity || this.heavyPages.has(job.page) || coldOwner >= 0;
 				const idle = avoidSpread ? -1 : this.lanes.findIndex((l, i) => free[i] === 0 && !l.busy && !taken.has(l));
 				if (idle >= 0) {
 					best = idle;
@@ -503,6 +536,10 @@ export class RasterPool {
 			const bestWarm = pages[best]!.has(job.page);
 			free[best] = free[best]! + this.cost(job, bestWarm, false, true);
 			if (job.page >= 0 && !isEphemeralText) pages[best]!.add(job.page);
+			if (job.msg.t === "tile" && job.page >= 0 && !this.costs.has(job.page)) {
+				if (isEagerCold && !eagerHelper.has(job.page)) eagerHelper.set(job.page, best);
+				else if (job.frac >= 1 && !coldProbe.has(job.page)) coldProbe.set(job.page, best);
+			}
 			if (lane.busy || taken.has(lane)) {
 				if (job.priority < URGENT) urgentWaiting++;
 				continue;
@@ -785,6 +822,7 @@ export class RasterPool {
 			if (!msg.failed) {
 				const heavyJump = isHeavyGrowth(prevWasm, msg.wasmBytes, msg.ms);
 				if (heavyJump) this.heavyPages.add(msg.page);
+				if (!this.costs.has(msg.page)) this.costs.set(msg.page, { content: 0, overhead: 0, warm: 0, cold: { ms: msg.ms, frac: 1 } });
 				const cap = heavyJump && prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA ? 1 : pageCacheLimit(lane.wasmBytes);
 				lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, cap);
 			}

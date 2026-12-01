@@ -916,3 +916,121 @@ test("heavy page affinity keeps zoomed tiles on the warm worker, ephemeral text 
 	assert.equal(bootPorts[0]!.busy?.page, 1);
 	assert.equal(bootPorts[1]!.sent.length, lane1Before, "ephemeral text for heavy page 1 must not steal onto cold lane 1");
 });
+
+test("cold-page probe holds sibling tiles and text in RAM/Range mode without starving LOOKAHEAD or first-paint", () => {
+	// 1. Base tile (frac=1) + sharp tiles + non-ephemeral text:0 queued together for cold page 0:
+	// only 1 worker probes page 0 (text:0 must NOT steal onto idle lane 1 and break heavy-page isolation),
+	// while idle workers still render other pages (page 1 base).
+	const ports = Array.from({ length: 4 }, () => new FakePort());
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const baseWasm = 18 * 1024 * 1024;
+	for (const p of ports) {
+		p.reply({ t: "opened", pageCount: 10, sizes: [[0, 612, 792]], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	}
+	pool.request("p0-base", 0, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p1-base", 1, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	for (let i = 0; i < 4; i++) {
+		pool.request(`p0-s${i}`, 10 + i, { t: "tile", page: 0, scale: 2, x: i * 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	}
+	pool.request("text:0", 20, { t: "text", page: 0, images: false }, () => {}, 0);
+	pool.pump();
+	assert.equal(ports.filter((p) => p.busy?.page === 0).length, 1, "cold page 0 must probe on 1 worker (neither sharp tiles nor text:0 may replicate it)");
+	assert.equal(ports.filter((p) => p.busy?.page === 1).length, 1, "idle worker still probes cold page 1 in parallel");
+
+	// When page 0 base completes with heavy +40 MiB WASM growth, sharp tiles stay affine to lane 0 instead of replicating to lanes 2 & 3.
+	const p0Job = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: p0Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 40, heap: 58 * 1024 * 1024, wasmBytes: 58 * 1024 * 1024, cacheBytes: 0 });
+	assert.equal(ports[0]!.busy?.page, 0, "lane 0 continues with page 0 sharp tile");
+	assert.equal(ports.filter((p) => p.busy?.page === 0).length, 1, "heavy page 0 must not replicate to cold lanes 2 & 3 after base probe");
+
+	// When page 1 base completes light (+0 MiB growth), sharp tiles for page 1 fan out immediately across idle workers.
+	const p1Job = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: p1Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 4, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	for (let i = 0; i < 3; i++) {
+		pool.request(`p1-s${i}`, 10 + i, { t: "tile", page: 1, scale: 2, x: i * 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	}
+	pool.pump();
+	assert.equal(ports.filter((p) => p.busy?.page === 1).length, 3, "light page 1 sharp tiles fan out across all 3 available workers after base probe");
+
+	// 2. Eager base tile on lane 0 in RAM mode allows at most 1 fast visible sharp helper (priority < 20)
+	// so first-paint never stalls, while holding remaining sharp tiles + text:0 and never starving LOOKAHEAD (>64 tiles).
+	const ePorts = Array.from({ length: 4 }, () => new FakePort());
+	const ePool = new RasterPool(ePorts as unknown as MessagePort[]);
+	ePorts[0]!.reply({
+		t: "opened",
+		pageCount: 10,
+		sizes: [[0, 612, 792]],
+		info: { pageCount: 10, encrypted: false, hasForm: false },
+		eager: { page: 0, scale: 1, w: 256, h: 256, baked: false, bakeTag: "" },
+		heap: baseWasm,
+		wasmBytes: baseWasm,
+		cacheBytes: 0,
+	});
+	for (let i = 1; i < 4; i++) {
+		ePorts[i]!.reply({ t: "opened", pageCount: 10, sizes: [[0, 612, 792]], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	}
+	// Queue 70 sharp tiles for page 0 (> LOOKAHEAD=64) + text:0 + lower-priority page 1 base & outline.
+	for (let i = 0; i < 70; i++) {
+		ePool.request(`e0-s${i}`, 10 + i * 0.01, { t: "tile", page: 0, scale: 2, x: i * 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	}
+	ePool.request("text:0", 20, { t: "text", page: 0, images: false }, () => {}, 0);
+	ePool.request("p1-base", 25, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	ePool.request("outline", 400, { t: "outline", page: -1 }, () => {}, 0);
+	ePool.pump();
+	assert.equal(ePorts.filter((p) => p.busy?.page === 0).length, 1, "RAM eager allows at most 1 fast-paint visible helper on cold page 0");
+	assert.equal(ePorts.some((p) => p.busy?.page === 1), true, "70 held page-0 tiles must not consume LOOKAHEAD and starve page 1 base");
+	assert.equal(ePorts.some((p) => p.sent.some((m) => m.t === "outline")), true, "70 held page-0 tiles must not starve outline job");
+	assert.equal(ePorts.some((p) => p.sent.some((m) => m.t === "text" && m.page === 0)), false, "text:0 waits for eager/probe completion");
+
+	// 3. Remote mode during eager holds ALL page-0 jobs (including text:0 and visible tiles) to avoid duplicate Range XHRs;
+	// if eager fails, held jobs dispatch immediately on pump.
+	const rPorts = Array.from({ length: 2 }, () => new FakePort());
+	const rPool = new RasterPool(rPorts as unknown as MessagePort[]);
+	rPool.affinity = true;
+	rPorts[0]!.reply({
+		t: "opened",
+		pageCount: 10,
+		sizes: [[0, 612, 792]],
+		info: { pageCount: 10, encrypted: false, hasForm: false },
+		eager: { page: 0, scale: 1, w: 256, h: 256, baked: false, bakeTag: "" },
+		heap: baseWasm,
+		wasmBytes: baseWasm,
+		cacheBytes: 0,
+	});
+	rPorts[1]!.reply({ t: "opened", pageCount: 10, sizes: [[0, 612, 792]], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	rPool.request("r0-s0", 10, { t: "tile", page: 0, scale: 2, x: 0, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	rPool.request("text:0", 20, { t: "text", page: 0, images: false }, () => {}, 0);
+	rPool.pump();
+	assert.equal(rPorts[1]!.sent.length, 0, "remote eager must hold both tiles and text:0 off lane 1");
+	// Eager fails -> lane 0 clears eager and held jobs dispatch immediately (no stall).
+	rPorts[0]!.reply({ t: "eager-tile", page: 0, scale: 1, w: 256, h: 256, baked: false, bakeTag: "", failed: true, ms: 5, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	assert.ok(rPorts[0]!.sent.length > 0, "failed eager-tile releases held page-0 jobs without stalling");
+
+	// 4. Full-page (frac>=1) eager helper stays capped at 1 helper across repeated pump() calls,
+	// and dropping/replacing an unwanted eager helper sends a cancel signal promptly.
+	const hPorts = Array.from({ length: 4 }, () => new FakePort());
+	const hPool = new RasterPool(hPorts as unknown as MessagePort[]);
+	hPorts[0]!.reply({
+		t: "opened",
+		pageCount: 10,
+		sizes: [[0, 612, 792]],
+		info: { pageCount: 10, encrypted: false, hasForm: false },
+		eager: { page: 0, scale: 1, w: 256, h: 256, baked: false, bakeTag: "light" },
+		heap: baseWasm,
+		wasmBytes: baseWasm,
+		cacheBytes: 0,
+	});
+	for (let i = 1; i < 4; i++) {
+		hPorts[i]!.reply({ t: "opened", pageCount: 10, sizes: [[0, 612, 792]], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	}
+	hPool.request("h0-full", 0, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	hPool.request("h0-s0", 10, { t: "tile", page: 0, scale: 2, x: 0, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	hPool.pump();
+	hPool.pump();
+	assert.equal(hPorts.filter((p) => p.busy?.page === 0).length, 1, "frac>=1 eager helper must not leak a second helper on subsequent pump()");
+	const helperPort = hPorts.find((p) => p.busy?.page === 0)!;
+	hPool.retain(new Set(["h0-z2"]));
+	hPool.request("h0-z2", 10, { t: "tile", page: 0, scale: 2, x: 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	hPool.pump();
+	assert.equal(helperPort.sent.some((m) => m.t === "cancel"), true, "unwanted eager helper tile must be cancelled when replaced by a new urgent tile");
+});
