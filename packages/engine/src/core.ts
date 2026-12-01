@@ -243,7 +243,7 @@ export type Command =
 	/** scroll so the viewport top is at `fraction` (0-1) of the scrollable height */
 	| { type: "scroll-to"; fraction: number }
 	/** workers read the document over the network (true) or have the whole file (false) */
-	| { type: "remote"; on: boolean }
+	| { type: "remote"; on: boolean; fetchingWhole?: boolean }
 	/** `flight`: id echoed in the `flight` event when the camera lands (or is interrupted) */
 	| { type: "goto"; page: number; top?: number; animate?: boolean; flight?: number; offset?: number }
 	/** cancel any active or queued camera flight (e.g. a newer jump is prefetching before dispatching) */
@@ -858,6 +858,7 @@ export class ViewerCore {
 		this.recovery.dispose();
 		this.cache?.dispose();
 		this.cache = null;
+		for (const fn of this.localWaiters.splice(0)) fn();
 		this.pool.dispose();
 		for (const tile of this.tiles.values()) if (tile.tex) this.gl.free(tile.tex, tile.w, tile.h);
 		this.tiles.clear();
@@ -1948,9 +1949,15 @@ export class ViewerCore {
 			case "remote":
 				if (cmd.on) {
 					this.pool.affinity = true;
+					if (cmd.fetchingWhole !== undefined) {
+						this.fetchingWhole = cmd.fetchingWhole;
+						if (!this.fetchingWhole) for (const fn of this.localWaiters.splice(0)) fn();
+					}
 					if (this.canAim()) this.requestFrame();
 				} else {
+					this.fetchingWhole = false;
 					this.pool.releaseAffinity();
+					for (const fn of this.localWaiters.splice(0)) fn();
 					if (this.unknown > 0 && this.painted) {
 						this.backgroundSizes(this.currentPage());
 						this.pool.pump();
@@ -2027,6 +2034,7 @@ export class ViewerCore {
 				return;
 			case "cancel":
 				this.cancelled.add(cmd.id);
+				for (const fn of this.localWaiters.splice(0)) fn();
 				return;
 			case "request":
 				this.answer(cmd.request, cmd.id).then(
@@ -2154,7 +2162,24 @@ export class ViewerCore {
 	}
 
 	private cancelled = new Set<number>();
+	private fetchingWhole = false;
+	private localWaiters: (() => void)[] = [];
 	private searchFoldKey = "";
+
+	/** Waits until an active full-file download finishes (or falls back / search cancels / core disposes). */
+	private waitForWholeDownload(searchId: number): Promise<void> {
+		if (!this.pool.affinity || !this.fetchingWhole || this.disposed || this.cancelled.has(searchId)) return Promise.resolve();
+		return new Promise<void>((resolve) => {
+			const wake = () => {
+				if (!this.pool.affinity || !this.fetchingWhole || this.disposed || this.cancelled.has(searchId)) {
+					resolve();
+				} else {
+					this.localWaiters.push(wake);
+				}
+			};
+			this.localWaiters.push(wake);
+		});
+	}
 	private searchTexts = new Map<number, string>();
 	private searchTextBytes = 0;
 
@@ -2243,17 +2268,30 @@ export class ViewerCore {
 			return null;
 		};
 		const AHEAD = 6;
+		const prefetchAhead = (fromIndex: number) => {
+			// In remote Range mode (large >32 MiB docs without whole-file handoff), cap look-ahead at 2
+			// so Range XHRs stay pipelined without saturating the connection across all 4 workers.
+			const ahead = this.pool.affinity ? 2 : AHEAD;
+			for (let k = fromIndex; k < Math.min(pages.length, fromIndex + ahead); k++) {
+				if (cachedFolded(pages[k]!) === null) this.requestText(pages[k]!, 500 + k);
+			}
+		};
 		let lastProgress = performance.now();
 		let sentTotal = 0;
 		let slice = performance.now();
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
-			// Prefetch a window ahead (text jobs run behind visible tiles).
-			for (let k = i; k < Math.min(pages.length, i + AHEAD); k++) if (cachedFolded(pages[k]!) === null) this.requestText(pages[k]!, 500 + k);
 			const page = pages[i]!;
 			let pageStr = cachedFolded(page);
 			let pageModel: PageText | null = this.texts.get(page) ?? null;
 			if (pageStr === null) {
+				const isCurrentOrPending = (i === 0 && this.canAim() && page === this.currentPage()) || this.textPending.has(page);
+				if (this.pool.affinity && this.fetchingWhole && !isCurrentOrPending) {
+					await this.waitForWholeDownload(id);
+					if (this.cancelled.has(id) || this.disposed) throw new Error("cancelled");
+				}
+				// Prefetch a window ahead (skip while waiting on whole-file download so later pages don't fire Range XHRs).
+				if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i);
 				pageModel = await this.loadText(page);
 				if (this.cancelled.has(id)) throw new Error("cancelled");
 				pageStr = pageModel.haystack(fold).text;
@@ -2322,6 +2360,35 @@ export class ViewerCore {
 			let local: { exact: RawMatch[]; fuzzy: RawMatch[] } | null = null;
 			if (nextPage >= 0 && q.length > 1) {
 				let nextStr = cachedFolded(nextPage);
+				// Exact-only: check whether page-local hits already exceed `limit` before fetching an unloaded `nextPage`.
+				// Any cross-page match starts after all page-local hits, so it cannot affect `exact` or `hasMoreResults`.
+				if (!distance && nextStr === null && pageLen > 0) {
+					local = matchPage(pageStr, pageLen, q, 0, null);
+					if (exactCount + local.exact.length > limit) {
+						const pExact: SearchHit[] = [];
+						let pExactCount = 0;
+						let lastS = "";
+						for (const m of local.exact) {
+							if (exactCount + pExactCount > limit) {
+								pExactCount++;
+								continue;
+							}
+							const hit = await toHit(m, false);
+							if (!hit) continue;
+							const sp = `${hit.index}:${hit.length}`;
+							if (sp === lastS) continue;
+							lastS = sp;
+							pExactCount++;
+							if (exact.length + pExact.length < limit) pExact.push(hit);
+						}
+						if (exactCount + pExactCount > limit) {
+							for (const h of pExact) if (exact.length < limit) exact.push(h);
+							exactCount += pExactCount;
+							searched = pages.length;
+							break;
+						}
+					}
+				}
 				// Emit accumulated + complete page-local matches before awaiting an unloaded next page so earlier/cross-page/trailing hits aren't delayed behind slow range/scan loads.
 				if (onProgress && nextStr === null) {
 					const pExact: SearchHit[] = [];
@@ -2329,7 +2396,7 @@ export class ViewerCore {
 					let pExactCount = 0;
 					let pFuzzyCount = 0;
 					if (pageLen > 0) {
-						local = matchPage(pageStr, pageLen, q, maxDistance, distance);
+						local ??= matchPage(pageStr, pageLen, q, maxDistance, distance);
 						let lastS = "";
 						for (const m of local.exact) {
 							if (exactCount + pExactCount > limit) {
@@ -2376,6 +2443,11 @@ export class ViewerCore {
 					}
 				}
 				if (nextStr === null) {
+					if (this.pool.affinity && this.fetchingWhole && !this.textPending.has(nextPage)) {
+						await this.waitForWholeDownload(id);
+						if (this.cancelled.has(id) || this.disposed) throw new Error("cancelled");
+					}
+					if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i + 1);
 					nextModel = await this.loadText(nextPage);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
 					nextHay = nextModel.haystack(fold);
@@ -2419,6 +2491,7 @@ export class ViewerCore {
 				searched = pages.length;
 				break;
 			}
+			if (i + 1 < pages.length && !(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i + 1);
 			const now = performance.now();
 			const totalHits = exactCount + fuzzyCount;
 			const hasNewHits = totalHits > sentTotal;
