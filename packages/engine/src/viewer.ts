@@ -28,9 +28,9 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { findStartxref, mergeXref, pagePathObjects, parseXrefAsync, type ParsedXref } from "./xref";
+import { findStartxref, mergeXref, pagePathResources, parseXrefAsync, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -464,6 +464,11 @@ class FileStream {
 		if (!this.firstAt) return Math.min(this.length, HEAD_BYTES);
 		return Math.min(this.length, this.received + (this.received / Math.max(1, performance.now() - this.firstAt)) * ms);
 	}
+
+	/** ms elapsed since the stream's first body bytes arrived (0 before any bytes arrive) */
+	get elapsedMs(): number {
+		return this.firstAt ? performance.now() - this.firstAt : 0;
+	}
 }
 
 /** Granules the main thread fetched, handed to every worker as seeds. */
@@ -487,6 +492,21 @@ class SeedBlocks {
 			const e = Math.min(this.length, s + RANGE_GRANULE);
 			if (e <= start + bytes.length) this.blocks.set(s, bytes.subarray(s - start, e - start));
 		}
+	}
+
+	/** Granule-aligned byte count in `spans` not yet cached or in-flight. */
+	missingBytes(spans: [number, number][]): number {
+		const seen = new Set<number>();
+		let total = 0;
+		for (const [start, end] of spans) {
+			const clampedEnd = Math.min(end, this.length);
+			for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < clampedEnd; s += RANGE_GRANULE) {
+				if (seen.has(s) || this.blocks.has(s) || this.pending.has(s)) continue;
+				seen.add(s);
+				total += Math.min(this.length, s + RANGE_GRANULE) - s;
+			}
+		}
+		return total;
 	}
 
 	/** Fetches the missing blocks covering each [start, end) in parallel, coalescing neighbours. */
@@ -560,11 +580,17 @@ const MAX_XREF_BYTES = 4 * 1024 * 1024;
  * trips. Read that path here instead: the xref table or PDF 1.5+ /Type /XRef
  * stream gives the offsets (and /ObjStm containers), fetched in parallel.
  */
-async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: number | ((count: number) => number)) {
+async function prefetchPagePath(
+	store: SeedBlocks,
+	tailStart: number,
+	target: number | ((count: number) => number),
+	stream: FileStream | null = null,
+	rttMs = 0,
+): Promise<Blob | null> {
 	const tail = store.bytes(tailStart, Number.MAX_SAFE_INTEGER);
-	if (!tail) return;
+	if (!tail) return null;
 	const startxref = findStartxref(tail);
-	if (startxref === null || startxref >= tailStart + tail.length) return;
+	if (startxref === null || startxref >= tailStart + tail.length) return null;
 	const readXrefAt = async (at: number, isRoot: boolean) => {
 		if (at < 0 || at >= store.length) return null;
 		const spanEnd = isRoot && at < tailStart && tailStart - at <= MAX_XREF_BYTES ? tailStart : Math.min(store.length, at + NODE_BYTES);
@@ -578,26 +604,53 @@ async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: nu
 		return table ? parseXrefAsync(table, from, at) : null;
 	};
 	let xref = await readXrefAt(startxref, true);
-	if (!xref) return;
+	if (!xref) return null;
 	// Follow hybrid /XRefStm (same-revision) and up to 3 /Prev incremental xref hops if needed.
 	// Merge each revision's /XRefStm into that revision (hybrid=true) before merging into newer
 	// tables (hybrid=false) so an older /XRefStm cannot resurrect an object freed in a newer update.
 	let hops = 0;
+	let completeXref = true;
 	const seen = new Set<number>([startxref]);
+	// Keep every raw object & xref offset seen across revisions (before mergeXref discards superseded/freed entries)
+	// so inferred stream spans never bridge across dead bytes left behind by incremental saves.
+	const boundaryOffsets: number[] = [startxref];
+	const recordBoundaries = (rev: ParsedXref) => {
+		for (const off of rev.offsets.values()) boundaryOffsets.push(off);
+	};
+	recordBoundaries(xref);
 	const attachHybrid = async (rev: ParsedXref): Promise<ParsedXref> => {
-		if (rev.xrefStm === undefined || seen.has(rev.xrefStm) || hops >= 3) return rev;
+		if (rev.xrefStm === undefined || seen.has(rev.xrefStm)) return rev;
+		if (hops >= 3) {
+			completeXref = false;
+			return rev;
+		}
 		seen.add(rev.xrefStm);
+		boundaryOffsets.push(rev.xrefStm);
 		hops++;
 		const stm = await readXrefAt(rev.xrefStm, false);
-		return stm ? mergeXref(rev, stm, true) : rev;
+		if (!stm) {
+			completeXref = false;
+			return rev;
+		}
+		recordBoundaries(stm);
+		return mergeXref(rev, stm, true);
 	};
 	xref = await attachHybrid(xref);
 	let prevAt = xref.prev;
-	while (prevAt !== undefined && !seen.has(prevAt) && hops < 3) {
+	while (prevAt !== undefined && !seen.has(prevAt)) {
+		if (hops >= 3) {
+			completeXref = false;
+			break;
+		}
 		seen.add(prevAt);
+		boundaryOffsets.push(prevAt);
 		hops++;
 		let older = await readXrefAt(prevAt, false);
-		if (!older) break;
+		if (!older) {
+			completeXref = false;
+			break;
+		}
+		recordBoundaries(older);
 		older = await attachHybrid(older);
 		xref = mergeXref(xref, older, false);
 		prevAt = older.prev;
@@ -615,19 +668,50 @@ async function prefetchPagePath(store: SeedBlocks, tailStart: number, target: nu
 		await store.ensure([[offset, offset + size]]);
 		return store.bytes(offset, offset + size);
 	};
-	const path = await pagePathObjects(xref, target, {
-		read: (num, offset) => read(num, offset),
-		readMany: async (objects) => {
-			await store.ensure(objects.map(([id, o]) => [o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]));
-			return objects.map(([id, o]) => store.bytes(o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)));
+	const path = await pagePathResources(
+		xref,
+		target,
+		{
+			read: (num, offset) => read(num, offset),
+			readMany: async (objects) => {
+				await store.ensure(objects.map(([id, o]) => [o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]));
+				return objects.map(([id, o]) => store.bytes(o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)));
+			},
+			readHeaders: async (objects) => {
+				await store.ensure(objects.map(([, o]) => [o, o + RANGE_GRANULE]));
+				return objects.map(([, o]) => store.bytes(o, o + RANGE_GRANULE));
+			},
 		},
-	});
-	if (path) {
-		const spans: [number, number][] = [];
-		const unique = new Set(path);
-		for (const o of unique) spans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
-		await store.ensure(spans);
+		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
+	);
+	if (!path) return null;
+	const pageSpans: [number, number][] = [];
+	const unique = new Set(path.offsets);
+	for (const o of unique) pageSpans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
+	await store.ensure(pageSpans);
+	if (!path.spans.length) return null;
+	if (stream && !stream.stopped) {
+		const ready = Math.floor(Math.min(stream.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
+		if (ready > 0) store.add(0, stream.buf.slice(0, ready));
+		const plan = raceResourcePlan({
+			rangeBytes: store.missingBytes(path.spans),
+			received: stream.received,
+			length: stream.length,
+			elapsedMs: stream.elapsedMs,
+			rttMs,
+		});
+		if (plan === "whole") {
+			// Finishing the whole-file stream beats range-fetching heavy resources; return its Blob directly so openRanges settles as "whole" without a microtask race.
+			const whole = await stream.whole;
+			if (whole) return whole;
+		} else if (plan === "stop-stream") {
+			// Stop the competing whole-file stream so heavy figure ranges get full link bandwidth.
+			stream.stop();
+			store.stream = null;
+		}
 	}
+	await store.ensure(path.spans);
+	return null;
 }
 
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
@@ -758,7 +842,10 @@ async function openRanges(
 	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
 	const lin = readLinearization(first, length);
 	if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, length)]]);
-	else await prefetchPagePath(store, tailStart, target).catch(() => {});
+	else {
+		const whole = await prefetchPagePath(store, tailStart, target, head instanceof FileStream ? head : null, rttMs).catch(() => null);
+		if (whole) return { blob: whole, mode: "whole" };
+	}
 	if (!(head instanceof FileStream)) return { length, seeds: store.seeds() };
 	head.seeded = Math.floor(Math.min(head.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 	store.add(0, head.buf.slice(0, head.seeded));
@@ -1033,6 +1120,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const arrived = (b: Blob) => {
 			if (blob) return blob;
 			blob = b;
+			if (docSource?.kind === "url") docSource.seeds = undefined;
+			stream?.stop();
+			stream = null;
 			sharedSeeds.length = 0;
 			sharedSeedBytes = 0;
 			for (const w of rasterWorkers) w().postMessage({ t: "source", blob: b });

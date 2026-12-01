@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { findStartxref, mergeXref, pagePathObjects, parseXref, parseXrefAsync } from "../src/xref.ts";
+import { coalesceSpans, findStartxref, mergeXref, pagePathObjects, pagePathResources, parseXref, parseXrefAsync } from "../src/xref.ts";
 
 /** A minimal PDF: objects as [num, body], written in order, with a classic xref table. */
 function pdf(objects: [number, string][], root: number) {
@@ -466,4 +466,157 @@ test("pagePathObjects walks nested subtrees stored inside an ObjStm with target 
 	assert.ok(path.includes(500));
 	assert.ok(path.includes(1200));
 	assert.ok(path.includes(1300));
+});
+
+test("coalesceSpans merges overlaps and small gaps while enforcing maxBytes budget", () => {
+	assert.deepEqual(
+		coalesceSpans(
+			[
+				[1000, 5000],
+				[3000, 6000], // overlaps first
+				[20000, 30000], // gap 14000 <= 64 KiB -> merges into [1000, 30000]
+				[200000, 210000], // gap 170000 > 64 KiB -> separate run
+			],
+			65536,
+			1024 * 1024,
+		),
+		[
+			[1000, 30000],
+			[200000, 210000],
+		],
+	);
+	// Budget cap stops adding spans past maxBytes.
+	assert.deepEqual(
+		coalesceSpans(
+			[
+				[0, 1000],
+				[100_000, 102_000],
+				[200_000, 200_500],
+			],
+			1024,
+			1600,
+		),
+		[
+			[0, 1000],
+			[200_000, 200_500],
+		],
+	);
+});
+
+test("pagePathResources discovers target-page /Contents and nested /Subtype /Form /XObject image spans in zero per-image RTTs", async () => {
+	// Page 0 has /Contents [4 0 R], /Resources 5 0 R -> /XObject << /Im1 6 0 R >>.
+	// Obj 6 is a /Subtype /Form XObject (like a LaTeX embedded teaser PDF) referencing 25 child images (100..124)
+	// stored contiguously later in the file, separated by tiny 4 KiB gaps.
+	const childEntries = Array.from({ length: 25 }, (_, i) => `/I${i} ${100 + i} 0 R`).join(" ");
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 2 /Kids [3 0 R 9 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents [4 0 R] /Resources 5 0 R >>"],
+		[4, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"],
+		[5, "<< /XObject << /Im1 6 0 R >> >>"],
+		[6, `<< /Type /XObject /Subtype /Form /Resources << /XObject << ${childEntries} >> >> /Length 10 >>\nstream\n0123456789\nendstream`],
+		[9, "<< /Type /Page /Parent 2 0 R >>"],
+		// 200 KiB filler object separating page 0 metadata from the figure image block.
+		[50, `<< /Length 200000 >>\nstream\n${"z".repeat(200000)}\nendstream`],
+	];
+	for (let i = 0; i < 25; i++) {
+		objects.push([100 + i, `<< /Type /XObject /Subtype /Image /Length 12000 >>\nstream\n${"a".repeat(12000)}\nendstream`]);
+	}
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const headerProbes: number[] = [];
+	const res = await pagePathResources(
+		xref,
+		0,
+		{
+			read: async (_n, off) => bytes.subarray(off, off + 65536),
+			readMany: async (objs) => objs.map(([, off]) => bytes.subarray(off, off + 4096)),
+			readHeaders: async (objs) => {
+				for (const [id] of objs) headerProbes.push(id);
+				return objs.map(([, off]) => bytes.subarray(off, off + 16384));
+			},
+		},
+		{ fileLength: bytes.length, completeXref: true, xrefOffset: startxref },
+	);
+	assert.ok(res);
+	// Only the single top-level Form XObject (obj 6) was header-probed; NONE of the 25 child images were probed!
+	assert.deepEqual(headerProbes, [6]);
+	// All 25 child images coalesced into one contiguous span covering offsets.get(100) .. startxref.
+	const imgStart = offsets.get(100)!;
+	const imgLastStart = offsets.get(124)!;
+	assert.ok(
+		res.spans.some(([s, e]) => s <= imgStart && e >= imgLastStart + 12000),
+		`expected coalesced span covering all 25 child images (${imgStart}..${imgLastStart + 12000}), got ${JSON.stringify(res.spans)}`,
+	);
+	// Content stream obj 4 is also covered.
+	const c4 = offsets.get(4)!;
+	assert.ok(res.spans.some(([s, e]) => s <= c4 && e > c4), "page /Contents stream covered");
+
+	// Incomplete xref (unfollowed /Prev chain) must skip neighbor-inferred spans safely.
+	const incomplete = await pagePathResources(xref, 0, reader(bytes), { fileLength: bytes.length, completeXref: false, xrefOffset: startxref });
+	assert.deepEqual(incomplete!.spans, []);
+});
+
+test("pagePathResources respects inherited /Pages /Resources and reserves /Contents budget before heavy XObjects", async () => {
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] /Resources << /XObject << /Big 5 0 R >> >> >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"],
+		[4, "<< /Length 100 >>\nstream\n" + "c".repeat(100) + "\nendstream"],
+		[5, "<< /Type /XObject /Subtype /Image /Length 10000 >>\nstream\n" + "x".repeat(10000) + "\nendstream"],
+	];
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	// Tight maxBytes (2000) fits /Contents (obj 4) but not /Big (obj 5, ~10 KiB).
+	const tight = await pagePathResources(xref, 0, reader(bytes), { fileLength: bytes.length, completeXref: true, xrefOffset: startxref, maxBytes: 2000 });
+	assert.ok(tight);
+	assert.ok(tight.spans.some(([s, e]) => s <= offsets.get(4)! && e > offsets.get(4)!), "/Contents kept under tight budget");
+	assert.ok(!tight.spans.some(([s, e]) => s <= offsets.get(5)! && e > offsets.get(5)!), "oversized XObject skipped under tight budget");
+	// Generous maxBytes picks up inherited /Resources -> /Big too.
+	const full = await pagePathResources(xref, 0, reader(bytes), { fileLength: bytes.length, completeXref: true, xrefOffset: startxref, maxBytes: 65536 });
+	assert.ok(full!.spans.some(([s, e]) => s <= offsets.get(5)! && e >= offsets.get(5)! + 10000), "inherited /Resources XObject prefetched");
+});
+
+test("pagePathResources never drops reserved /Contents when bridging XObject gaps, honors boundaryOffsets, and handles comments/name values", async () => {
+	// Reproduce N2: two XObjects separated by 40 KiB (< 64 KiB gap) sit before a 60 KiB /Contents stream,
+	// with maxBytes = 100 KiB. Final bridging must NOT merge the two XObjects into 80 KiB and drop /Contents!
+	// Also reproduces N7: `/Tag /Contents` name value + `% comment` before the real `/Contents 6 0 R`.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const bodies = new Map<number, Uint8Array>();
+	const offsets = new Map<number, number>();
+	const put = (num: number, off: number, body: string) => {
+		offsets.set(num, off);
+		bodies.set(off, enc(`${num} 0 obj\n${body}\nendobj\n`));
+	};
+	put(1, 100, "<< /Type /Catalog /Pages 2 0 R >>");
+	put(2, 200, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>");
+	put(3, 300, "<< /Type /Page /Parent 2 0 R /Tag /Contents % comment /Contents 99 0 R\n /Contents 6 0 R /Resources << /XObject << /A 4 0 R /B 5 0 R >> >> >>");
+	put(4, 100_000, "<< /Type /XObject /Subtype /Image /Length 20000 >>");
+	put(99, 120_000, "<< /Filler 1 >>"); // marks end of obj 4 at 120_000
+	put(5, 160_000, "<< /Type /XObject /Subtype /Image /Length 20000 >>");
+	put(98, 180_000, "<< /Filler 2 >>"); // marks end of obj 5 at 180_000
+	put(6, 1_000_000, "<< /Length 60000 >>");
+	// Suppose obj 7 at 1_060_000 was superseded/freed in an incremental save (absent from live xref.offsets,
+	// present only in boundaryOffsets), while the next live object is at 2_000_000!
+	put(97, 2_000_000, "<< /Filler 3 >>");
+
+	const rdr = {
+		read: async (_n: number, off: number) => bodies.get(off) ?? null,
+		readMany: async (list: [number, number][]) => list.map(([, off]) => bodies.get(off) ?? null),
+	};
+	const res = await pagePathResources(
+		{ offsets, trailer: "<< /Root 1 0 R >>" },
+		0,
+		rdr,
+		{ fileLength: 2_100_000, completeXref: true, boundaryOffsets: [1_060_000], maxBytes: 100_000, coalesceGap: 64_000 },
+	);
+	assert.ok(res);
+	// /Contents [1_000_000, 1_060_000] bounded by boundaryOffsets (not bloated to 2_000_000) AND never dropped!
+	assert.deepEqual(res.spans, [
+		[100_000, 120_000],
+		[160_000, 180_000],
+		[1_000_000, 1_060_000],
+	]);
 });

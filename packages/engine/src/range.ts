@@ -169,3 +169,35 @@ export const RANGE_GRANULE = 16 * 1024;
 export const HEAD_BYTES = 64 * 1024;
 /** the most one range read fetches as read-ahead grows */
 export const RANGE_MAX_RUN = 1024 * 1024;
+
+/** Target-page resource prefetch at or above this size would compete with a racing whole-file stream for link bandwidth. */
+export const HEAVY_RESOURCE_BYTES = 512 * 1024;
+
+/**
+ * Decides how a heavy target-page resource prefetch should interact with a still-running
+ * whole-file `FileStream` during `race()`:
+ * - `"keep-both"`: small prefetch (< 512 KiB) finishes quickly alongside the stream.
+ * - `"whole"`: finishing the whole-file stream is nearly as fast (or faster) than range-fetching
+ *   the page's resources, so skip the range prefetch to avoid downloading bytes twice.
+ * - `"stop-stream"`: range-fetching is clearly faster, so stop the competing stream first so
+ *   the critical-path figure ranges get 100% of link bandwidth.
+ */
+export function raceResourcePlan(s: {
+	rangeBytes: number;
+	received: number;
+	length: number;
+	elapsedMs: number;
+	rttMs: number;
+}): "whole" | "stop-stream" | "keep-both" {
+	const remain = Math.max(0, s.length - s.received);
+	if (remain === 0) return "whole";
+	if (s.rangeBytes < HEAVY_RESOURCE_BYTES) return "keep-both";
+	if (s.rangeBytes >= remain * 0.85) return "whole";
+	if (s.elapsedMs >= 20 && s.received > 0) {
+		const perMs = s.received / s.elapsedMs;
+		const wholeMs = remain / perMs;
+		const rangeMs = s.rttMs + s.rangeBytes / perMs;
+		if (wholeMs <= rangeMs * 1.15) return "whole";
+	}
+	return "stop-stream";
+}

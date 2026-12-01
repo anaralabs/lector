@@ -7,6 +7,19 @@
 import type { FormOp } from "./forms";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, FromRaster, LoadFailureDetail, OpenTiming, SizeEntry, ToRaster } from "./protocol";
 
+/** Default maximum open PDFium pages kept in a raster worker's LRU cache. */
+export const PAGE_CACHE = 8;
+/** Per-worker WASM linear memory thresholds that shrink the open-page cache on figure-heavy PDFs. */
+export const WASM_CACHE_SOFT_BYTES = 128 * 1024 * 1024;
+export const WASM_CACHE_HARD_BYTES = 192 * 1024 * 1024;
+
+/** Maximum open pages a worker should keep loaded given its current WASM linear memory size. */
+export function pageCacheLimit(wasmBytes: number): number {
+	if (wasmBytes >= WASM_CACHE_HARD_BYTES) return 2;
+	if (wasmBytes >= WASM_CACHE_SOFT_BYTES) return 4;
+	return PAGE_CACHE;
+}
+
 export type TileResult = Extract<FromRaster, { t: "tile" }>;
 export type EagerTileResult = Extract<FromRaster, { t: "eager-tile" }>;
 export type TextResult = Extract<FromRaster, { t: "text" }>;
@@ -96,8 +109,6 @@ interface PageCost {
 	/** the first cold render, kept until a warm one splits it */
 	cold?: { ms: number; frac: number };
 }
-/** pages a worker keeps loaded (raster-worker's PAGE_CACHE) */
-const WORKER_PAGES = 8;
 /** jobs below this priority are on screen (or a flight's destination) */
 export const URGENT = 20;
 const DEFAULT_CONTENT = 30;
@@ -458,7 +469,7 @@ export class RasterPool {
 			}
 			const lane = this.lanes[best]!;
 			free[best] = bestAt;
-			pages[best]!.add(job.page);
+			if (job.page >= 0) pages[best]!.add(job.page);
 			if (lane.busy || taken.has(lane)) {
 				if (job.priority < URGENT) urgentWaiting++;
 				continue;
@@ -470,13 +481,13 @@ export class RasterPool {
 	}
 
 	private dispatch(lane: Lane, job: Job, now: number) {
-		job.warm = lane.pages.includes(job.page);
+		job.warm = job.page >= 0 && lane.pages.includes(job.page);
 		job.est = this.cost(job, job.warm);
 		job.started = now;
 		this.queue.delete(job.key);
 		lane.busy = job;
 		this.inflight.set(job.msg.id, job);
-		lane.pages = [job.page, ...lane.pages.filter((p) => p !== job.page)].slice(0, WORKER_PAGES);
+		if (job.page >= 0) lane.pages = [job.page, ...lane.pages.filter((p) => p !== job.page)].slice(0, pageCacheLimit(lane.wasmBytes));
 		lane.port.postMessage(job.msg);
 	}
 
@@ -726,7 +737,7 @@ export class RasterPool {
 			lane.heap = msg.heap;
 			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
-			if (!msg.failed) lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, WORKER_PAGES);
+			if (!msg.failed) lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, pageCacheLimit(lane.wasmBytes));
 			this.onEagerTile(msg);
 			this.pump();
 			return;
@@ -738,7 +749,11 @@ export class RasterPool {
 		}
 		if ("heap" in msg) {
 			lane.heap = msg.heap;
-			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+			if (msg.wasmBytes !== undefined) {
+				lane.wasmBytes = msg.wasmBytes;
+				const cap = pageCacheLimit(lane.wasmBytes);
+				if (lane.pages.length > cap) lane.pages.length = cap;
+			}
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
 		}
 		const job = this.inflight.get(msg.id);

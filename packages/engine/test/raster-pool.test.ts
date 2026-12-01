@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FromRaster, ToRaster } from "../src/protocol.ts";
-import { budgetedWorkerCount, OOM_REDUCE, PAGE_PDFIUM_BUDGET, RasterPool, rasterWorkerCount, WORKER_RESTARTS } from "../src/raster-pool.ts";
+import { budgetedWorkerCount, OOM_REDUCE, PAGE_CACHE, PAGE_PDFIUM_BUDGET, pageCacheLimit, RasterPool, rasterWorkerCount, WASM_CACHE_HARD_BYTES, WASM_CACHE_SOFT_BYTES, WORKER_RESTARTS } from "../src/raster-pool.ts";
 
 class FakePort {
 	sent: ToRaster[] = [];
@@ -723,4 +723,44 @@ test("recycleBloated preserves form/save order and never duplicates or drops mix
 	assert.deepEqual((await editA).changed, [{ name: "a", value: "1" }]);
 	assert.equal((await saved).byteLength, 8);
 	assert.deepEqual((await editB).changed, [{ name: "b", value: "2" }]);
+});
+
+test("pageCacheLimit shrinks open-page cache under high WASM linear memory pressure and page -1 jobs never evict loaded pages", () => {
+	assert.equal(pageCacheLimit(0), PAGE_CACHE);
+	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES - 1), PAGE_CACHE);
+	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES), 4);
+	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES - 1), 4);
+	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES), 2);
+	assert.equal(pageCacheLimit(512 * 1024 * 1024), 2);
+
+	// Real RasterPool check: high-WASM lane trims its mirrored page list to 2 and non-page jobs (page: -1)
+	// must NOT pollute or evict a warm loaded page from lane.pages.
+	// Warm pages 0 & 1 on lane 1 (while lane 0 is busy) so equal-cost cold ties pick lane 0 and lane 1 only wins if page 0 stays warm!
+	const { pool, ports, tile } = setup(2);
+	tile("p9", 9, 0);
+	tile("p0", 0, 1);
+	pool.pump();
+	const j0 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	tile("p1", 1, 1);
+	pool.pump();
+	const j1 = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: j1.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	// Dispatch two non-page jobs (outline / sizes with page: -1) to lane 1.
+	pool.request("outline", 0, { t: "outline", page: -1 }, () => {});
+	pool.pump();
+	const jo = ports[1]!.sent.at(-1) as Extract<ToRaster, { t: "outline" }>;
+	ports[1]!.reply({ t: "outline", id: jo.id, items: [] });
+	pool.request("sizes:1", 0, { t: "sizes", page: -1, pages: [2, 3] }, () => {});
+	pool.pump();
+	const js = ports[1]!.sent.at(-1) as Extract<ToRaster, { t: "sizes" }>;
+	ports[1]!.reply({ t: "sizes", id: js.id, sizes: [[2, 600, 800]], heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	// Finish lane 0 so both lanes are idle, enable remote affinity, and verify page 0 is STILL warm on lane 1!
+	const j9 = ports[0]!.busy!;
+	ports[0]!.reply({ t: "tile", id: j9.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 0, wasmBytes: 0, cacheBytes: 0 });
+	pool.affinity = true;
+	const sent1Before = ports[1]!.sent.length;
+	tile("p0-again", 0, 1);
+	pool.pump();
+	assert.equal(ports[1]!.sent.length, sent1Before + 1, "page 0 stayed warm on lane 1 after page: -1 outline/sizes jobs");
 });

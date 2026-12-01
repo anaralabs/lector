@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { abandonWhole, blockVerdict, bodyComplete, headerOffset, looksCutOff, openErrorCode, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS } from "../src/range.ts";
+import { abandonWhole, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, raceResourcePlan, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS } from "../src/range.ts";
 
 test("Content-Range total, including when CORS hides it", () => {
 	assert.equal(totalFromContentRange("bytes 0-1023/52428800"), 52428800);
@@ -148,4 +148,19 @@ test("a fresh download counts only when it is all of the declared length", () =>
 	// an encoded body's Content-Length counts compressed bytes
 	assert.equal(bodyComplete(1000, "400", "gzip"), true);
 	assert.equal(bodyComplete(1000, "1000", "identity"), true);
+});
+
+test("raceResourcePlan stops competing whole-file streams for heavy figure prefetches and yields to fast whole downloads", () => {
+	// Small page-1 resources (< 512 KiB): keep both running while stream still has bytes left,
+	// but return "whole" immediately if the stream has already received the entire file.
+	assert.equal(raceResourcePlan({ rangeBytes: HEAVY_RESOURCE_BYTES - 1, received: 256 * 1024, length: 15 * MB, elapsedMs: 120, rttMs: 50 }), "keep-both");
+	assert.equal(raceResourcePlan({ rangeBytes: 32 * 1024, received: 15 * MB, length: 15 * MB, elapsedMs: 120, rttMs: 50 }), "whole");
+	// 14.4 MB PDF on 25 Mbps/50ms link with 8 MB page-1 figures: stopping stream beats downloading both in parallel.
+	assert.equal(raceResourcePlan({ rangeBytes: 8 * MB, received: 400 * 1024, length: 14.4 * MB, elapsedMs: 130, rttMs: 50 }), "stop-stream");
+	// 31 MB PDF with 6.2 MB page-1 figures: stop stream.
+	assert.equal(raceResourcePlan({ rangeBytes: 6.2 * MB, received: 500 * 1024, length: 31 * MB, elapsedMs: 160, rttMs: 50 }), "stop-stream");
+	// Page-1 resources are >= 85% of the remaining file: finish whole download cleanly.
+	assert.equal(raceResourcePlan({ rangeBytes: 12 * MB, received: 2 * MB, length: 15 * MB, elapsedMs: 200, rttMs: 50 }), "whole");
+	// Fast 500 Mbps link where whole file finishes nearly as fast as range RTT + transfer: finish whole download cleanly.
+	assert.equal(raceResourcePlan({ rangeBytes: 6 * MB, received: 7 * MB, length: 14.4 * MB, elapsedMs: 112, rttMs: 50 }), "whole");
 });

@@ -13,12 +13,12 @@ import { paperVerdict } from "./scan-paper";
 import { boxFor, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
+import { pageCacheLimit } from "./raster-pool";
 import { ONLINE_WAIT_MS, retryingSync, untilOnline } from "./retry";
 import { capWasmMemory, isOutOfMemory, trapKind } from "./wasm-trap";
 
 const FPDF_ANNOT = 0x01;
 const FPDF_REVERSE_BYTE_ORDER = 0x10; // RGBA instead of BGRA
-const PAGE_CACHE = 8;
 const FPDF_PAGEOBJ_IMAGE = 3;
 const FPDF_PAGEOBJ_FORM = 5;
 const MAX_IMAGES = 256;
@@ -69,6 +69,8 @@ function loadPage(index: number): number {
 		pages.set(index, hit);
 		return hit;
 	}
+	// Close oldest unpinned pages before loading a new one so PDFium can reuse freed WASM memory instead of growing the heap.
+	trimPages(1);
 	const prev = op;
 	op = "FPDF_LoadPage";
 	const page = P.FPDF_LoadPage(doc, index);
@@ -79,9 +81,10 @@ function loadPage(index: number): number {
 	return page;
 }
 
-function trimPages() {
+function trimPages(reserve = 0) {
+	const limit = Math.max(0, pageCacheLimit(heap().length) - reserve);
 	for (const [oldIndex, oldPage] of pages) {
-		if (pages.size <= PAGE_CACHE) return;
+		if (pages.size <= limit) return;
 		if (pinned.has(oldIndex)) continue;
 		pages.delete(oldIndex);
 		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
