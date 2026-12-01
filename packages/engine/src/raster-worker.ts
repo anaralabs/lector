@@ -10,7 +10,7 @@ import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
 import { paperVerdict } from "./scan-paper";
-import { boxFor, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
+import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit } from "./raster-pool";
@@ -22,6 +22,11 @@ const FPDF_REVERSE_BYTE_ORDER = 0x10; // RGBA instead of BGRA
 const FPDF_PAGEOBJ_IMAGE = 3;
 const FPDF_PAGEOBJ_FORM = 5;
 const MAX_IMAGES = 256;
+const MAX_FORM_DEPTH = 16;
+const MAX_IMAGE_WALK_OBJECTS = 50_000;
+const MAX_OUTLINE_ITEMS = 5000;
+const utf16Decoder = new TextDecoder("utf-16le");
+const utf8Decoder = new TextDecoder();
 
 let P: Pdfium;
 /** the PDFium step running now, named in a trap report */
@@ -44,6 +49,7 @@ let sizeHint: SizeHint | undefined;
 /** a `sizes` job answers after this long with the pages read so far */
 const SIZES_SLICE_MS = 25;
 let sizeBuf = 0;
+let destBuf = 0;
 function sizeOf(index: number) {
 	let size = pageSizes[index];
 	if (!size) {
@@ -56,10 +62,7 @@ function sizeOf(index: number) {
 	return size;
 }
 const pages = new Map<number, number>(); // LRU: page index -> FPDF_PAGE
-/**
- * Pages in use by the current job: eviction skips them. Text extraction
- * loads link destinations' pages while it still holds its own handle.
- */
+/** Pages in use by the current job: eviction skips them while the job holds the handle. */
 const pinned = new Set<number>();
 
 function loadPage(index: number): number {
@@ -255,32 +258,15 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 const transforms = new Map<number, Xf>();
 const inverses = new Map<number, Xf>();
 
-function transformFor(index: number, keepLoaded = true): Xf {
+function transformFor(index: number): Xf {
 	const hit = transforms.get(index);
 	if (hit) return hit;
 	const { w, h } = sizeOf(index);
 	const cachedPage = pages.get(index);
-	if (cachedPage || keepLoaded) {
-		const { xf, inverse } = pageTransform(P, heap, cachedPage ?? loadPage(index), w, h);
-		transforms.set(index, xf);
-		inverses.set(index, inverse);
-		return xf;
-	}
-	// Temporary load for destination coordinate transform without evicting hot pages from the page LRU.
-	const temp = P.FPDF_LoadPage(doc, index);
-	if (!temp) return (x, y) => [x, h - y];
-	let trapped = false;
-	try {
-		const { xf, inverse } = pageTransform(P, heap, temp, w, h);
-		transforms.set(index, xf);
-		inverses.set(index, inverse);
-		return xf;
-	} catch (err) {
-		trapped = !!trapKind(err);
-		throw err;
-	} finally {
-		if (!trapped) P.FPDF_ClosePage(temp);
-	}
+	const { xf, inverse } = pageTransform(P, heap, cachedPage ?? loadPage(index), w, h);
+	transforms.set(index, xf);
+	inverses.set(index, inverse);
+	return xf;
 }
 
 /** page points (top-left origin, as displayed) -> PDF user space */
@@ -296,26 +282,30 @@ function formContext(): FormContext | null {
 	return formCtx;
 }
 
-function readDest(dest: number): Link["dest"] {
+function readDest(dest: number, currentPage = -1, currentXf?: Xf): Link["dest"] {
 	if (!dest) return undefined;
 	const page = P.FPDFDest_GetDestPageIndex(doc, dest);
 	if (page < 0) return undefined;
 	// FPDF_BOOL hasX, hasY, hasZoom; FS_FLOAT x, y, zoom
-	const mem = P.pdfium.wasmExports.malloc(24);
+	if (!destBuf) destBuf = P.pdfium.wasmExports.malloc(24);
 	let top: number | undefined;
-	const found = P.FPDFDest_GetLocationInPage(dest, mem, mem + 4, mem + 8, mem + 12, mem + 16, mem + 20);
-	// Copied out before anything else runs: loading the destination page (transformFor)
-	// can grow the WASM heap, which detaches views over the old buffer.
-	const ints = new Int32Array(heap().buffer, mem, 3);
-	const floats = new Float32Array(heap().buffer, mem + 12, 3);
+	const found = P.FPDFDest_GetLocationInPage(dest, destBuf, destBuf + 4, destBuf + 8, destBuf + 12, destBuf + 16, destBuf + 20);
+	const ints = new Int32Array(heap().buffer, destBuf, 3);
+	const floats = new Float32Array(heap().buffer, destBuf + 12, 3);
 	const hasX = !!ints[0];
 	const hasY = !!ints[1];
 	const x = floats[0]!;
 	const y = floats[1]!;
-	P.pdfium.wasmExports.free(mem);
 	if (found && hasY && page < pageCount) {
-		const t = transformFor(page, false)(hasX ? x : 0, y)[1];
-		if (Number.isFinite(t)) top = Math.max(0, t);
+		const { h } = sizeOf(page);
+		if (page === currentPage && currentXf) {
+			const t = currentXf(hasX ? x : 0, y)[1];
+			if (Number.isFinite(t) && (h <= 0 || t <= h)) top = Math.max(0, t);
+		} else {
+			// Avoid FPDF_LoadPage on distant destination pages (outline()/readLinks() would otherwise
+			// fetch and parse /Contents for hundreds of pages over Range).
+			top = destTopFromHeight(h, y);
+		}
 	}
 	return { page, top };
 }
@@ -327,14 +317,14 @@ function readString(fn: (buf: number, len: number) => number, utf16: boolean) {
 	fn(buf, len);
 	const bytes = heap().slice(buf, buf + len);
 	P.pdfium.wasmExports.free(buf);
-	const text = utf16 ? new TextDecoder("utf-16le").decode(bytes) : new TextDecoder().decode(bytes);
+	const text = utf16 ? utf16Decoder.decode(bytes) : utf8Decoder.decode(bytes);
 	return text.replace(/\0+$/, "");
 }
 
 const PDFACTION_GOTO = 1;
 const PDFACTION_URI = 3;
 
-function readLinks(page: number, xf: Xf): Link[] {
+function readLinks(page: number, pageIndex: number, xf: Xf): Link[] {
 	const links: Link[] = [];
 	const mem = P.pdfium.wasmExports.malloc(4 + 4 + 16);
 	const startPos = mem;
@@ -348,12 +338,12 @@ function readLinks(page: number, xf: Xf): Link[] {
 		const box: Link["rect"] = boxFor(xf, r[0]!, r[1]!, r[2]!, r[3]!);
 		const entry: Link = { rect: box };
 		const dest = P.FPDFLink_GetDest(doc, link);
-		if (dest) entry.dest = readDest(dest);
+		if (dest) entry.dest = readDest(dest, pageIndex, xf);
 		else {
 			const action = P.FPDFLink_GetAction(link);
 			const type = action ? P.FPDFAction_GetType(action) : 0;
 			if (type === PDFACTION_URI) entry.url = readString((b, l) => P.FPDFAction_GetURIPath(doc, action, b, l), false);
-			else if (type === PDFACTION_GOTO) entry.dest = readDest(P.FPDFAction_GetDest(doc, action));
+			else if (type === PDFACTION_GOTO) entry.dest = readDest(P.FPDFAction_GetDest(doc, action), pageIndex, xf);
 		}
 		if (entry.url || entry.dest) links.push(entry);
 	}
@@ -361,18 +351,18 @@ function readLinks(page: number, xf: Xf): Link[] {
 	return links;
 }
 
-function readOutline(parent: number, depth: number): OutlineItem[] {
+function readOutline(parent: number, depth: number, budget = { left: MAX_OUTLINE_ITEMS }): OutlineItem[] {
 	const items: OutlineItem[] = [];
-	if (depth > 16) return items;
-	for (let bm = P.FPDFBookmark_GetFirstChild(doc, parent); bm; bm = P.FPDFBookmark_GetNextSibling(doc, bm)) {
+	if (depth > 16 || budget.left <= 0) return items;
+	for (let bm = P.FPDFBookmark_GetFirstChild(doc, parent); bm && budget.left > 0; bm = P.FPDFBookmark_GetNextSibling(doc, bm)) {
+		budget.left--;
 		const title = readString((b, l) => P.FPDFBookmark_GetTitle(bm, b, l), true);
 		let dest = readDest(P.FPDFBookmark_GetDest(doc, bm));
 		if (!dest) {
 			const action = P.FPDFBookmark_GetAction(bm);
 			if (action && P.FPDFAction_GetType(action) === PDFACTION_GOTO) dest = readDest(P.FPDFAction_GetDest(doc, action));
 		}
-		items.push({ title, dest, children: readOutline(bm, depth + 1) });
-		if (items.length > 5000) break;
+		items.push({ title, dest, children: readOutline(bm, depth + 1, budget) });
 	}
 	return items;
 }
@@ -417,7 +407,7 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	op = "FPDFText_LoadPage";
 	const xf = transformFor(msg.page);
 	const { codes, boxes } = readCharBoxes(P, heap, page, xf);
-	const links = readLinks(page, xf);
+	const links = readLinks(page, msg.page, xf);
 	// Only decode/classify page images when dark mode needs photo boxes; callers in light mode or offscreen search
 	// pass `images: false` to avoid decoding scanned page bitmaps into the WASM heap.
 	let images: Float32Array;
@@ -582,15 +572,18 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 	const found: ImageBox[] = [];
 	const mem = P.pdfium.wasmExports.malloc(28); // FS_MATRIX / 4 bounds / FPDF_IMAGEOBJ_METADATA
 	const f32 = () => new Float32Array(heap().buffer, mem, 6);
-	const walk = (count: number, get: (i: number) => number, m: Matrix) => {
-		for (let i = 0; i < count && found.length < MAX_IMAGES; i++) {
+	let visited = 0;
+	const walk = (count: number, get: (i: number) => number, m: Matrix, depth: number) => {
+		for (let i = 0; i < count && found.length < MAX_IMAGES && visited < MAX_IMAGE_WALK_OBJECTS; i++) {
+			visited++;
 			const obj = get(i);
 			const type = P.FPDFPageObj_GetType(obj);
 			if (type === FPDF_PAGEOBJ_FORM) {
+				if (depth >= MAX_FORM_DEPTH) continue;
 				if (!P.FPDFPageObj_GetMatrix(obj, mem)) continue;
 				const f = f32();
 				const child = concat([f[0]!, f[1]!, f[2]!, f[3]!, f[4]!, f[5]!], m);
-				walk(P.FPDFFormObj_CountObjects(obj), (j) => P.FPDFFormObj_GetObject(obj, j), child);
+				walk(P.FPDFFormObj_CountObjects(obj), (j) => P.FPDFFormObj_GetObject(obj, j), child, depth + 1);
 				continue;
 			}
 			if (type !== FPDF_PAGEOBJ_IMAGE) continue;
@@ -621,7 +614,7 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 			found.push({ obj, box: [x0, y0, x1, y1] });
 		}
 	};
-	walk(P.FPDFPage_CountObjects(page), (i) => P.FPDFPage_GetObject(page, i), [1, 0, 0, 1, 0, 0]);
+	walk(P.FPDFPage_CountObjects(page), (i) => P.FPDFPage_GetObject(page, i), [1, 0, 0, 1, 0, 0], 0);
 	P.pdfium.wasmExports.free(mem);
 	const size = sizeOf(index);
 	const scans = scanImages(page, found, size.w, size.h);
@@ -907,6 +900,10 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 	}
 	fileOffset = 0;
 	if (failure.code === "trap") {
+		fileAccess = 0;
+		sizeBuf = 0;
+		destBuf = 0;
+		pause = 0;
 		try {
 			P = await loadPdfium(wasmUrl, wasmModule);
 			P.PDFiumExt_Init();
@@ -914,8 +911,6 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 			console.error(err);
 			return false;
 		}
-		fileAccess = 0;
-		sizeBuf = 0;
 		return true;
 	}
 	return fresh;
@@ -1031,6 +1026,7 @@ async function recover(): Promise<boolean> {
 	pause = 0;
 	fileAccess = 0;
 	sizeBuf = 0;
+	destBuf = 0;
 	rendering = 0;
 	cancelled = false;
 	pages.clear();
