@@ -32,12 +32,12 @@ export interface TextPoint {
 import { buildHaystack, type Haystack, type SearchOptions } from "./search";
 import { PageLayout } from "./structure";
 
-const NEWLINE = new Set([0x0a, 0x0d]);
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 /** strong right-to-left scripts (Unicode bidi classes R and AL) */
 const RTL = /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p{Script=Samaritan}\p{Script=Mandaic}\p{Script=Adlam}]/u;
 /** strong left-to-right: letters of every other script */
 const STRONG_LTR = /(?![\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p{Script=Samaritan}\p{Script=Mandaic}\p{Script=Adlam}])\p{L}/u;
+const NUM = /\p{N}/u;
 
 /** How selected text is copied, like @anaralabs/lector's `copyOptions`. */
 export interface SelectionTextOptions {
@@ -118,27 +118,29 @@ export class PageText {
 			line = null;
 		};
 		for (let i = 0; i < codes.length; i++) {
-			if (NEWLINE.has(codes[i]!)) {
+			const code = codes[i]!;
+			if (code === 0x0a || code === 0x0d) {
 				close();
 				continue;
 			}
-			if (!this.hasBox(i)) {
+			const off = i * 4;
+			const l = boxes[off]!;
+			const t = boxes[off + 1]!;
+			const r = boxes[off + 2]!;
+			const b = boxes[off + 3]!;
+			if (!(r > l || b > t)) {
 				// Generated space: belongs to the current line, adds no geometry.
 				if (line) {
 					line.end = i + 1;
 				}
 				continue;
 			}
-			const l = boxes[i * 4]!;
-			const t = boxes[i * 4 + 1]!;
-			const r = boxes[i * 4 + 2]!;
-			const b = boxes[i * 4 + 3]!;
-			const ch = String.fromCodePoint(codes[i]!);
 			if (line && l === lastL && t === lastT && r === lastR && b === lastB) {
 				// Another char of the previous glyph ("fi" ligature): same box, same line.
 				(line as Line).end = i + 1;
 				continue;
 			}
+			let ch: string | null = null;
 			if (line) {
 				const cur: Line = line;
 				const h = cur.b - cur.t;
@@ -163,7 +165,13 @@ export class PageText {
 				} else {
 					const rtlLine = cur.dir === "rtl";
 					const prev = run;
-					const kind = RTL.test(ch) ? "rtl" : STRONG_LTR.test(ch) ? "ltr" : /\p{N}/u.test(ch) ? "num" : "neutral";
+					let kind: "rtl" | "ltr" | "num" | "neutral";
+					if (code < 0x80) {
+						kind = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) ? "ltr" : code >= 0x30 && code <= 0x39 ? "num" : "neutral";
+					} else {
+						ch = String.fromCodePoint(code);
+						kind = RTL.test(ch) ? "rtl" : STRONG_LTR.test(ch) ? "ltr" : NUM.test(ch) ? "num" : "neutral";
+					}
 					// Digits run left to right, so in an RTL line they form a run like Latin.
 					const against = rtlLine ? kind === "ltr" || kind === "num" : kind === "rtl";
 					// RTL lines move left (Latin and digits may step right a little); LTR lines move right.
@@ -203,10 +211,15 @@ export class PageText {
 				line.b = Math.max(line.b, b);
 			}
 			if (!dirSet && !isVertical(line.dir)) {
-				if (RTL.test(ch)) {
-					line.dir = "rtl";
-					dirSet = true;
-				} else if (STRONG_LTR.test(ch)) dirSet = true;
+				if (code < 0x80) {
+					if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) dirSet = true;
+				} else {
+					if (ch === null) ch = String.fromCodePoint(code);
+					if (RTL.test(ch)) {
+						line.dir = "rtl";
+						dirSet = true;
+					} else if (STRONG_LTR.test(ch)) dirSet = true;
+				}
 			}
 			lastL = l;
 			lastT = t;
