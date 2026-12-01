@@ -5,6 +5,9 @@ import type { Pdfium } from "./pdfium/pdfium.js";
 
 export type Xf = (x: number, y: number) => [number, number];
 
+type Affine = readonly [number, number, number, number, number, number];
+const affineOf = new WeakMap<Xf, Affine>();
+
 /**
  * PDF user space -> page points with a top-left origin, as displayed: applies
  * /Rotate and the crop box offset (PDFium's own page-to-device mapping).
@@ -27,8 +30,10 @@ export function pageTransform(P: Pdfium, heap: () => Uint8Array, page: number, w
 	const c = (ay[0] - o[0]) / 1000;
 	const d = (ay[1] - o[1]) / 1000;
 	const det = a * d - b * c || 1;
+	const xf: Xf = (x, y) => [o[0] + a * x + c * y, o[1] + b * x + d * y];
+	affineOf.set(xf, [o[0], o[1], a, b, c, d]);
 	return {
-		xf: (x, y) => [o[0] + a * x + c * y, o[1] + b * x + d * y],
+		xf,
 		inverse: (x, y) => [(d * (x - o[0]) - c * (y - o[1])) / det, (a * (y - o[1]) - b * (x - o[0])) / det],
 	};
 }
@@ -57,17 +62,51 @@ export function readCharBoxes(P: Pdfium, heap: () => Uint8Array, page: number, x
 	const codes = new Uint32Array(n);
 	const boxes = new Float32Array(n * 4);
 	const rect = P.pdfium.wasmExports.malloc(16); // FS_RECTF {left, top, right, bottom}
-	const f32 = () => new Float32Array(heap().buffer, rect, 4);
-	for (let i = 0; i < n; i++) {
-		codes[i] = P.FPDFText_GetUnicode(tp, i);
-		if (P.FPDFText_IsGenerated(tp, i)) continue;
-		if (!P.FPDFText_GetLooseCharBox(tp, i, rect)) continue;
-		const r = f32();
-		const [l, t, rr, b] = boxFor(xf, r[0]!, r[1]!, r[2]!, r[3]!);
-		boxes[i * 4] = l;
-		boxes[i * 4 + 1] = t;
-		boxes[i * 4 + 2] = rr;
-		boxes[i * 4 + 3] = b;
+	let buf = heap().buffer;
+	let r = new Float32Array(buf, rect, 4);
+	const aff = affineOf.get(xf);
+	if (aff) {
+		const [o0, o1, a, b, c, d] = aff;
+		for (let i = 0; i < n; i++) {
+			codes[i] = P.FPDFText_GetUnicode(tp, i);
+			if (P.FPDFText_IsGenerated(tp, i)) continue;
+			if (!P.FPDFText_GetLooseCharBox(tp, i, rect)) continue;
+			const cur = heap().buffer;
+			if (cur !== buf) {
+				buf = cur;
+				r = new Float32Array(buf, rect, 4);
+			}
+			const x0 = r[0]!;
+			const y0 = r[1]!;
+			const x1 = r[2]!;
+			const y1 = r[3]!;
+			const ax = o0 + a * x0 + c * y0;
+			const ay = o1 + b * x0 + d * y0;
+			const bx = o0 + a * x1 + c * y1;
+			const by = o1 + b * x1 + d * y1;
+			const off = i * 4;
+			boxes[off] = ax < bx ? ax : bx;
+			boxes[off + 1] = ay < by ? ay : by;
+			boxes[off + 2] = ax > bx ? ax : bx;
+			boxes[off + 3] = ay > by ? ay : by;
+		}
+	} else {
+		for (let i = 0; i < n; i++) {
+			codes[i] = P.FPDFText_GetUnicode(tp, i);
+			if (P.FPDFText_IsGenerated(tp, i)) continue;
+			if (!P.FPDFText_GetLooseCharBox(tp, i, rect)) continue;
+			const cur = heap().buffer;
+			if (cur !== buf) {
+				buf = cur;
+				r = new Float32Array(buf, rect, 4);
+			}
+			const [l, t, rr, b] = boxFor(xf, r[0]!, r[1]!, r[2]!, r[3]!);
+			const off = i * 4;
+			boxes[off] = l;
+			boxes[off + 1] = t;
+			boxes[off + 2] = rr;
+			boxes[off + 3] = b;
+		}
 	}
 	P.pdfium.wasmExports.free(rect);
 	P.FPDFText_ClosePage(tp);

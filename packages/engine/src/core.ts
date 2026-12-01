@@ -16,7 +16,7 @@ import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
 import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
-import { boundedDistance, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
+import { boundedDistance, extendMatchPage, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
 import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
 
 export type Color = [number, number, number, number];
@@ -813,6 +813,8 @@ export class ViewerCore {
 		for (const [page, text] of this.texts) {
 			if (!visible.has(page)) text.trimDerived();
 		}
+		this.searchTexts.clear();
+		this.searchTextBytes = 0;
 		this.pool.trim();
 		this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, true);
 	}
@@ -858,6 +860,8 @@ export class ViewerCore {
 		for (const { pixels } of this.arrived) this.release(pixels, true);
 		this.arrived = [];
 		this.texts.clear();
+		this.searchTexts.clear();
+		this.searchTextBytes = 0;
 		this.pinnedTextRanges.clear();
 		this.images.clear();
 		this.imagesLoaded.clear();
@@ -2127,6 +2131,43 @@ export class ViewerCore {
 	}
 
 	private cancelled = new Set<number>();
+	private searchFoldKey = "";
+	private searchTexts = new Map<number, string>();
+	private searchTextBytes = 0;
+
+	private searchTextBudgetBytes() {
+		return (this.opts.textureBudgetMB <= 128 ? 4 : 8) * 1024 * 1024;
+	}
+
+	private static searchTextEntryBytes(text: string) {
+		return text.length * 2 + 64;
+	}
+
+	private dropSearchText(page: number) {
+		const prev = this.searchTexts.get(page);
+		if (prev === undefined) return;
+		this.searchTextBytes -= ViewerCore.searchTextEntryBytes(prev);
+		this.searchTexts.delete(page);
+	}
+
+	private cacheSearchText(foldKey: string, page: number, text: string) {
+		if (foldKey !== this.searchFoldKey) {
+			this.searchTexts.clear();
+			this.searchTextBytes = 0;
+			this.searchFoldKey = foldKey;
+		}
+		if (this.searchTexts.has(page)) return;
+		const budget = this.searchTextBudgetBytes();
+		const bytes = ViewerCore.searchTextEntryBytes(text);
+		if (bytes > budget) return;
+		while (this.searchTextBytes + bytes > budget && this.searchTexts.size > 0) {
+			const oldest = this.searchTexts.keys().next().value!;
+			this.searchTextBytes -= ViewerCore.searchTextEntryBytes(this.searchTexts.get(oldest)!);
+			this.searchTexts.delete(oldest);
+		}
+		this.searchTexts.set(page, text);
+		this.searchTextBytes += bytes;
+	}
 
 	/**
 	 * Searches pages in document order as their text arrives (a few pages are
@@ -2142,6 +2183,7 @@ export class ViewerCore {
 	): Promise<SearchResults> {
 		const pages = (o.pages ?? this.pages.map((_, i) => i)).filter((p) => p >= 0 && p < this.pages.length);
 		const fold = { matchDiacritics: o.matchDiacritics, ignoreHyphenation: o.ignoreHyphenation };
+		const foldKey = `${o.matchDiacritics === false ? 0 : 1}:${o.ignoreHyphenation ? 1 : 0}`;
 		const q = foldQuery(query, o);
 		const limit = Math.max(0, Math.floor(o.limit ?? 100));
 		const threshold = Math.max(0, Math.min(1, o.threshold ?? 0.7));
@@ -2164,6 +2206,19 @@ export class ViewerCore {
 			};
 		};
 		if (!q) return result(true);
+		const cachedFolded = (p: number): string | null => {
+			if (this.searchFoldKey === foldKey) {
+				const s = this.searchTexts.get(p);
+				if (s !== undefined) return s;
+			}
+			const pt = this.texts.get(p);
+			if (pt) {
+				const s = pt.haystack(fold).text;
+				this.cacheSearchText(foldKey, p, s);
+				return s;
+			}
+			return null;
+		};
 		const AHEAD = 6;
 		let lastProgress = performance.now();
 		let sentTotal = 0;
@@ -2171,27 +2226,56 @@ export class ViewerCore {
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
 			// Prefetch a window ahead (text jobs run behind visible tiles).
-			for (let k = i; k < Math.min(pages.length, i + AHEAD); k++) if (!this.texts.has(pages[k]!)) this.requestText(pages[k]!, 500 + k);
+			for (let k = i; k < Math.min(pages.length, i + AHEAD); k++) if (cachedFolded(pages[k]!) === null) this.requestText(pages[k]!, 500 + k);
 			const page = pages[i]!;
-			const text = await this.loadText(page);
-			const hay = text.haystack(fold);
+			let pageStr = cachedFolded(page);
+			let pageModel: PageText | null = this.texts.get(page) ?? null;
+			if (pageStr === null) {
+				pageModel = await this.loadText(page);
+				if (this.cancelled.has(id)) throw new Error("cancelled");
+				pageStr = pageModel.haystack(fold).text;
+				this.cacheSearchText(foldKey, page, pageStr);
+			}
+			const pageLen = pageStr.length;
 			// The next page's head, so a match can run across the page break.
 			const nextPage = pages[i + 1] === page + 1 ? page + 1 : -1;
-			let combined = hay.text;
+			let combined = pageStr;
 			let sep = 0;
-			let next: { text: PageText; map: Int32Array } | null = null;
-			const toHit = (m: RawMatch): SearchHit | null => {
-				const pageLen = hay.text.length;
+			let nextModel: PageText | null = nextPage >= 0 ? (this.texts.get(nextPage) ?? null) : null;
+			let pageHay: { text: string; map: Int32Array } | null = null;
+			let nextHay: { text: string; map: Int32Array } | null = null;
+			const ensurePage = async () => {
+				if (!pageModel) {
+					pageModel = await this.loadText(page);
+					if (this.cancelled.has(id)) throw new Error("cancelled");
+				}
+				if (!pageHay) pageHay = pageModel.haystack(fold);
+				return { text: pageModel, map: pageHay.map };
+			};
+			const ensureNext = async () => {
+				if (!nextModel) {
+					nextModel = await this.loadText(nextPage);
+					if (this.cancelled.has(id)) throw new Error("cancelled");
+				}
+				if (!nextHay) nextHay = nextModel.haystack(fold);
+				return { text: nextModel, map: nextHay.map };
+			};
+			const toHit = async (m: RawMatch, allowNext: boolean): Promise<SearchHit | null> => {
 				if (!pageLen) return null;
-				const from = hay.map[m.start]!;
-				const to = hay.map[Math.min(m.end, pageLen) - 1]! + 1;
+				const { text, map } = await ensurePage();
+				const endIdx = Math.min(m.end, pageLen) - 1;
+				if (m.start >= map.length || endIdx < 0 || endIdx >= map.length) return null;
+				const from = map[m.start]!;
+				const to = map[endIdx]! + 1;
 				const parts: SearchHit["parts"] = [{ page, index: from, length: to - from, rects: text.rects(from, to) }];
 				const s0 = Math.max(0, from - 40);
 				const before = text.text(s0, from);
 				let snippet = before + text.text(from, Math.min(text.length, to + 40));
 				let matchEnd = before.length + text.text(from, to).length;
 				const tail = m.end - pageLen - sep;
-				if (next && tail > 0) {
+				if (allowNext && nextPage >= 0 && tail > 0) {
+					const next = await ensureNext();
+					if (tail > next.map.length) return null;
 					const nFrom = next.map[0]!;
 					const nTo = next.map[tail - 1]! + 1;
 					parts.push({ page: nextPage, index: nFrom, length: nTo - nFrom, rects: next.text.rects(nFrom, nTo) });
@@ -2212,30 +2296,39 @@ export class ViewerCore {
 					parts,
 				};
 			};
+			let local: { exact: RawMatch[]; fuzzy: RawMatch[] } | null = null;
 			if (nextPage >= 0 && q.length > 1) {
+				let nextStr = cachedFolded(nextPage);
 				// Emit accumulated + complete page-local matches before awaiting an unloaded next page so earlier/cross-page/trailing hits aren't delayed behind slow range/scan loads.
-				if (onProgress && !this.texts.has(nextPage)) {
+				if (onProgress && nextStr === null) {
 					const pExact: SearchHit[] = [];
 					const pFuzzy: SearchHit[] = [];
 					let pExactCount = 0;
 					let pFuzzyCount = 0;
-					if (hay.text.length > 0) {
-						const local = matchPage(hay.text, hay.text.length, q, maxDistance, distance);
+					if (pageLen > 0) {
+						local = matchPage(pageStr, pageLen, q, maxDistance, distance);
 						let lastS = "";
 						for (const m of local.exact) {
-							const hit = toHit(m);
+							if (exactCount + pExactCount > limit) {
+								pExactCount++;
+								continue;
+							}
+							const hit = await toHit(m, false);
 							if (!hit) continue;
 							const sp = `${hit.index}:${hit.length}`;
 							if (sp === lastS) continue;
 							lastS = sp;
 							pExactCount++;
-							if (pExact.length < limit) pExact.push(hit);
+							if (exact.length + pExact.length < limit) pExact.push(hit);
 						}
 						for (const m of local.fuzzy) {
-							pFuzzyCount++;
-							if (pFuzzy.length < limit || m.score > (pFuzzy[limit - 1]?.score ?? Infinity)) {
-								const hit = toHit(m);
-								if (hit) insertRanked(pFuzzy, hit, limit);
+							if (pFuzzy.length < limit || m.score > (pFuzzy[limit - 1]?.score ?? Infinity) || exactCount + pExactCount + fuzzyCount + pFuzzyCount <= limit) {
+								const hit = await toHit(m, false);
+								if (!hit) continue;
+								pFuzzyCount++;
+								if (limit > 0) insertRanked(pFuzzy, hit, limit);
+							} else {
+								pFuzzyCount++;
 							}
 						}
 					}
@@ -2259,16 +2352,26 @@ export class ViewerCore {
 						});
 					}
 				}
-				const nt = await this.loadText(nextPage);
-				const nh = nt.haystack(fold);
-				sep = hay.text.endsWith(" ") || !hay.text ? 0 : 1;
-				combined = hay.text + (sep ? " " : "") + nh.text.slice(0, q.length * 2);
-				next = { text: nt, map: nh.map };
+				if (nextStr === null) {
+					nextModel = await this.loadText(nextPage);
+					if (this.cancelled.has(id)) throw new Error("cancelled");
+					nextHay = nextModel.haystack(fold);
+					nextStr = nextHay.text;
+					this.cacheSearchText(foldKey, nextPage, nextStr);
+				}
+				sep = pageStr.endsWith(" ") || !pageStr ? 0 : 1;
+				combined = pageStr + (sep ? " " : "") + nextStr.slice(0, q.length * 2);
 			}
-			const found = matchPage(combined, hay.text.length, q, maxDistance, distance);
+			const found = local
+				? extendMatchPage(local, combined, pageLen, q, maxDistance, distance)
+				: matchPage(combined, pageLen, q, maxDistance, distance);
 			let lastSpan = "";
 			for (const m of found.exact) {
-				const hit = toHit(m);
+				if (exactCount > limit) {
+					exactCount++;
+					continue;
+				}
+				const hit = await toHit(m, true);
 				if (!hit) continue;
 				// "f" inside one "ﬀ" glyph: one highlight, not two.
 				const span = `${hit.index}:${hit.length}`;
@@ -2278,10 +2381,13 @@ export class ViewerCore {
 				if (exact.length < limit) exact.push(hit);
 			}
 			for (const m of found.fuzzy) {
-				fuzzyCount++;
-				if (fuzzyHits.length < limit || m.score > (fuzzyHits[limit - 1]?.score ?? Infinity)) {
-					const hit = toHit(m);
-					if (hit) insertRanked(fuzzyHits, hit, limit);
+				if (fuzzyHits.length < limit || m.score > (fuzzyHits[limit - 1]?.score ?? Infinity) || exactCount + fuzzyCount <= limit) {
+					const hit = await toHit(m, true);
+					if (!hit) continue;
+					fuzzyCount++;
+					if (limit > 0) insertRanked(fuzzyHits, hit, limit);
+				} else {
+					fuzzyCount++;
 				}
 			}
 			searched = i + 1;
@@ -2293,7 +2399,7 @@ export class ViewerCore {
 			const now = performance.now();
 			const totalHits = exactCount + fuzzyCount;
 			const hasNewHits = totalHits > sentTotal;
-			const nextUnloaded = i + 1 < pages.length && !this.texts.has(pages[i + 1]!);
+			const nextUnloaded = i + 1 < pages.length && cachedFolded(pages[i + 1]!) === null;
 			if (onProgress && ((hasNewHits && (sentTotal === 0 || nextUnloaded)) || now - lastProgress >= 60)) {
 				lastProgress = now;
 				sentTotal = totalHits;
@@ -2302,6 +2408,7 @@ export class ViewerCore {
 			// Yield frequently while animating so 120Hz scroll/zoom never drops frames during search.
 			if (now - slice > (this.animating ? 3 : 8)) {
 				await new Promise((r) => setTimeout(r, 0));
+				if (this.cancelled.has(id)) throw new Error("cancelled");
 				slice = performance.now();
 			}
 		}
@@ -2757,6 +2864,7 @@ export class ViewerCore {
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.
 				if (res.t === "error") {
+					this.dropSearchText(page);
 					this.storeText(page, new PageText(new Uint32Array(0), new Float32Array(0)));
 					for (const fn of this.textWaiters.get(page) ?? []) fn();
 					this.textWaiters.delete(page);

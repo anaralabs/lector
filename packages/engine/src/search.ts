@@ -166,28 +166,35 @@ export function foldQuery(query: string, options: Pick<SearchOptions, "matchDiac
 /** Edit distance of `query` against text at `offset` (same length), giving up past `max`. Two reused rows, band only. */
 export function boundedDistance(query: string, max: number) {
 	const length = query.length;
-	let previous = new Float64Array(length + 1);
-	let current = new Float64Array(length + 1);
+	const qCodes = new Uint16Array(length);
+	for (let i = 0; i < length; i++) qCodes[i] = query.charCodeAt(i);
+	let previous = new Int32Array(length + 1);
+	let current = new Int32Array(length + 1);
 	const exceeded = max + 1;
 	return (text: string, offset: number): number => {
 		const size = Math.min(length, text.length - offset);
 		if (length - size > max) return exceeded;
 		for (let j = 0; j <= length; j++) previous[j] = j;
 		for (let i = 1; i <= size; i++) {
-			const start = Math.max(1, i - max);
-			const end = Math.min(length, i + max);
+			const start = i > max ? i - max : 1;
+			const end = i + max < length ? i + max : length;
 			current[0] = i;
 			if (start > 1) current[start - 1] = exceeded;
 			let minimum = exceeded;
 			const code = text.charCodeAt(offset + i - 1);
 			for (let j = start; j <= end; j++) {
-				const value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (query.charCodeAt(j - 1) === code ? 0 : 1));
+				const del = previous[j]! + 1;
+				const ins = current[j - 1]! + 1;
+				const sub = previous[j - 1]! + (qCodes[j - 1] === code ? 0 : 1);
+				const value = del < ins ? (del < sub ? del : sub) : ins < sub ? ins : sub;
 				current[j] = value;
-				minimum = Math.min(minimum, value);
+				if (value < minimum) minimum = value;
 			}
 			if (end < length) current[end + 1] = exceeded;
 			if (minimum > max) return exceeded;
-			[previous, current] = [current, previous];
+			const tmp = previous;
+			previous = current;
+			current = tmp;
 		}
 		return previous[length]!;
 	};
@@ -198,6 +205,98 @@ export interface RawMatch {
 	start: number;
 	end: number;
 	score: number;
+}
+
+/**
+ * Exact pigeonhole prefilter: any window with Levenshtein distance <= k from
+ * `query` must contain at least one of k+1 disjoint pieces verbatim within ±k
+ * of its query offset. Returns sorted, disjoint [lo, hi] candidate start ranges
+ * in [0, pageEnd - 1], or null to fall back to a full scan (when pieces are
+ * < 2 chars or candidates already cover >= half the page).
+ */
+function fuzzyCandidateRanges(text: string, pageEnd: number, query: string, maxDistance: number): [number, number][] | null {
+	const len = query.length;
+	const parts = maxDistance + 1;
+	if (len < parts * 2 || pageEnd <= len * 2) return null;
+	const pairs: [number, number][] = [];
+	const halfPage = pageEnd >>> 1;
+	for (let p = 0; p < parts; p++) {
+		const s = Math.floor((p * len) / parts);
+		const e = Math.floor(((p + 1) * len) / parts);
+		const plen = e - s;
+		const piece = query.slice(s, e);
+		const maxShift = Math.min(len - plen, s + maxDistance);
+		const minShift = Math.max(0, s - maxDistance);
+		const maxPos = Math.min(text.length - plen, pageEnd - 1 + maxShift);
+		const pieceStart = pairs.length;
+		let covered = 0;
+		for (let pos = text.indexOf(piece); pos !== -1 && pos <= maxPos; pos = text.indexOf(piece, pos + 1)) {
+			const lo = pos > maxShift ? pos - maxShift : 0;
+			const rawHi = pos - minShift;
+			const hi = rawHi < pageEnd ? rawHi : pageEnd - 1;
+			if (lo > hi) continue;
+			if (pairs.length > pieceStart && lo <= pairs[pairs.length - 1]![1] + 1) {
+				const prev = pairs[pairs.length - 1]!;
+				if (hi > prev[1]) {
+					covered += hi - prev[1];
+					prev[1] = hi;
+				}
+			} else {
+				pairs.push([lo, hi]);
+				covered += hi - lo + 1;
+			}
+			if (covered >= halfPage) return null;
+		}
+	}
+	if (pairs.length <= 1) return pairs;
+	pairs.sort((a, b) => a[0] - b[0]);
+	let write = 0;
+	for (let i = 1; i < pairs.length; i++) {
+		const cur = pairs[i]!;
+		const prev = pairs[write]!;
+		if (cur[0] <= prev[1] + 1) {
+			if (cur[1] > prev[1]) prev[1] = cur[1];
+		} else {
+			pairs[++write] = cur;
+		}
+	}
+	pairs.length = write + 1;
+	return pairs;
+}
+
+function scanFuzzyRange(
+	text: string,
+	from: number,
+	toInclusive: number,
+	query: string,
+	maxDistance: number,
+	distance: ReturnType<typeof boundedDistance>,
+	starts: number[],
+	startCursor: number,
+	fuzzy: RawMatch[],
+): { index: number; cursor: number } {
+	let index = from;
+	let k = startCursor;
+	const qLen = query.length;
+	while (index <= toInclusive) {
+		while (k < starts.length && starts[k]! + qLen <= index) k++;
+		const s = starts[k];
+		if (s !== undefined && index >= s) {
+			index = s + qLen;
+			continue;
+		}
+		// A window starting on a space only shifts a word match: skip it.
+		if (text.charCodeAt(index) === 0x20) {
+			index++;
+			continue;
+		}
+		const edits = distance(text, index);
+		if (edits > 0 && edits <= maxDistance) {
+			fuzzy.push({ start: index, end: Math.min(text.length, index + qLen), score: 1 - edits / qLen });
+			index += qLen;
+		} else index++;
+	}
+	return { index, cursor: k };
 }
 
 /**
@@ -213,27 +312,54 @@ export function matchPage(text: string, pageEnd: number, query: string, maxDista
 		exact.push({ start: at, end: at + query.length, score: 1 });
 		starts.push(at);
 	}
-	if (!distance || maxDistance <= 0) return { exact, fuzzy };
-	let index = 0;
-	let k = 0;
-	while (index < pageEnd) {
-		while (k < starts.length && starts[k]! + query.length <= index) k++;
-		const s = starts[k];
-		if (s !== undefined && index >= s) {
-			index = s + query.length;
-			continue;
+	if (!distance || maxDistance <= 0 || pageEnd <= 0) return { exact, fuzzy };
+	const ranges = fuzzyCandidateRanges(text, pageEnd, query, maxDistance);
+	if (ranges) {
+		let index = 0;
+		let k = 0;
+		for (let r = 0; r < ranges.length; r++) {
+			const [lo, hi] = ranges[r]!;
+			if (index < lo) index = lo;
+			if (index > hi) continue;
+			const next = scanFuzzyRange(text, index, hi, query, maxDistance, distance, starts, k, fuzzy);
+			index = next.index;
+			k = next.cursor;
 		}
-		// A window starting on a space only shifts a word match: skip it.
-		if (text.charCodeAt(index) === 0x20) {
-			index++;
-			continue;
-		}
-		const edits = distance(text, index);
-		if (edits > 0 && edits <= maxDistance) {
-			fuzzy.push({ start: index, end: Math.min(text.length, index + query.length), score: 1 - edits / query.length });
-			index += query.length;
-		} else index++;
+		return { exact, fuzzy };
 	}
+	scanFuzzyRange(text, 0, pageEnd - 1, query, maxDistance, distance, starts, 0, fuzzy);
+	return { exact, fuzzy };
+}
+
+/**
+ * Extends page-local matches (`local = matchPage(pageText, pageEnd, ...)`) once
+ * the next page's head has been appended into `combined`. Only the <= query.length - 1
+ * character tail at the page boundary can differ, avoiding a second full-page scan.
+ */
+export function extendMatchPage(
+	local: { exact: RawMatch[]; fuzzy: RawMatch[] },
+	combined: string,
+	pageEnd: number,
+	query: string,
+	maxDistance: number,
+	distance: ReturnType<typeof boundedDistance> | null,
+) {
+	const qLen = query.length;
+	if (pageEnd < qLen) return matchPage(combined, pageEnd, query, maxDistance, distance);
+	const safeEnd = pageEnd - qLen;
+	const exact = local.exact.slice();
+	const lastExactEnd = exact.length > 0 ? exact[exact.length - 1]!.end : 0;
+	const tailStarts: number[] = [];
+	for (let at = combined.indexOf(query, Math.max(safeEnd + 1, lastExactEnd)); at !== -1 && at < pageEnd; at = combined.indexOf(query, at + qLen)) {
+		exact.push({ start: at, end: at + qLen, score: 1 });
+		tailStarts.push(at);
+	}
+	if (!distance || maxDistance <= 0) return { exact, fuzzy: [] as RawMatch[] };
+	const fuzzy: RawMatch[] = [];
+	for (const m of local.fuzzy) if (m.start <= safeEnd) fuzzy.push(m);
+	const lastFuzzyEnd = fuzzy.length > 0 ? fuzzy[fuzzy.length - 1]!.start + qLen : 0;
+	const resume = Math.max(safeEnd + 1, lastExactEnd, lastFuzzyEnd);
+	if (resume < pageEnd) scanFuzzyRange(combined, resume, pageEnd - 1, query, maxDistance, distance, tailStarts, 0, fuzzy);
 	return { exact, fuzzy };
 }
 
