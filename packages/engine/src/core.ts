@@ -611,6 +611,7 @@ export class ViewerCore {
 	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
 	private recycleTimer: ReturnType<typeof setTimeout> | null = null;
 	private static readonly WASM_RECYCLE_BYTES = 256 * 1024 * 1024;
+	private static readonly WASM_WORKER_FLOOR_BYTES = 96 * 1024 * 1024;
 	private motion!: MotionPolicy;
 	private minDrawnDpr = Infinity;
 	private settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -802,7 +803,8 @@ export class ViewerCore {
 			this.recycleTimer = null;
 			if (this.disposed || this.pool.pending > 0 || this.animating) return;
 			const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
-			this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, false);
+			const recycled = this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, false, ViewerCore.WASM_WORKER_FLOOR_BYTES);
+			if (recycled && this.pool.wasmHeapBytes > ViewerCore.WASM_RECYCLE_BYTES) this.scheduleRecycle();
 		}, 10_000);
 	}
 
@@ -818,7 +820,9 @@ export class ViewerCore {
 		this.searchTexts.clear();
 		this.searchTextBytes = 0;
 		this.pool.trim();
-		this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, true);
+		while (this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, true, ViewerCore.WASM_WORKER_FLOOR_BYTES)) {
+			// Recycle every eligible idle bloated worker when the tab is hidden.
+		}
 	}
 
 	/** The fresh raster worker's port for a `raster-worker` restart. */
@@ -2867,18 +2871,20 @@ export class ViewerCore {
 			this.texts.set(page, hit);
 			return;
 		}
-		// Only visible/near pages (priority < 100) need dark-mode photo boxes; document-wide search (priority >= 500) must never decode offscreen scan bitmaps.
+		// Only visible/near pages (priority < 100) need dark-mode photo boxes or stay cached in worker page LRU;
+		// document-wide search (priority >= 500) must never decode offscreen scan bitmaps or bloat worker WASM heaps.
 		const wantImages = this.opts.dark && priority < 100 && !this.imagesLoaded.has(page);
+		const ephemeral = priority >= 100;
 		const queued = this.textPending.get(page);
 		if (queued !== undefined && queued <= priority) return;
 		this.textPending.set(page, priority);
 		if (queued !== undefined) {
 			// already requested: only raise its priority (a press is waiting on it)
-			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, () => {});
+			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, () => {});
 			this.pool.pump();
 			return;
 		}
-		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages }, (res) => {
+		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, (res) => {
 			this.textPending.delete(page);
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.

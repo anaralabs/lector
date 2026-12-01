@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FromRaster, ToRaster } from "../src/protocol.ts";
-import { budgetedWorkerCount, OOM_REDUCE, PAGE_CACHE, PAGE_PDFIUM_BUDGET, pageCacheLimit, RasterPool, rasterWorkerCount, WASM_CACHE_HARD_BYTES, WASM_CACHE_SOFT_BYTES, WORKER_RESTARTS } from "../src/raster-pool.ts";
+import { budgetedWorkerCount, HEAVY_PAGE_WASM_DELTA, OOM_REDUCE, PAGE_CACHE, PAGE_PDFIUM_BUDGET, pageCacheLimit, RasterPool, rasterWorkerCount, WASM_CACHE_HARD_BYTES, WASM_CACHE_LOW_BYTES, WASM_CACHE_SOFT_BYTES, WORKER_RESTARTS } from "../src/raster-pool.ts";
 
 class FakePort {
 	sent: ToRaster[] = [];
@@ -727,13 +727,15 @@ test("recycleBloated preserves form/save order and never duplicates or drops mix
 
 test("pageCacheLimit shrinks open-page cache under high WASM linear memory pressure and page -1 jobs never evict loaded pages", () => {
 	assert.equal(pageCacheLimit(0), PAGE_CACHE);
-	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES - 1), PAGE_CACHE);
-	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES), 4);
-	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES - 1), 4);
-	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES), 2);
-	assert.equal(pageCacheLimit(512 * 1024 * 1024), 2);
+	assert.equal(pageCacheLimit(WASM_CACHE_LOW_BYTES - 1), PAGE_CACHE);
+	assert.equal(pageCacheLimit(WASM_CACHE_LOW_BYTES), 3);
+	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES - 1), 3);
+	assert.equal(pageCacheLimit(WASM_CACHE_SOFT_BYTES), 2);
+	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES - 1), 2);
+	assert.equal(pageCacheLimit(WASM_CACHE_HARD_BYTES), 1);
+	assert.equal(pageCacheLimit(512 * 1024 * 1024), 1);
 
-	// Real RasterPool check: high-WASM lane trims its mirrored page list to 2 and non-page jobs (page: -1)
+	// Real RasterPool check: soft-WASM lane trims its mirrored page list to 2 and non-page jobs (page: -1)
 	// must NOT pollute or evict a warm loaded page from lane.pages.
 	// Warm pages 0 & 1 on lane 1 (while lane 0 is busy) so equal-cost cold ties pick lane 0 and lane 1 only wins if page 0 stays warm!
 	const { pool, ports, tile } = setup(2);
@@ -741,11 +743,11 @@ test("pageCacheLimit shrinks open-page cache under high WASM linear memory press
 	tile("p0", 0, 1);
 	pool.pump();
 	const j0 = ports[1]!.busy!;
-	ports[1]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	ports[1]!.reply({ t: "tile", id: j0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_SOFT_BYTES, wasmBytes: WASM_CACHE_SOFT_BYTES, cacheBytes: 0 });
 	tile("p1", 1, 1);
 	pool.pump();
 	const j1 = ports[1]!.busy!;
-	ports[1]!.reply({ t: "tile", id: j1.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	ports[1]!.reply({ t: "tile", id: j1.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: WASM_CACHE_SOFT_BYTES, wasmBytes: WASM_CACHE_SOFT_BYTES, cacheBytes: 0 });
 	// Dispatch two non-page jobs (outline / sizes with page: -1) to lane 1.
 	pool.request("outline", 0, { t: "outline", page: -1 }, () => {});
 	pool.pump();
@@ -754,7 +756,7 @@ test("pageCacheLimit shrinks open-page cache under high WASM linear memory press
 	pool.request("sizes:1", 0, { t: "sizes", page: -1, pages: [2, 3] }, () => {});
 	pool.pump();
 	const js = ports[1]!.sent.at(-1) as Extract<ToRaster, { t: "sizes" }>;
-	ports[1]!.reply({ t: "sizes", id: js.id, sizes: [[2, 600, 800]], heap: WASM_CACHE_HARD_BYTES, wasmBytes: WASM_CACHE_HARD_BYTES, cacheBytes: 0 });
+	ports[1]!.reply({ t: "sizes", id: js.id, sizes: [[2, 600, 800]], heap: WASM_CACHE_SOFT_BYTES, wasmBytes: WASM_CACHE_SOFT_BYTES, cacheBytes: 0 });
 	// Finish lane 0 so both lanes are idle, enable remote affinity, and verify page 0 is STILL warm on lane 1!
 	const j9 = ports[0]!.busy!;
 	ports[0]!.reply({ t: "tile", id: j9.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 0, wasmBytes: 0, cacheBytes: 0 });
@@ -791,4 +793,126 @@ test("remote affinity keeps cold unseen page on a single lane even past REMOTE_P
 	finish(ports[0]!, 5000);
 	pool.pump();
 	assert.equal(ports[0]!.busy?.page, 5);
+});
+
+test("heavy page affinity keeps zoomed tiles on the warm worker, ephemeral text does not evict warm pages, and recycleBloated enforces total budget with per-worker floor", () => {
+	// 1. Heavy page (WASM growth >= HEAVY_PAGE_WASM_DELTA) keeps zoomed tiles on lane 0 instead of duplicating across 4 workers.
+	const { pool, ports, tile } = setup(4);
+	tile("p3-base", 3, 10, 1);
+	pool.pump();
+	const base = ports[0]!.busy!;
+	ports[0]!.reply({
+		t: "tile",
+		id: base.id,
+		buf: new ArrayBuffer(0),
+		w: 64,
+		h: 64,
+		ms: 120,
+		heap: 140 * 1024 * 1024,
+		wasmBytes: 140 * 1024 * 1024,
+		cacheBytes: 0,
+	});
+	// Queue 4 zoomed sharp tiles for heavy page 3: lane 0 takes the first, lanes 1-3 must stay idle instead of replicating the 140MB heap!
+	for (let i = 0; i < 4; i++) tile(`p3-z${i}`, 3, 10 + i, 0.25);
+	pool.pump();
+	assert.equal(ports[0]!.busy?.page, 3);
+	assert.equal(ports[1]!.busy, undefined, "cold lane 1 must not replicate heavy page 3");
+	assert.equal(ports[2]!.busy, undefined, "cold lane 2 must not replicate heavy page 3");
+	assert.equal(ports[3]!.busy, undefined, "cold lane 3 must not replicate heavy page 3");
+
+	// 2. Ephemeral offscreen text jobs do not evict warm pages from lane.pages even at pageCacheLimit=1.
+	const { pool: epPool, ports: epPorts, tile: epTile } = setup(2);
+	epTile("p9", 9, 0);
+	epTile("p0", 0, 1);
+	epPool.pump();
+	const ej0 = epPorts[1]!.busy!;
+	epPorts[1]!.reply({
+		t: "tile",
+		id: ej0.id,
+		buf: new ArrayBuffer(0),
+		w: 64,
+		h: 64,
+		ms: 10,
+		heap: WASM_CACHE_HARD_BYTES,
+		wasmBytes: WASM_CACHE_HARD_BYTES,
+		cacheBytes: 0,
+	});
+	// Send ephemeral offscreen text for page 42 to lane 1 (lane 0 is still busy with page 9).
+	epPool.request("text:42", 500, { t: "text", page: 42, images: false, ephemeral: true }, () => {});
+	epPool.pump();
+	const et = epPorts[1]!.busy!;
+	assert.equal(et.t, "text");
+	assert.equal(et.ephemeral, true);
+	epPorts[1]!.reply({
+		t: "text",
+		id: et.id,
+		page: 42,
+		codes: new Uint32Array(0),
+		boxes: new Float32Array(0),
+		links: [],
+		images: new Float32Array(0),
+		scans: 0,
+		size: { w: 612, h: 792 },
+		widgets: [],
+		ms: 2,
+		heap: WASM_CACHE_HARD_BYTES,
+		wasmBytes: WASM_CACHE_HARD_BYTES,
+		cacheBytes: 0,
+	});
+	// Release lane 0, enable affinity, and verify page 0 is STILL warm on lane 1 (ephemeral text didn't evict it).
+	const ej9 = epPorts[0]!.busy!;
+	epPorts[0]!.reply({ t: "tile", id: ej9.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 0, wasmBytes: 0, cacheBytes: 0 });
+	epPool.affinity = true;
+	const before1 = epPorts[1]!.sent.length;
+	epTile("p0-check", 0, 1);
+	epPool.pump();
+	assert.equal(epPorts[1]!.sent.length, before1 + 1, "ephemeral text job must not evict warm page 0 from lane 1");
+
+	// 3. recycleBloated enforces total pool threshold (256 MiB) using perWorkerFloorBytes (96 MiB):
+	// 4 workers at 150 MiB each (600 MiB total, each < 256 MiB) must recycle the most bloated non-visible worker!
+	const { pool: recPool, ports: recPorts, restarts } = trapSetup(4);
+	for (let i = 0; i < 4; i++) {
+		recPool.request(`r${i}`, 10, { t: "tile", page: i + 10, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {});
+	}
+	recPool.pump();
+	const heaps = [140, 180, 150, 130].map((mb) => mb * 1024 * 1024);
+	for (let i = 0; i < 4; i++) {
+		const j = recPorts[i]!.busy!;
+		recPorts[i]!.reply({ t: "tile", id: j.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: heaps[i]!, wasmBytes: heaps[i]!, cacheBytes: 0 });
+	}
+	assert.ok(HEAVY_PAGE_WASM_DELTA === 16 * 1024 * 1024);
+	const didRecycle = recPool.recycleBloated(256 * 1024 * 1024, new Set([10]), false, 96 * 1024 * 1024);
+	assert.equal(didRecycle, true, "pool at 600 MiB total (>256 MiB) with workers >96 MiB must recycle a bloated worker");
+	assert.deepEqual(restarts, [{ index: 1, lowMemory: false }], "must pick most bloated non-visible lane (lane 1 at 180 MiB)");
+
+	// 4. Baseline WASM boot heap (~18 MiB) reported in `opened` must NOT false-fire heavyPages on normal first tiles,
+	// whereas a real +16 MiB growth (18 -> 36 MiB) marks the page heavy and keeps ephemeral text + Range zoomed tiles on lane 0.
+	const bootPorts = Array.from({ length: 4 }, () => new FakePort());
+	const bootPool = new RasterPool(bootPorts as unknown as MessagePort[]);
+	const baseWasm = 18 * 1024 * 1024;
+	for (const p of bootPorts) {
+		p.reply({ t: "opened", pageCount: 20, sizes: [[0, 612, 792]], info: { pageCount: 20, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	}
+	bootPool.request("p0-base", 10, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {}, 1);
+	bootPool.pump();
+	const b0 = bootPorts[0]!.busy!;
+	bootPorts[0]!.reply({ t: "tile", id: b0.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 8, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	for (let i = 0; i < 4; i++) bootPool.request(`p0-z${i}`, 10 + i, { t: "tile", page: 0, scale: 2, x: i * 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	bootPool.pump();
+	assert.equal(bootPorts.filter((p) => p.busy?.page === 0).length, 4, "normal 18 MiB baseline tile must NOT mark page 0 heavy; zoomed tiles spread across all 4 workers");
+	for (const p of bootPorts) {
+		const j = p.busy!;
+		p.reply({ t: "tile", id: j.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 4, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	}
+	// Real +18 MiB growth on page 1 (18 -> 36 MiB) marks page 1 heavy; ephemeral text must NOT steal onto cold lane 1 while lane 0 is busy!
+	const lane1Before = bootPorts[1]!.sent.length;
+	bootPool.request("p1-base", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 64, h: 64 }, () => {}, 1);
+	bootPool.pump();
+	const b1 = bootPorts[0]!.busy!;
+	bootPorts[0]!.reply({ t: "tile", id: b1.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 20, heap: 36 * 1024 * 1024, wasmBytes: 36 * 1024 * 1024, cacheBytes: 0 });
+	bootPool.request("p1-z0", 10, { t: "tile", page: 1, scale: 2, x: 0, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	bootPool.request("text:1", 500, { t: "text", page: 1, images: false, ephemeral: true }, () => {}, 0);
+	bootPool.pump();
+	assert.equal(bootPorts[0]!.busy?.page, 1);
+	assert.equal(bootPorts[1]!.sent.length, lane1Before, "ephemeral text for heavy page 1 must not steal onto cold lane 1");
 });
