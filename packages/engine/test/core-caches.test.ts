@@ -844,3 +844,174 @@ test("remote mode edge cases: pre-paint remote:false resumes backgroundSizes aft
 		(globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = origOffscreen;
 	}
 });
+
+test("exact search stops locally before loading nextPage and remote search paces prefetch to AHEAD=2", async () => {
+	// 1. Exact search where page 0 is cached with >limit hits must NOT request page 1 (nextPage) or prefetch pages 1..5.
+	{
+		const { port, core, ask } = makeCore(10);
+		const textPages: number[] = [];
+		const makeText = (s: string) => ({
+			codes: Uint32Array.from([...s].map((c) => c.codePointAt(0)!)),
+			boxes: Float32Array.from({ length: s.length * 4 }, (_, idx) => (idx % 4) * 5),
+		});
+		// Seed page 0 text directly into core cache via an initial page-text request.
+		const drain = async <T>(p: Promise<T>): Promise<T> => {
+			let done = false;
+			void p.finally(() => {
+				done = true;
+			});
+			while (!done) {
+				while (port.sent.length) {
+					const m = port.sent.shift()!;
+					if (m.t === "text") {
+						textPages.push(m.page);
+						const s = m.page === 0 ? "the cat and the dog and the fox and the owl" : "other page";
+						const { codes, boxes } = makeText(s);
+						port.reply({ t: "text", id: m.id, page: m.page, codes, boxes, links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					}
+				}
+				await new Promise((r) => setTimeout(r, 0));
+			}
+			return p;
+		};
+		try {
+			await drain(ask(1, { type: "page-text", page: 0 }));
+			assert.deepEqual(textPages, [0]);
+			textPages.length = 0;
+
+			// Limit=2 with 4 exact hits on cached page 0 -> must return 2 hits, hasMoreResults=true, and request 0 additional pages!
+			const res = (await drain(ask(2, { type: "search-results", query: "the", limit: 2, threshold: 1 }))) as {
+				exactMatches: unknown[];
+				hasMoreResults: boolean;
+				pagesSearched: number;
+			};
+			assert.equal(res.exactMatches.length, 2);
+			assert.equal(res.hasMoreResults, true);
+			assert.equal(res.pagesSearched, 10);
+			assert.deepEqual(textPages, [], "exact search saturated on cached page 0 must not request page 1 or prefetch ahead");
+		} finally {
+			core.dispose();
+		}
+	}
+
+	// 2. Remote Range mode paces search text prefetch to AHEAD=2 (instead of 6) across a multi-worker pool,
+	// and fetchingWhole pauses uncached Range text fetches until remote:false (or fallback) arrives.
+	{
+		const canvas = fake2dCanvas();
+		const ports = [new FakePort(), new FakePort(), new FakePort(), new FakePort()];
+		const responses = new Map<number, (v: unknown) => void>();
+		const core = new ViewerCore(
+			canvas as unknown as HTMLCanvasElement,
+			ports as unknown as MessagePort[],
+			(ev) => {
+				if (ev.type === "response") {
+					responses.get(ev.id)?.(ev.result);
+					responses.delete(ev.id);
+				}
+			},
+			() => {},
+			{ compositor: "canvas2d" },
+		);
+		for (const p of ports) {
+			p.reply({
+				t: "opened",
+				pageCount: 10,
+				sizes: Array.from({ length: 10 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 10, encrypted: false, hasForm: false },
+			});
+		}
+		const askMulti = (id: number, request: Parameters<ViewerCore["command"]>[0] extends never ? never : Extract<Parameters<ViewerCore["command"]>[0], { type: "request" }>["request"]) =>
+			new Promise((resolve) => {
+				responses.set(id, resolve);
+				core.command({ type: "request", id, request });
+			});
+		core.command({ type: "remote", on: true });
+		try {
+			const searchP = askMulti(10, { type: "search-results", query: "missing", limit: 5, threshold: 1 });
+			await new Promise((r) => setTimeout(r, 0));
+			const pendingRemote = [...(core as unknown as { textPending: Map<number, number> }).textPending.keys()].sort((a, b) => a - b);
+			assert.deepEqual(pendingRemote, [0, 1], `remote search must cap prefetch at AHEAD=2, got ${JSON.stringify(pendingRemote)}`);
+
+			// Release remote mode (simulating full Blob arrival): next page expands prefetch back to AHEAD=6.
+			core.command({ type: "remote", on: false });
+			for (const p of ports) {
+				while (p.sent.length) {
+					const m = p.sent.shift()!;
+					if (m.t === "text" && m.page === 0) {
+						p.reply({ t: "text", id: m.id, page: 0, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					} else if (m.t === "text" && m.page === 1) {
+						p.reply({ t: "text", id: m.id, page: 1, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					}
+				}
+			}
+			await new Promise((r) => setTimeout(r, 10));
+			const pendingAfterLocal = (core as unknown as { textPending: Map<number, number> }).textPending;
+			assert.ok(pendingAfterLocal.size >= 5, `local mode must restore parallel AHEAD=6 prefetch, got ${pendingAfterLocal.size} pending`);
+
+			core.command({ type: "cancel", id: 10 });
+			while (ports.some((p) => p.sent.length > 0)) {
+				for (const p of ports) {
+					while (p.sent.length) {
+						const m = p.sent.shift()!;
+						if (m.t === "text") p.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					}
+				}
+			}
+			await searchP.catch(() => {});
+
+			// 3. When fetchingWhole is active in remote mode, uncached offscreen pages wait without firing Range text fetches,
+			// then resume immediately when fetchingWhole:false arrives.
+			core.command({ type: "remote", on: true, fetchingWhole: true });
+			for (const p of ports) p.sent.length = 0;
+			const waitP = askMulti(11, { type: "search-results", query: "missing", limit: 5, threshold: 1, pages: [8, 9] });
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(ports.reduce((s, p) => s + p.sent.filter((m) => m.t === "text").length, 0), 0, "fetchingWhole must pause uncached offscreen Range text fetches");
+			// Simulate download failure fallback -> fetchingWhole: false wakes search cleanly.
+			core.command({ type: "remote", on: true, fetchingWhole: false });
+			await new Promise((r) => setTimeout(r, 10));
+			assert.ok(ports.reduce((s, p) => s + p.sent.filter((m) => m.t === "text").length, 0) >= 1, "fetchingWhole:false fallback must resume Range search");
+			core.command({ type: "cancel", id: 11 });
+			while (ports.some((p) => p.sent.length > 0)) {
+				for (const p of ports) {
+					while (p.sent.length) {
+						const m = p.sent.shift()!;
+						if (m.t === "text") p.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					}
+				}
+			}
+			await waitP.catch(() => {});
+		} finally {
+			core.dispose();
+		}
+	}
+
+	// 4. Uncached current page 0 under fetchingWhole:true loads page 0 immediately (no prefetch of page 1) and resolves on exact saturation.
+	{
+		const { port, core, ask } = makeCore(10);
+		// Position camera on page 0 directly without triggering tile jobs on FakePort.
+		const internal = core as unknown as { vw: number; vh: number; camReady: boolean };
+		internal.vw = 612;
+		internal.vh = 792;
+		internal.camReady = true;
+		core.command({ type: "remote", on: true, fetchingWhole: true });
+		try {
+			const p0Search = ask(12, { type: "search-results", query: "the", limit: 2, threshold: 1 }) as Promise<{ exactMatches: unknown[]; hasMoreResults: boolean }>;
+			await new Promise((r) => setTimeout(r, 0));
+			assert.equal((core as unknown as { textPending: Map<number, number> }).textPending.get(0), 500, "runSearch must initiate page-0 loadText(0) directly");
+			const p0Reqs = port.sent.filter((m) => m.t === "text").map((m) => m.page);
+			assert.deepEqual(p0Reqs, [0], `fetchingWhole must load only current page 0 without prefetching page 1, got ${JSON.stringify(p0Reqs)}`);
+			const s0 = "the cat and the dog and the fox";
+			const codes0 = Uint32Array.from([...s0].map((c) => c.codePointAt(0)!));
+			const boxes0 = Float32Array.from({ length: s0.length * 4 }, (_, idx) => (idx % 4) * 5);
+			const m0 = port.sent.shift()!;
+			assert.equal(m0.t, "text");
+			port.reply({ t: "text", id: m0.id, page: 0, codes: codes0, boxes: boxes0, links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+			const r0 = await p0Search;
+			assert.equal(r0.exactMatches.length, 2);
+			assert.equal(r0.hasMoreResults, true);
+			assert.equal(port.sent.filter((m) => m.t === "text").length, 0, "saturated page-0 search under fetchingWhole must not request page 1");
+		} finally {
+			core.dispose();
+		}
+	}
+});

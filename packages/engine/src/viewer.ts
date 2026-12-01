@@ -1456,9 +1456,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			lazyXrefTailStart = null;
 		});
 		let fullFetch: Promise<Blob> | null = null;
+		let fullFetchUrgent = false;
 		const arrived = (b: Blob) => {
 			if (blob) return blob;
 			blob = b;
+			fullFetchUrgent = false;
 			if (docSource?.kind === "url") docSource.seeds = undefined;
 			stream?.stop();
 			stream = null;
@@ -1473,21 +1475,25 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			command({ type: "remote", on: false });
 			return b;
 		};
-		const fetchAll = (): Promise<Blob> => {
+		const fetchAll = (urgent = false): Promise<Blob> => {
 			if (blob) return Promise.resolve(blob);
+			if (urgent) fullFetchUrgent = true;
 			if (fullFetch) return fullFetch;
 			// a racing download still running is the full fetch
 			if (stream && !stream.stopped) {
 				fullFetch = stream.whole.then((b) => {
 					fullFetch = null;
-					return b ? arrived(b) : fetchAll();
+					return b ? arrived(b) : fetchAll(fullFetchUrgent);
 				});
 				return fullFetch;
 			}
 			const url = (docSource as { url: string }).url;
-			// Low priority: it must not slow down range requests for what is on screen.
-			fullFetch = downloadPdf(url, { priority: "low", signal: network.signal } as RequestInit).then(arrived, (err) => {
+			// Low priority for passive background caching; normal priority when full-document search explicitly needs all pages.
+			const init = fullFetchUrgent ? { signal: network.signal } : ({ priority: "low", signal: network.signal } as RequestInit);
+			fullFetch = downloadPdf(url, init).then(arrived, (err) => {
 				fullFetch = null;
+				fullFetchUrgent = false;
+				if (!blob && !destroyed && !dead) command({ type: "remote", on: true, fetchingWhole: false });
 				throw err;
 			});
 			return fullFetch;
@@ -1867,12 +1873,19 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const switchWatchdog = visibleTimer(SWITCH_WATCHDOG_MS, handOverCanvas);
 		cleanups.push(() => switchWatchdog.stop());
 		let autoFetchTimer: ReturnType<typeof setTimeout> | null = null;
-		const triggerAutoFetch = () => {
+		const triggerAutoFetch = (urgent = false) => {
 			if (autoFetchTimer) {
 				clearTimeout(autoFetchTimer);
 				autoFetchTimer = null;
 			}
-			if (autoFetch && !blob && !destroyed) void fetchAll().catch(() => {});
+			if (autoFetch && !blob && !destroyed && !dead && docSource?.kind === "url") {
+				// For <= RACE_FILE_MAX PDFs during urgent multi-page search, let core pause competing per-page
+				// sync Range XHRs so the uncontested full download lands and swaps all workers to local Blob.
+				if (urgent && fileBytes > 0 && fileBytes <= RACE_FILE_MAX) {
+					command({ type: "remote", on: true, fetchingWhole: true });
+				}
+				void fetchAll(urgent).catch(() => {});
+			}
 		};
 		cleanups.push(() => {
 			if (autoFetchTimer) {
@@ -1944,7 +1957,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				flights.delete(e.id);
 			} else if (e.type === "painted") {
 				// Range loading: wait for page 1 to sharpen (or 1.5s max) before starting the background full download so it does not compete with sharp tiles.
-				if (autoFetch && !blob && !autoFetchTimer) autoFetchTimer = setTimeout(triggerAutoFetch, 1500);
+				if (autoFetch && !blob && !autoFetchTimer) autoFetchTimer = setTimeout(() => triggerAutoFetch(), 1500);
 				else if (!autoFetch && !loadTimings) stream?.stop();
 				if (!loadTimings && readyAt) {
 					const paintedAt = e.timing?.paintedAt ?? epochNow();
@@ -2325,6 +2338,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const aborted = () => new DOMException("Search aborted", "AbortError");
 		const runSearch = <T>(req: Request, signal: AbortSignal | undefined, onProgress?: (r: SearchResults) => void) => {
 			if (signal?.aborted) return Promise.reject(aborted());
+			// Multi-page non-empty search on a live opened range-loaded doc: start the full download
+			// immediately at normal priority instead of waiting on the 1.5s post-paint timer.
+			if (!dead && opened && layout.length > 1 && "query" in req && req.query.trim().length > 0 && (!("pages" in req) || !req.pages || req.pages.length > 1)) {
+				triggerAutoFetch(true);
+			}
 			let id = 0;
 			const abort = () => {
 				const p = pending.get(id);
