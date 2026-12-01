@@ -448,10 +448,17 @@ export class RasterPool {
 		let urgentWaiting = 0;
 		for (let j = 0; j < jobs.length && j < LOOKAHEAD; j++) {
 			const job = jobs[j]!;
+			// While range-loading a cold page (no tile has finished and shared its blocks yet), keep all jobs for
+			// that page on a single active lane so sibling workers never duplicate synchronous Range XHRs in parallel.
+			const coldRemoteOwner =
+				this.affinity && job.page >= 0 && !this.costs.has(job.page)
+					? pages.findIndex((p, idx) => free[idx] !== Infinity && p.has(job.page))
+					: -1;
 			let best = -1;
 			let bestAt = Infinity;
 			for (let i = 0; i < this.lanes.length; i++) {
 				if (free[i] === Infinity) continue;
+				if (coldRemoteOwner >= 0 && i !== coldRemoteOwner) continue;
 				const at = free[i]! + this.cost(job, pages[i]!.has(job.page));
 				if (at < bestAt) {
 					bestAt = at;
