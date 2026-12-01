@@ -10,13 +10,20 @@ import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, FromRaster, Lo
 /** Default maximum open PDFium pages kept in a raster worker's LRU cache. */
 export const PAGE_CACHE = 8;
 /** Per-worker WASM linear memory thresholds that shrink the open-page cache on figure-heavy PDFs. */
+export const WASM_CACHE_LOW_BYTES = 64 * 1024 * 1024;
 export const WASM_CACHE_SOFT_BYTES = 128 * 1024 * 1024;
 export const WASM_CACHE_HARD_BYTES = 192 * 1024 * 1024;
+/** WASM growth on a single render (or slow render under memory pressure) that marks a page heavy for worker affinity. */
+export const HEAVY_PAGE_WASM_DELTA = 16 * 1024 * 1024;
+const HEAVY_PAGE_MS = 250;
+/** Penalty for replicating a heavy page onto a cold worker when another worker already holds it. */
+const HEAVY_REPLICATE_MS = 2000;
 
 /** Maximum open pages a worker should keep loaded given its current WASM linear memory size. */
 export function pageCacheLimit(wasmBytes: number): number {
-	if (wasmBytes >= WASM_CACHE_HARD_BYTES) return 2;
-	if (wasmBytes >= WASM_CACHE_SOFT_BYTES) return 4;
+	if (wasmBytes >= WASM_CACHE_HARD_BYTES) return 1;
+	if (wasmBytes >= WASM_CACHE_SOFT_BYTES) return 2;
+	if (wasmBytes >= WASM_CACHE_LOW_BYTES) return 3;
 	return PAGE_CACHE;
 }
 
@@ -190,6 +197,8 @@ export class RasterPool {
 	private failedText = new Set<number>();
 	/** pages whose tiles ran out of memory: they render at reduced resolution */
 	private reduced = new Set<number>();
+	/** pages whose render expanded a worker's WASM heap significantly: keep zoomed tiles affine to the worker that already holds them */
+	private heavyPages = new Set<number>();
 	/** every form edit, replayed into fresh workers */
 	private formOps: FormOp[] = [];
 	private didOpen = false;
@@ -306,6 +315,7 @@ export class RasterPool {
 		const queued = this.queue.get(key);
 		if (queued) {
 			queued.priority = priority;
+			if (queued.msg.t === "text" && msg.t === "text" && !msg.ephemeral) queued.msg.ephemeral = false;
 			return;
 		}
 		for (const job of this.inflight.values()) {
@@ -382,23 +392,25 @@ export class RasterPool {
 	}
 
 	/**
-	 * Recycles one idle worker whose WASM linear memory exceeded `thresholdBytes`
-	 * (WASM heaps never shrink back to the OS), returning address space/RAM without
-	 * counting against crash restarts. Only recycles when another ready worker can
-	 * serve requests or `allowLast` is true (e.g. tab hidden).
+	 * Recycles one idle worker whose WASM linear memory exceeded `perWorkerFloorBytes`
+	 * once total pool WASM heap exceeds `thresholdBytes` (or any worker above
+	 * `perWorkerFloorBytes` when `allowLast` is true, e.g. tab hidden).
+	 * WASM heaps never shrink back to the OS; recycling returns address space/RAM
+	 * without counting against crash restarts. Returns true if a worker was recycled.
 	 */
-	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false) {
-		if (!this.onRestart) return;
-		if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false, perWorkerFloorBytes = thresholdBytes): boolean {
+		if (!this.onRestart) return false;
+		if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+		if (!allowLast && this.wasmHeapBytes <= thresholdBytes) return false;
 		const readyCount = this.lanes.filter((l) => l.ready && !l.retired).length;
-		if (readyCount === 0 || (!allowLast && readyCount < 2)) return;
+		if (readyCount === 0 || (!allowLast && readyCount < 2)) return false;
 		const hasActiveWaiters = (lane: Lane) => {
 			for (const w of this.formWaiters.values()) if (w.lane === lane) return true;
 			for (const w of this.saveWaiters.values()) if (w.lane === lane) return true;
 			return false;
 		};
 		let target = -1;
-		let maxWasm = thresholdBytes;
+		let maxWasm = perWorkerFloorBytes;
 		for (let i = 0; i < this.lanes.length; i++) {
 			const l = this.lanes[i]!;
 			if (!l.ready || l.retired || l.busy || l.eager || l.wasmBytes <= maxWasm || hasActiveWaiters(l)) continue;
@@ -406,11 +418,12 @@ export class RasterPool {
 			maxWasm = l.wasmBytes;
 			target = i;
 		}
-		if (target < 0) return;
+		if (target < 0) return false;
 		const lane = this.lanes[target]!;
 		this.detach(lane);
 		lane.recycling = true;
 		this.onRestart(target, lane.lowMemory);
+		return true;
 	}
 
 	/** Retry opening the document with a password in every worker that has not opened it. */
@@ -418,13 +431,21 @@ export class RasterPool {
 		for (const lane of this.lanes) if (!lane.ready && !lane.retired) lane.port.postMessage({ t: "unlock", password } satisfies ToRaster);
 	}
 
-	private cost(job: Job, warm: boolean) {
+	private cost(job: Job, warm: boolean, ownerElsewhere = false, forEstimate = false) {
 		const c = this.known(job.page);
 		const work = job.msg.t === "tile" ? c.content * job.frac : job.msg.t === "text" ? this.textMs : TEXT_MS;
 		if (warm) return work;
 		// Range loading: loading a page another worker has means downloading it again.
-		const elsewhere = this.affinity && job.page >= 0 && this.lanes.some((l) => l.pages.includes(job.page));
-		return work + c.overhead + (elsewhere ? REMOTE_PAGE_MS : 0);
+		const elsewhere = this.affinity && job.page >= 0 && (ownerElsewhere || this.lanes.some((l) => l.pages.includes(job.page)));
+		// Heavy figure/vector pages: keep zoomed tiles on the worker that already expanded its WASM heap for this page.
+		// Synthetic RAM-avoidance penalty is excluded from `job.est` so spillover jobs don't falsely report 2s busy.
+		const heavyElsewhere =
+			!forEstimate &&
+			job.page >= 0 &&
+			this.heavyPages.has(job.page) &&
+			(ownerElsewhere || this.lanes.some((l) => l.ready && !l.retired && l.pages.includes(job.page)));
+		const penalty = Math.max(elsewhere ? REMOTE_PAGE_MS : 0, heavyElsewhere ? HEAVY_REPLICATE_MS : 0);
+		return work + c.overhead + penalty;
 	}
 
 	/** ms until a busy lane frees up; a job past its estimate is assumed to take as long again */
@@ -459,24 +480,29 @@ export class RasterPool {
 			for (let i = 0; i < this.lanes.length; i++) {
 				if (free[i] === Infinity) continue;
 				if (coldRemoteOwner >= 0 && i !== coldRemoteOwner) continue;
-				const at = free[i]! + this.cost(job, pages[i]!.has(job.page));
+				const warm = pages[i]!.has(job.page);
+				const ownerElsewhere = !warm && job.page >= 0 && pages.some((p, idx) => idx !== i && free[idx] !== Infinity && p.has(job.page));
+				const at = free[i]! + this.cost(job, warm, ownerElsewhere);
 				if (at < bestAt) {
 					bestAt = at;
 					best = i;
 				}
 			}
 			if (best < 0) break;
-			// Selection waits on text: it never queues behind a busy worker while another sits idle (unless that means a download).
+			// Selection waits on text: it never queues behind a busy worker while another sits idle (unless that means a download or heavy-page duplication).
+			const isEphemeralText = job.msg.t === "text" && !!job.msg.ephemeral;
 			if (job.msg.t === "text" && (this.lanes[best]!.busy || taken.has(this.lanes[best]!))) {
-				const idle = this.affinity ? -1 : this.lanes.findIndex((l, i) => free[i] === 0 && !l.busy && !taken.has(l));
+				const avoidSpread = this.affinity || this.heavyPages.has(job.page);
+				const idle = avoidSpread ? -1 : this.lanes.findIndex((l, i) => free[i] === 0 && !l.busy && !taken.has(l));
 				if (idle >= 0) {
 					best = idle;
-					bestAt = this.cost(job, pages[idle]!.has(job.page));
+					bestAt = this.cost(job, pages[idle]!.has(job.page), false, true);
 				}
 			}
 			const lane = this.lanes[best]!;
-			free[best] = bestAt;
-			if (job.page >= 0) pages[best]!.add(job.page);
+			const bestWarm = pages[best]!.has(job.page);
+			free[best] = free[best]! + this.cost(job, bestWarm, false, true);
+			if (job.page >= 0 && !isEphemeralText) pages[best]!.add(job.page);
 			if (lane.busy || taken.has(lane)) {
 				if (job.priority < URGENT) urgentWaiting++;
 				continue;
@@ -489,12 +515,14 @@ export class RasterPool {
 
 	private dispatch(lane: Lane, job: Job, now: number) {
 		job.warm = job.page >= 0 && lane.pages.includes(job.page);
-		job.est = this.cost(job, job.warm);
+		job.est = this.cost(job, job.warm, false, true);
 		job.started = now;
 		this.queue.delete(job.key);
 		lane.busy = job;
 		this.inflight.set(job.msg.id, job);
-		if (job.page >= 0) lane.pages = [job.page, ...lane.pages.filter((p) => p !== job.page)].slice(0, pageCacheLimit(lane.wasmBytes));
+		if (job.page >= 0 && !(job.msg.t === "text" && job.msg.ephemeral)) {
+			lane.pages = [job.page, ...lane.pages.filter((p) => p !== job.page)].slice(0, pageCacheLimit(lane.wasmBytes));
+		}
 		lane.port.postMessage(job.msg);
 	}
 
@@ -734,17 +762,32 @@ export class RasterPool {
 			lane.ready = true;
 			lane.opened = msg;
 			lane.eager = msg.eager ?? null;
+			if (msg.heap !== undefined) lane.heap = msg.heap;
+			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
 			for (const m of lane.backlog.splice(0)) lane.port.postMessage(m);
 			this.announce();
 			this.pump();
 			return;
 		}
+		const isHeavyGrowth = (prevWasm: number, wasmBytes: number | undefined, ms: number) => {
+			if (wasmBytes === undefined) return false;
+			if (prevWasm > 0 && wasmBytes - prevWasm >= HEAVY_PAGE_WASM_DELTA) return true;
+			if (prevWasm === 0 && wasmBytes >= WASM_CACHE_LOW_BYTES) return true;
+			return wasmBytes >= WASM_CACHE_SOFT_BYTES && ms >= HEAVY_PAGE_MS;
+		};
 		if (msg.t === "eager-tile") {
+			const prevWasm = lane.wasmBytes;
 			lane.eager = null;
 			lane.heap = msg.heap;
 			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
-			if (!msg.failed) lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, pageCacheLimit(lane.wasmBytes));
+			if (!msg.failed) {
+				const heavyJump = isHeavyGrowth(prevWasm, msg.wasmBytes, msg.ms);
+				if (heavyJump) this.heavyPages.add(msg.page);
+				const cap = heavyJump && prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA ? 1 : pageCacheLimit(lane.wasmBytes);
+				lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, cap);
+			}
 			this.onEagerTile(msg);
 			this.pump();
 			return;
@@ -754,6 +797,7 @@ export class RasterPool {
 			else this.jobFailed(lane, index, msg);
 			return;
 		}
+		const prevWasm = lane.wasmBytes;
 		if ("heap" in msg) {
 			lane.heap = msg.heap;
 			if (msg.wasmBytes !== undefined) {
@@ -769,6 +813,12 @@ export class RasterPool {
 		if (lane.busy?.msg.id === msg.id) {
 			lane.busy = null;
 			lane.cancelling = false;
+		}
+		if (job && msg.t === "tile" && job.page >= 0 && isHeavyGrowth(prevWasm, msg.wasmBytes, msg.ms)) {
+			this.heavyPages.add(job.page);
+			if (prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA && lane.pages.length > 1) {
+				lane.pages.length = 1;
+			}
 		}
 		if (job && (msg.t === "tile" || msg.t === "text")) {
 			this.learn(job, msg.ms);

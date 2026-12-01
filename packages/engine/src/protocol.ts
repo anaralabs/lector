@@ -92,7 +92,15 @@ export type ToRaster =
 			/** render at 1/reduce of the resolution and scale it up (a retry after running out of memory) */
 			reduce?: number;
 	  }
-	| { t: "text"; id: number; page: number; /** also read raster image boxes for dark-mode photo preservation (default true) */ images?: boolean }
+	| {
+			t: "text";
+			id: number;
+			page: number;
+			/** also read raster image boxes for dark-mode photo preservation (default true) */
+			images?: boolean;
+			/** close the page immediately after extraction if not already cached (keeps offscreen search from bloating worker page LRU) */
+			ephemeral?: boolean;
+	  }
 	/** read raster image boxes for dark-mode photo preservation on demand */
 	| { t: "images"; id: number; page: number }
 	| { t: "outline"; id: number; page: -1 }
@@ -185,7 +193,7 @@ export interface EagerTileInfo {
 
 export type FromRaster =
 	/** sizes: the pages read so far (all of them for `{ all: true }`) */
-	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; eager?: EagerTileInfo } & Partial<OpenTiming>)
+	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; eager?: EagerTileInfo; heap?: number; wasmBytes?: number; cacheBytes?: number } & Partial<OpenTiming>)
 	| { t: "sizes"; id: number; sizes: SizeEntry[]; heap: number; wasmBytes?: number; cacheBytes?: number }
 	| {
 			t: "error";

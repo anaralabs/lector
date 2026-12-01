@@ -64,6 +64,8 @@ function sizeOf(index: number) {
 const pages = new Map<number, number>(); // LRU: page index -> FPDF_PAGE
 /** Pages in use by the current job: eviction skips them while the job holds the handle. */
 const pinned = new Set<number>();
+/** Single-page WASM heap jump that triggers immediate eviction of other unpinned pages. */
+const HEAVY_PAGE_GROWTH_BYTES = 16 * 1024 * 1024;
 
 function loadPage(index: number): number {
 	const hit = pages.get(index);
@@ -74,21 +76,23 @@ function loadPage(index: number): number {
 	}
 	// Close oldest unpinned pages before loading a new one so PDFium can reuse freed WASM memory instead of growing the heap.
 	trimPages(1);
+	const wasmBefore = heap().length;
 	const prev = op;
 	op = "FPDF_LoadPage";
 	const page = P.FPDF_LoadPage(doc, index);
 	if (form) P.FORM_OnAfterLoadPage(page, form);
 	op = prev;
 	pages.set(index, page);
-	trimPages();
+	const grown = heap().length - wasmBefore;
+	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES ? 1 : undefined, index);
 	return page;
 }
 
-function trimPages(reserve = 0) {
-	const limit = Math.max(0, pageCacheLimit(heap().length) - reserve);
+function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
+	const limit = Math.max(0, (maxPages ?? pageCacheLimit(heap().length)) - reserve);
 	for (const [oldIndex, oldPage] of pages) {
 		if (pages.size <= limit) return;
-		if (pinned.has(oldIndex)) continue;
+		if (oldIndex === keepIndex || pinned.has(oldIndex)) continue;
 		pages.delete(oldIndex);
 		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
 		P.FPDF_ClosePage(oldPage);
@@ -258,11 +262,11 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 const transforms = new Map<number, Xf>();
 const inverses = new Map<number, Xf>();
 
-function transformFor(index: number): Xf {
+function transformFor(index: number, loadedPage?: number): Xf {
 	const hit = transforms.get(index);
 	if (hit) return hit;
 	const { w, h } = sizeOf(index);
-	const cachedPage = pages.get(index);
+	const cachedPage = loadedPage ?? pages.get(index);
 	const { xf, inverse } = pageTransform(P, heap, cachedPage ?? loadPage(index), w, h);
 	transforms.set(index, xf);
 	inverses.set(index, inverse);
@@ -399,13 +403,35 @@ function listFigures(msg: Extract<ToRaster, { t: "figures" }>) {
 }
 
 function extractText(msg: Extract<ToRaster, { t: "text" }>) {
+	if (msg.ephemeral && !pages.has(msg.page)) {
+		// Load directly without entering `pages` or pre-evicting warm cached pages.
+		const prev = op;
+		op = "FPDF_LoadPage";
+		const page = P.FPDF_LoadPage(doc, msg.page);
+		if (form) P.FORM_OnAfterLoadPage(page, form);
+		op = prev;
+		let trapped = false;
+		try {
+			extractPageText(msg, page);
+		} catch (err) {
+			trapped = !!trapKind(err);
+			throw err;
+		} finally {
+			if (!trapped) {
+				if (form) P.FORM_OnBeforeClosePage(page, form);
+				P.FPDF_ClosePage(page);
+				trimPages();
+			}
+		}
+		return;
+	}
 	withPage(msg.page, (page) => extractPageText(msg, page));
 }
 
 function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	const t0 = performance.now();
 	op = "FPDFText_LoadPage";
-	const xf = transformFor(msg.page);
+	const xf = transformFor(msg.page, page);
 	const { codes, boxes } = readCharBoxes(P, heap, page, xf);
 	const links = readLinks(page, msg.page, xf);
 	// Only decode/classify page images when dark mode needs photo boxes; callers in light mode or offscreen search
@@ -1012,7 +1038,7 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 			eager = { page: ep, scale, w, h, baked: !!eagerConfig.bake, bakeTag: eagerConfig.bakeTag ?? "" };
 		}
 	}
-	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs });
+	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs, ...heapStats() });
 	// The main thread starts the other workers now, so they parse from the blocks this one shared.
 	self.postMessage({ t: "opened" });
 	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag });
