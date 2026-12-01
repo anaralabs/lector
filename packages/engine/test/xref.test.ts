@@ -620,3 +620,87 @@ test("pagePathResources never drops reserved /Contents when bridging XObject gap
 		[1_000_000, 1_060_000],
 	]);
 });
+
+test("parseXref handles leading whitespace, nested trailer dicts, and comments before startxref, and adversarial 16k comments stay under 50ms", () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const raw = enc(
+		`\r\n  % leading comment\nxref\n0 3\n0000000000 65535 f \n0000000015 00000 n \n0000000074 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R /Info << /Producer (Nested >> Dict) >> % /Prev 999999\n /Prev 4096 >>\n%iText-5.5.13\nstartxref\n0\n%%EOF\n`,
+	);
+	const parsed = parseXref(raw, 0, 0);
+	assert.ok(parsed, "parsed classic xref with leading whitespace, nested trailer dict, and trailing comment");
+	assert.equal(parsed.offsets.get(1), 15);
+	assert.equal(parsed.offsets.get(2), 74);
+	assert.equal(parsed.prev, 4096, "commented /Prev ignored while real /Prev parsed");
+
+	// Adversarial micro-fuzz: 16k repeated comment lines + deeply nested parens in trailer stays < 50 ms.
+	const fuzz = enc(
+		`xref\n0 2\n0000000000 65535 f \n0000000010 00000 n \ntrailer << /Size 2 /Root 1 0 R /Note (${"(".repeat(2000)}${")".repeat(2000)}) >>\n${"%c\n".repeat(8000)}startxref\n0\n%%EOF\n`,
+	);
+	const t0 = performance.now();
+	const res = parseXref(fuzz, 0, 0);
+	const ms = performance.now() - t0;
+	assert.ok(res);
+	assert.ok(ms < 50, `parseXref adversarial 16k fuzz took ${ms.toFixed(2)}ms (budget 50ms)`);
+});
+
+test("pagePathResources resolves indirect /Kids arrays and image /SMask streams", async () => {
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids 10 0 R >>"],
+		[10, "[ 3 0 R ]"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>"],
+		[4, "<< /Length 80 >>\nstream\n" + "c".repeat(80) + "\nendstream"],
+		[5, "<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /SMask 9 0 R /Length 400 >>\nstream\n" + "i".repeat(400) + "\nendstream"],
+		[9, "<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /Length 200 >>\nstream\n" + "m".repeat(200) + "\nendstream"],
+	];
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const res = await pagePathResources(xref, 0, reader(bytes), {
+		fileLength: bytes.length,
+		completeXref: true,
+		xrefOffset: startxref,
+		coalesceGap: 0,
+	});
+	assert.ok(res, "resolved page through indirect /Kids 10 0 R");
+	assert.ok(res.offsets.includes(offsets.get(10)!), "indirect /Kids array object offset prefetched");
+	const covers = (objNum: number) => res.spans.some(([s, e]) => s <= offsets.get(objNum)! && e > offsets.get(objNum)!);
+	assert.ok(covers(4), "/Contents covered");
+	assert.ok(covers(5), "/XObject image covered");
+	assert.ok(covers(9), "image /SMask covered");
+});
+
+test("parseXrefAsyncDetailed distinguishes truncated from invalid (unsupported filter/predictor, comment-prefixed xref stream)", async () => {
+	const { parseXrefAsyncDetailed } = await import("../src/xref.ts");
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Comment-prefixed valid /Type /XRef stream parses cleanly.
+	const entryBytes = new Uint8Array([0, 0, 0, 1, 10, 0]);
+	const head = enc(`% leading comment\n5 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Length ${entryBytes.length} >>\nstream\n`);
+	const tail = enc(`\nendstream\nendobj\n`);
+	const full = new Uint8Array(head.length + entryBytes.length + tail.length);
+	full.set(head, 0);
+	full.set(entryBytes, head.length);
+	full.set(tail, head.length + entryBytes.length);
+	const ok = await parseXrefAsyncDetailed(full, 0, 0);
+	assert.equal(ok.status, "ok");
+	assert.equal(ok.xref.offsets.get(1), 10);
+
+	// Truncated valid /Type /XRef stream -> "truncated" (worth retrying with wider window).
+	const trunc = await parseXrefAsyncDetailed(full.subarray(0, head.length + 2), 0, 0);
+	assert.equal(trunc.status, "truncated");
+
+	// Unsupported /Filter /ASCII85Decode -> "invalid" immediately (never triggers 4 MiB retry storm).
+	const unsupported = enc(`5 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Filter /ASCII85Decode /Length 999999 >>\nstream\nabcd`);
+	assert.equal((await parseXrefAsyncDetailed(unsupported, 0, 0)).status, "invalid");
+
+	// Non-XRef object (array >2 KiB) -> "invalid" immediately.
+	const nonXref = enc(`5 0 obj\n[ ${"1 0 R ".repeat(500)}]\nendobj\n`);
+	assert.equal((await parseXrefAsyncDetailed(nonXref, 0, 0)).status, "invalid");
+
+	// Boundary-truncated valid xrefs at end of cached granule run -> "truncated" (not "invalid") so readXrefAt fetches the next granule.
+	assert.equal((await parseXrefAsyncDetailed(enc("xr"), 0, 0)).status, "truncated");
+	assert.equal((await parseXrefAsyncDetailed(enc("xref\n0 1\n0000000000 65535 f \n5000 "), 0, 0)).status, "truncated");
+	assert.equal((await parseXrefAsyncDetailed(enc("12 0 ob"), 0, 0)).status, "truncated");
+	assert.equal((await parseXrefAsyncDetailed(enc("12 0 obj\n<< /Type /XRef /Size 2"), 0, 0)).status, "truncated");
+	assert.equal((await parseXrefAsyncDetailed(enc("12 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Length 6 >>\nstre"), 0, 0)).status, "truncated");
+});
