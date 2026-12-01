@@ -398,6 +398,7 @@ function listFigures(msg: Extract<ToRaster, { t: "figures" }>) {
 			return detectFigures({ page: msg.page, w, h, ...readFigureObjects(ctx, page), lines: readFigureLines(ctx, page) });
 		});
 	} catch (err) {
+		if (trapKind(err)) throw err;
 		// Detection is a convenience: a page it cannot read simply has no figures.
 		console.error(err);
 	}
