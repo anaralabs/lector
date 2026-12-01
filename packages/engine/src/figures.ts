@@ -54,7 +54,10 @@ const MAX_CAPTION_LINES = 12;
 const MAX_CAPTION_CHARS = 800;
 
 const CAPTION =
-	/^\s*((?:figure|fig\.?|table|tab\.|exhibit|chart|scheme|plate)\s*(?:[a-z]?\d+(?:\.\d+)*[a-z]?|[ivxlc]+))(\s*[:.|—–-]|\s|$)/i;
+	/^\s*((?:(?:extended\s+data|supplementary|supp\.?|appendix|si)\s+)?(?:(?:figure|fig\.?|table|tab\.?|exhibit|chart|scheme|plate|diagram|graph|map|algorithm|alg\.?|box|listing|abb(?:ildung)?\.?|tabelle|figura|tabla|tableau)\s+|(?:fig\.|tab\.|alg\.|abb\.|[图図表])\s*)(?:[a-z]\.?\d+(?:\.\d+)*[a-z]?|\d+(?:\.\d+)*[a-z]?|[ivxlc]+))(\s*[:.|—–\-：．、]|\s|$)/i;
+const TABLE_LABEL =
+	/^(?:(?:extended\s+data|supplementary|supp\.?|appendix|si)\s+)?(?:tab|表)/i;
+const CJK_LABEL = /^[图図表]/;
 
 const area = (b: Box) => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
 const union = (a: Box, b: Box): Box => [
@@ -94,89 +97,128 @@ interface Region {
 	imageArea: number;
 }
 
-/** grid resolution (points) for connected components */
+/** grid resolution (points) for connected components on standard pages, scaled up on huge posters to cap memory */
 const CELL = 2;
+const MAX_GRID_CELLS = 250_000;
 
-/** Connected components of the items' boxes grown by half the join gap, on an occupancy grid: linear in items. */
-function cluster(
+/** Connected components of the items' boxes grown by half the join gap, on a bounded occupancy grid: linear in items. */
+function clusterGrid(
 	items: { box: Box; image: boolean; rule: boolean }[],
 	w: number,
 	h: number,
 ): Region[] {
-	const gw = Math.ceil(w / CELL) + 1;
-	const gh = Math.ceil(h / CELL) + 1;
+	if (!items.length) return [];
+	const cell = Math.max(
+		CELL,
+		Math.ceil(Math.sqrt((w * h) / MAX_GRID_CELLS)),
+		Math.ceil((2 * (w + h)) / MAX_GRID_CELLS),
+	);
+	const gw = Math.ceil(w / cell) + 1;
+	const gh = Math.ceil(h / cell) + 1;
 	const diff = new Int32Array((gw + 1) * (gh + 1));
-	const cells = items.map((it) => {
-		const b = grow(it.box, JOIN_GAP / 2);
-		const x0 = Math.max(0, Math.floor(b[0] / CELL));
-		const y0 = Math.max(0, Math.floor(b[1] / CELL));
-		const x1 = Math.min(gw - 1, Math.floor(b[2] / CELL));
-		const y1 = Math.min(gh - 1, Math.floor(b[3] / CELL));
-		if (x1 < x0 || y1 < y0) return -1;
+	const cells = new Int32Array(items.length);
+	for (let i = 0; i < items.length; i++) {
+		const b = grow(items[i]!.box, JOIN_GAP / 2);
+		const x0 = Math.max(0, Math.floor(b[0] / cell));
+		const y0 = Math.max(0, Math.floor(b[1] / cell));
+		const x1 = Math.min(gw - 1, Math.floor(b[2] / cell));
+		const y1 = Math.min(gh - 1, Math.floor(b[3] / cell));
+		if (x1 < x0 || y1 < y0) {
+			cells[i] = -1;
+			continue;
+		}
 		diff[y0 * (gw + 1) + x0]!++;
 		diff[y0 * (gw + 1) + x1 + 1]!--;
 		diff[(y1 + 1) * (gw + 1) + x0]!--;
 		diff[(y1 + 1) * (gw + 1) + x1 + 1]!++;
-		return ((y0 + y1) >> 1) * gw + ((x0 + x1) >> 1);
-	});
-	const label = new Int32Array(gw * gh).fill(-1);
-	const filled = new Uint8Array(gw * gh);
+		cells[i] = ((y0 + y1) >> 1) * gw + ((x0 + x1) >> 1);
+	}
+	const totalCells = gw * gh;
+	const label = new Int32Array(totalCells).fill(-1);
+	const filled = new Uint8Array(totalCells);
 	const row = new Int32Array(gw + 1);
 	for (let y = 0; y < gh; y++) {
 		let run = 0;
+		const dOff = y * (gw + 1);
+		const fOff = y * gw;
 		for (let x = 0; x < gw; x++) {
-			run += diff[y * (gw + 1) + x]!;
-			row[x] = row[x]! + run;
-			filled[y * gw + x] = row[x]! > 0 ? 1 : 0;
+			run += diff[dOff + x]!;
+			const v = row[x]! + run;
+			row[x] = v;
+			filled[fOff + x] = v > 0 ? 1 : 0;
 		}
 	}
 	let next = 0;
 	const stack: number[] = [];
-	for (let start = 0; start < filled.length; start++) {
+	for (let start = 0; start < totalCells; start++) {
 		if (!filled[start] || label[start]! >= 0) continue;
 		label[start] = next;
 		stack.push(start);
 		while (stack.length) {
 			const c = stack.pop()!;
 			const x = c % gw;
-			for (const n of [
-				x > 0 ? c - 1 : -1,
-				x < gw - 1 ? c + 1 : -1,
-				c - gw,
-				c + gw,
-			]) {
-				if (n < 0 || n >= filled.length || !filled[n] || label[n]! >= 0)
-					continue;
-				label[n] = next;
-				stack.push(n);
+			if (x > 0) {
+				const n = c - 1;
+				if (filled[n] && label[n]! < 0) {
+					label[n] = next;
+					stack.push(n);
+				}
+			}
+			if (x < gw - 1) {
+				const n = c + 1;
+				if (filled[n] && label[n]! < 0) {
+					label[n] = next;
+					stack.push(n);
+				}
+			}
+			if (c >= gw) {
+				const n = c - gw;
+				if (filled[n] && label[n]! < 0) {
+					label[n] = next;
+					stack.push(n);
+				}
+			}
+			const down = c + gw;
+			if (down < totalCells && filled[down] && label[down]! < 0) {
+				label[down] = next;
+				stack.push(down);
 			}
 		}
 		next++;
 	}
 	const groups = new Map<number, Region>();
-	items.forEach((it, i) => {
-		const cell = cells[i]!;
-		if (cell < 0) return;
-		const root = label[cell]!;
+	for (let i = 0; i < items.length; i++) {
+		const cellIdx = cells[i]!;
+		if (cellIdx < 0) continue;
+		const it = items[i]!;
+		const root = label[cellIdx]!;
 		const g = groups.get(root);
-		const add = {
-			paths: it.image ? 0 : 1,
-			rules: it.rule ? 1 : 0,
-			imageArea: it.image ? area(it.box) : 0,
-		};
-		if (!g) groups.set(root, { box: [...it.box], ...add });
-		else {
+		const addPaths = it.image ? 0 : 1;
+		const addRules = it.rule ? 1 : 0;
+		const addImg = it.image ? area(it.box) : 0;
+		if (!g) {
+			groups.set(root, {
+				box: [...it.box],
+				paths: addPaths,
+				rules: addRules,
+				imageArea: addImg,
+			});
+		} else {
 			g.box = union(g.box, it.box);
-			g.paths += add.paths;
-			g.rules += add.rules;
-			g.imageArea += add.imageArea;
+			g.paths += addPaths;
+			g.rules += addRules;
+			g.imageArea += addImg;
 		}
-	});
-	return mergeOverlapping(joinRules([...groups.values()]));
+	}
+	return [...groups.values()];
 }
 
-/** Booktabs-style tables are separate rules with text between: stacked rules of the same width become one region. */
-function joinRules(regions: Region[]): Region[] {
+/** Booktabs-style tables are separate rules with text between: stacked rules of the same width become one region, never crossing a caption or body paragraph. */
+function joinRules(
+	regions: Region[],
+	captions: readonly Caption[],
+	lines: readonly FigureLine[],
+): Region[] {
 	const ruleOnly = (r: Region) => r.paths === r.rules && r.imageArea === 0;
 	const rules = regions.filter(ruleOnly).sort((a, b) => a.box[1] - b.box[1]);
 	const others = regions.filter((r) => !ruleOnly(r));
@@ -189,10 +231,36 @@ function joinRules(regions: Region[]): Region[] {
 		const between: Box | null = prev
 			? [r.box[0], prev.box[3], r.box[2], r.box[1]]
 			: null;
+		const bw = r.box[2] - r.box[0];
+		const blockedByCaption =
+			between !== null &&
+			captions.some(
+				(c) =>
+					c.box[3] > between[1] + 2 &&
+					c.box[1] < between[3] - 2 &&
+					overlapX(c.box, between) >= 0.25 * Math.min(bw, c.box[2] - c.box[0]),
+			);
+		let proseBetween = 0;
+		if (between && !blockedByCaption) {
+			for (const l of lines) {
+				if (
+					l.box[1] >= between[1] - 1 &&
+					l.box[3] <= between[3] + 1 &&
+					l.box[2] - l.box[0] >= 0.72 * bw &&
+					overlapX(l.box, between) >= 0.5 * (l.box[2] - l.box[0]) &&
+					bodyProse(l.text)
+				) {
+					proseBetween++;
+					if (proseBetween >= 2) break;
+				}
+			}
+		}
 		if (
 			prev &&
 			between &&
 			r.box[1] - prev.box[3] < 260 &&
+			!blockedByCaption &&
+			proseBetween < 2 &&
 			!others.some((o) => hits(o.box, between))
 		) {
 			prev.box = union(prev.box, r.box);
@@ -280,6 +348,58 @@ export function findCaptions(
 			parts.push(lines[j]!.text.trim());
 			last = j;
 		}
+		const firstBox = lines[i]!.box;
+		const firstLh = Math.max(4, firstBox[3] - firstBox[1]);
+		if (last + 1 < lines.length && last > i) {
+			const next = lines[last + 1]!;
+			const nextH = next.box[3] - next.box[1];
+			// Two-column figure captions (e.g. Nature): right column starts at the same y and ends at/above the left column's bottom.
+			if (
+				next.box[0] > box[2] &&
+				next.box[0] - box[2] <= 40 &&
+				Math.abs(next.box[1] - firstBox[1]) <= firstLh * 1.5 &&
+				Math.abs(nextH - firstLh) <= firstLh * 0.4 &&
+				!CAPTION.test(next.text)
+			) {
+				let colLast = last + 1;
+				let colBox = next.box;
+				const colParts = [next.text.trim()];
+				for (
+					let j = last + 2;
+					j < lines.length && j - i < MAX_CAPTION_LINES * 2;
+					j++
+				) {
+					const prev = lines[colLast]!.box;
+					const cur = lines[j]!.box;
+					const lh = prev[3] - prev[1];
+					const gap = cur[1] - prev[3];
+					if (
+						gap < -lh * 0.5 ||
+						gap > lh * 0.7 ||
+						overlapX(cur, colBox) < 0.5 * (cur[2] - cur[0]) ||
+						CAPTION.test(lines[j]!.text)
+					)
+						break;
+					if (
+						blockers.some(
+							(b) =>
+								b[1] >= prev[3] - 2 &&
+								b[1] <= cur[3] &&
+								overlapX(b, colBox) >= 0.4 * (colBox[2] - colBox[0]),
+						)
+					)
+						break;
+					colBox = union(colBox, cur);
+					colParts.push(lines[j]!.text.trim());
+					colLast = j;
+				}
+				if (colBox[3] <= box[3] + firstLh * 1.5) {
+					box = union(box, colBox);
+					parts.push(...colParts);
+					last = colLast;
+				}
+			}
+		}
 		const text = parts
 			.join(" ")
 			.replace(/(\p{L})-\s+(?=\p{Ll})/gu, "$1")
@@ -287,8 +407,8 @@ export function findCaptions(
 			.slice(0, MAX_CAPTION_CHARS);
 		out.push({
 			label,
-			table: /^tab/i.test(label),
-			strong: /[:.|—–-]/.test(m[2] ?? ""),
+			table: TABLE_LABEL.test(label),
+			strong: /[:.|—–\-：．、]/.test(m[2] ?? "") || CJK_LABEL.test(label),
 			text,
 			box,
 			first: i,
@@ -314,23 +434,101 @@ function gapTo(
 	)
 		return null;
 	const ch = caption[3] - caption[1];
+	const rh = region[3] - region[1];
 	const slack = Math.min(ch, 36) + 16;
 	if (side === "above") {
 		if (region[3] <= caption[1] + 4)
 			return { gap: Math.max(0, caption[1] - region[3]), box: region };
-		if (region[1] < caption[1] - 20 && region[3] <= caption[3] + slack)
+		if (
+			region[1] < caption[1] - 20 &&
+			(region[3] <= caption[3] + slack ||
+				caption[1] - region[1] >= Math.max(36, 0.45 * rh))
+		)
 			return { gap: 0, box: [region[0], region[1], region[2], caption[1]] };
 		return null;
 	}
 	if (region[1] >= caption[3] - 4)
 		return { gap: Math.max(0, region[1] - caption[3]), box: region };
-	if (region[3] > caption[3] + 20 && region[1] >= caption[1] - slack)
+	if (
+		region[3] > caption[3] + 20 &&
+		(region[1] >= caption[1] - slack ||
+			region[3] - caption[3] >= Math.max(36, 0.45 * rh))
+	)
 		return { gap: 0, box: [region[0], caption[3], region[2], region[3]] };
 	return null;
 }
 
+/** Horizontal gap between a side-by-side caption and an adjacent region (e.g. margin captions). */
+function gapToSide(region: Box, caption: Box): number | null {
+	const oy = overlapY(region, caption);
+	const minH = Math.min(region[3] - region[1], caption[3] - caption[1]);
+	if (minH <= 0 || oy < 0.35 * minH) return null;
+	if (region[2] <= caption[0] + 4) return Math.max(0, caption[0] - region[2]);
+	if (region[0] >= caption[2] - 4) return Math.max(0, region[0] - caption[2]);
+	return null;
+}
+
+/** Fallback box for a strong borderless Table caption with compact non-prose tabular rows below it. */
+function borderlessTableBox(
+	cap: Caption,
+	captions: readonly Caption[],
+	lines: readonly FigureLine[],
+	captionLines: ReadonlySet<number>,
+): Box | null {
+	const cw = cap.box[2] - cap.box[0];
+	const capSpan = grow(cap.box, 24, 0);
+	let stopY = Infinity;
+	for (const other of captions) {
+		if (
+			other !== cap &&
+			other.box[1] >= cap.box[3] - 2 &&
+			overlapX(other.box, capSpan) >= 0.25 * Math.min(cw, other.box[2] - other.box[0])
+		) {
+			if (other.box[1] < stopY) stopY = other.box[1];
+		}
+	}
+	const candidates: FigureLine[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		if (captionLines.has(i)) continue;
+		const l = lines[i]!;
+		if (l.box[1] < cap.box[3] - 2 || l.box[1] >= stopY - 1) continue;
+		if (overlapX(l.box, capSpan) < 0.4 * (l.box[2] - l.box[0])) continue;
+		candidates.push(l);
+	}
+	candidates.sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+	let box: Box | null = null;
+	let rowBottom = cap.box[3];
+	let rows = 0;
+	for (const l of candidates) {
+		const lh = Math.max(6, l.box[3] - l.box[1]);
+		const gap = l.box[1] - rowBottom;
+		if (gap > (rows === 0 ? 28 : Math.max(16, lh * 1.6))) break;
+		if (l.box[2] - l.box[0] >= 0.75 * cw && bodyProse(l.text)) break;
+		if (!box || l.box[1] >= rowBottom - lh * 0.3) rows++;
+		box = box ? union(box, l.box) : [...l.box];
+		rowBottom = Math.max(rowBottom, l.box[3]);
+	}
+	return box && rows >= 3 && box[2] - box[0] >= MIN_SIDE && box[3] - box[1] >= MIN_SIDE
+		? box
+		: null;
+}
+
 /** a sentence of body text rather than a label */
 const prose = (text: string) => text.split(/\s+/).length >= 5;
+const ALPHA_WORD = /^\p{L}[\p{L}'’.,;:()\-]*$/u;
+const LOWER_WORD = /^\p{Ll}[\p{Ll}'’.,;:()\-]*$/u;
+/** stricter narrative prose check that excludes multi-column numeric rows and TitleCase/ALLCAPS table headers */
+function bodyProse(text: string): boolean {
+	const words = text.trim().split(/\s+/);
+	if (words.length < 6) return false;
+	let alpha = 0;
+	let lower = 0;
+	for (const w of words) {
+		if (ALPHA_WORD.test(w)) alpha++;
+		if (LOWER_WORD.test(w)) lower++;
+	}
+	return alpha / words.length >= 0.7 && lower / words.length >= 0.5;
+}
 
 /**
  * Text that belongs to a graphic: tick labels, legends, panel letters, box labels.
@@ -371,18 +569,23 @@ function absorbText(
 export function detectFigures(input: FigureInput): PageFigure[] {
 	const { w, h } = input;
 	const pageArea = w * h;
-	if (pageArea <= 0) return [];
+	if (!(w > 0 && h > 0 && Number.isFinite(pageArea))) return [];
 	const items: { box: Box; image: boolean; rule: boolean }[] = [];
+	// Precompute prose lines once so `underText` never rescans/resplits every line per large path.
+	const proseLines = input.lines.filter((l) => prose(l.text));
 	// A box or image under paragraphs (an abstract panel, a page background, an OCR scan) is layout.
 	const underText = (b: Box) => {
-		const over = input.lines.filter(
-			(l) => inside(l.box, b) > 0.8 && prose(l.text),
-		);
-		const wide = over.filter(
-			(l) => l.box[2] - l.box[0] >= 0.6 * (b[2] - b[0]),
-		).length;
-		const covered = over.reduce((sum, l) => sum + area(l.box), 0);
-		return wide >= 3 || covered >= 0.2 * area(b);
+		const bw = b[2] - b[0];
+		const minCover = 0.2 * area(b);
+		let wide = 0;
+		let covered = 0;
+		for (const l of proseLines) {
+			if (inside(l.box, b) <= 0.8) continue;
+			if (l.box[2] - l.box[0] >= 0.6 * bw && ++wide >= 3) return true;
+			covered += area(l.box);
+			if (covered >= minCover) return true;
+		}
+		return false;
 	};
 	for (const box of input.images)
 		if (
@@ -395,19 +598,29 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	for (const box of input.paths) {
 		const bw = box[2] - box[0];
 		const bh = box[3] - box[1];
-		if (area(box) >= MAX_AREA_FRACTION * pageArea || (bw < 0.5 && bh < 0.5))
+		const boxArea = bw * bh;
+		if (boxArea >= MAX_AREA_FRACTION * pageArea || (bw < 0.5 && bh < 0.5))
 			continue;
-		items.push({
-			box,
-			image: false,
-			rule:
-				Math.min(bw, bh) < RULE_MAX && Math.max(bw, bh) > 12 * Math.min(bw, bh),
-		});
+		const isRule =
+			Math.min(bw, bh) < RULE_MAX && Math.max(bw, bh) > 12 * Math.min(bw, bh);
+		// Drop page-chrome margin rules (e.g. Nature vertical spine rules, header/footer rules)
+		// and large page-wrapping background/clip paths behind body text so they never swallow figures.
+		if (isRule) {
+			if (bh > 0.72 * h && bw < RULE_MAX) continue;
+			if (bw > 0.75 * w && bh < RULE_MAX && (box[3] < 0.08 * h || box[1] > 0.92 * h))
+				continue;
+		} else if (boxArea >= 0.4 * pageArea && underText(box)) {
+			continue;
+		}
+		items.push({ box, image: false, rule: isRule });
 	}
-	const regions = cluster(items, w, h);
+	const rawRegions = clusterGrid(items, w, h);
 	const captions = findCaptions(
 		input.lines,
-		regions.map((r) => r.box),
+		rawRegions.map((r) => r.box),
+	);
+	const regions = mergeOverlapping(
+		joinRules(rawRegions, captions, input.lines),
 	);
 	const captionLines = new Set<number>();
 	for (const c of captions)
@@ -422,16 +635,34 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		region: Region;
 	}[] = [];
 	const reach = CAPTION_REACH * h;
-	// Every caption-region pairing, nearest first: a caption takes the closest free graphic on either side.
+	// Every caption-region pairing, nearest first: a caption takes the closest free graphic on either side (or beside it for margin captions).
 	const candidates: {
 		cap: Caption;
 		region: Region;
-		side: "above" | "below";
+		side: "above" | "below" | "side";
 		gap: number;
 		box: Box;
 	}[] = [];
-	for (const cap of captions)
-		for (const side of ["above", "below"] as const)
+	for (const cap of captions) {
+		let hasVertical = false;
+		for (const region of regions) {
+			if (
+				region.paths === region.rules &&
+				region.imageArea === 0 &&
+				!cap.table
+			)
+				continue;
+			for (const side of ["above", "below"] as const) {
+				const hit = gapTo(region.box, cap.box, side);
+				if (hit && hit.gap <= reach) {
+					hasVertical = true;
+					candidates.push({ cap, region, side, ...hit });
+				}
+			}
+		}
+		// Margin/side captions only consider side-by-side regions (>= MIN_SIDE) when the caption has no vertical candidate,
+		// preventing two-column gutters from stealing a neighbour column's figure.
+		if (cap.strong && !hasVertical) {
 			for (const region of regions) {
 				if (
 					region.paths === region.rules &&
@@ -439,10 +670,17 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 					!cap.table
 				)
 					continue;
-				const hit = gapTo(region.box, cap.box, side);
-				if (hit && hit.gap <= reach)
-					candidates.push({ cap, region, side, ...hit });
+				if (
+					region.box[2] - region.box[0] < MIN_SIDE ||
+					region.box[3] - region.box[1] < MIN_SIDE
+				)
+					continue;
+				const sg = gapToSide(region.box, cap.box);
+				if (sg !== null && sg <= 40)
+					candidates.push({ cap, region, side: "side", gap: sg, box: region.box });
 			}
+		}
+	}
 	// Which side captions sit on is a house style: captions with only one candidate side vote for the page.
 	const votes = {
 		table: { above: 0, below: 0 },
@@ -450,7 +688,9 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	};
 	for (const cap of captions) {
 		const sides = new Set(
-			candidates.filter((c) => c.cap === cap).map((c) => c.side),
+			candidates
+				.filter((c) => c.cap === cap && c.side !== "side")
+				.map((c) => c.side as "above" | "below"),
 		);
 		if (sides.size === 1)
 			votes[cap.table ? "table" : "figure"][[...sides][0]!]++;
@@ -464,7 +704,7 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		...c,
 		score:
 			c.gap +
-			(c.side === preferredSide(c.cap) ? 0 : 8) +
+			(c.side === "side" ? 12 : c.side === preferredSide(c.cap) ? 0 : 8) +
 			(c.cap.strong ? 0 : 12),
 	}));
 	pairs.sort((a, b) => a.score - b.score);
@@ -478,7 +718,7 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		const merged = [best.region];
 		// Sub-panels (a), (b), ... sharing the caption: neighbours on the caption's side, within its span.
 		const span = grow(union(cap.box, box), 12, 0);
-		let grew = true;
+		let grew = best.side !== "side";
 		while (grew) {
 			grew = false;
 			for (const region of regions) {
@@ -498,7 +738,22 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 						: region.box[1] >= cap.box[3] - 4;
 				const sameRow =
 					overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
-				if (!onSide || !(sameRow || hits(grow(box, 24, 24), region.box)))
+				if (!onSide || !(sameRow || (!cap.table && hits(grow(box, 24, 24), region.box))))
+					continue;
+				// Never merge a neighbouring region across another figure/table's caption.
+				const gapTop = Math.min(box[3], region.box[3]);
+				const gapBot = Math.max(box[1], region.box[1]);
+				if (
+					gapBot > gapTop &&
+					captions.some(
+						(other) =>
+							other !== cap &&
+							other.box[3] > gapTop + 2 &&
+							other.box[1] < gapBot - 2 &&
+							overlapX(other.box, union(box, region.box)) >=
+								0.25 * (other.box[2] - other.box[0]),
+					)
+				)
 					continue;
 				claimed.add(region);
 				merged.push(region);
@@ -514,6 +769,22 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 			image: imageArea >= 0.5 * area(box),
 			region: best.region,
 		});
+	}
+
+	// Borderless tables for remaining unmatched strong table captions.
+	for (const cap of captions) {
+		if (placed.has(cap) || !cap.strong || !cap.table) continue;
+		const tb = borderlessTableBox(cap, captions, input.lines, captionLines);
+		if (tb && !figures.some((f) => inside(tb, f.box) > 0.5 || inside(f.box, tb) > 0.5)) {
+			placed.add(cap);
+			figures.push({
+				box: tb,
+				kind: "table",
+				caption: cap,
+				image: false,
+				region: { box: tb, paths: 0, rules: 0, imageArea: 0 },
+			});
+		}
 	}
 
 	for (const region of regions) {
@@ -649,6 +920,7 @@ const FPDF_PAGEOBJ_SHADING = 4;
 const FPDF_PAGEOBJ_FORM = 5;
 /** a page with more objects than this is read up to it (a dense plot is still one figure) */
 const MAX_OBJECTS = 60000;
+const MAX_FORM_DEPTH = 16;
 
 type Matrix = [number, number, number, number, number, number];
 
@@ -666,13 +938,34 @@ export function readFigureObjects(
 	ctx: FigureContext,
 	page: number,
 ): { images: Box[]; paths: Box[] } {
-	const { P } = ctx;
+	const { P, toPage } = ctx;
 	const images: Box[] = [];
 	const paths: Box[] = [];
 	let seen = 0;
 	const mem = P.pdfium.wasmExports.malloc(24);
-	const f32 = () => new Float32Array(ctx.heap().buffer, mem, 6);
-	const walk = (count: number, get: (i: number) => number, m: Matrix) => {
+	let f32Buf: ArrayBufferLike | null = null;
+	let f32View: Float32Array | null = null;
+	const f32 = () => {
+		const buf = ctx.heap().buffer;
+		if (buf !== f32Buf) {
+			f32Buf = buf;
+			f32View = new Float32Array(buf, mem, 6);
+		}
+		return f32View!;
+	};
+	const walk = (
+		count: number,
+		get: (i: number) => number,
+		m: Matrix,
+		depth: number,
+	) => {
+		if (depth > MAX_FORM_DEPTH) return;
+		const m0 = m[0];
+		const m1 = m[1];
+		const m2 = m[2];
+		const m3 = m[3];
+		const m4 = m[4];
+		const m5 = m[5];
 		for (let i = 0; i < count && seen < MAX_OBJECTS; i++) {
 			seen++;
 			const obj = get(i);
@@ -684,6 +977,7 @@ export function readFigureObjects(
 					P.FPDFFormObj_CountObjects(obj),
 					(j) => P.FPDFFormObj_GetObject(obj, j),
 					concat([f[0]!, f[1]!, f[2]!, f[3]!, f[4]!, f[5]!], m),
+					depth + 1,
 				);
 				continue;
 			}
@@ -695,26 +989,19 @@ export function readFigureObjects(
 				continue;
 			if (!P.FPDFPageObj_GetBounds(obj, mem, mem + 4, mem + 8, mem + 12))
 				continue;
-			const [l, b, r, t] = f32();
-			let x0 = Infinity;
-			let y0 = Infinity;
-			let x1 = -Infinity;
-			let y1 = -Infinity;
-			for (const [cx, cy] of [
-				[l!, b!],
-				[r!, b!],
-				[l!, t!],
-				[r!, t!],
-			] as const) {
-				const [px, py] = ctx.toPage(
-					m[0] * cx + m[2] * cy + m[4],
-					m[1] * cx + m[3] * cy + m[5],
-				);
-				x0 = Math.min(x0, px);
-				y0 = Math.min(y0, py);
-				x1 = Math.max(x1, px);
-				y1 = Math.max(y1, py);
-			}
+			const f = f32();
+			const l = f[0]!;
+			const b = f[1]!;
+			const r = f[2]!;
+			const t = f[3]!;
+			const p0 = toPage(m0 * l + m2 * b + m4, m1 * l + m3 * b + m5);
+			const p1 = toPage(m0 * r + m2 * b + m4, m1 * r + m3 * b + m5);
+			const p2 = toPage(m0 * l + m2 * t + m4, m1 * l + m3 * t + m5);
+			const p3 = toPage(m0 * r + m2 * t + m4, m1 * r + m3 * t + m5);
+			const x0 = Math.min(p0[0], p1[0], p2[0], p3[0]);
+			const y0 = Math.min(p0[1], p1[1], p2[1], p3[1]);
+			const x1 = Math.max(p0[0], p1[0], p2[0], p3[0]);
+			const y1 = Math.max(p0[1], p1[1], p2[1], p3[1]);
 			if (!Number.isFinite(x0 + y0 + x1 + y1)) continue;
 			(type === FPDF_PAGEOBJ_IMAGE ? images : paths).push([x0, y0, x1, y1]);
 		}
@@ -724,6 +1011,7 @@ export function readFigureObjects(
 			P.FPDFPage_CountObjects(page),
 			(i) => P.FPDFPage_GetObject(page, i),
 			[1, 0, 0, 1, 0, 0],
+			0,
 		);
 	} finally {
 		P.pdfium.wasmExports.free(mem);
@@ -736,10 +1024,20 @@ export function readFigureLines(
 	ctx: FigureContext,
 	page: number,
 ): FigureLine[] {
-	const { P } = ctx;
+	const { P, toPage } = ctx;
 	const tp = loadTextPage(P, page);
 	if (!tp) return [];
 	const rect = P.pdfium.wasmExports.malloc(16);
+	let f32Buf: ArrayBufferLike | null = null;
+	let f32View: Float32Array | null = null;
+	const f32 = () => {
+		const buf = ctx.heap().buffer;
+		if (buf !== f32Buf) {
+			f32Buf = buf;
+			f32View = new Float32Array(buf, rect, 4);
+		}
+		return f32View!;
+	};
 	try {
 		const n = Math.max(0, P.FPDFText_CountChars(tp));
 		const codes = new Uint32Array(n);
@@ -751,18 +1049,14 @@ export function readFigureLines(
 				!P.FPDFText_GetLooseCharBox(tp, i, rect)
 			)
 				continue;
-			const [l, t, r, b] = new Float32Array(ctx.heap().buffer, rect, 4);
-			const [ax, ay] = ctx.toPage(l!, t!);
-			const [bx, by] = ctx.toPage(r!, b!);
-			boxes.set(
-				[
-					Math.min(ax, bx),
-					Math.min(ay, by),
-					Math.max(ax, bx),
-					Math.max(ay, by),
-				],
-				i * 4,
-			);
+			const f = f32();
+			const a = toPage(f[0]!, f[1]!);
+			const b = toPage(f[2]!, f[3]!);
+			const off = i * 4;
+			boxes[off] = a[0] < b[0] ? a[0] : b[0];
+			boxes[off + 1] = a[1] < b[1] ? a[1] : b[1];
+			boxes[off + 2] = a[0] > b[0] ? a[0] : b[0];
+			boxes[off + 3] = a[1] > b[1] ? a[1] : b[1];
 		}
 		return linesFromChars(codes, boxes);
 	} finally {
