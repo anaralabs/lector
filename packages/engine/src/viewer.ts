@@ -30,7 +30,7 @@ import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHi
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
 import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { findStartxref, mergeXref, pagePathResources, parseXrefAsync, type ParsedXref } from "./xref";
+import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -303,7 +303,7 @@ export interface RangeXref {
 /** `late`: seeds still arriving when the workers start */
 type Opened =
 	| { blob: Blob; mode: "download" | "whole" }
-	| { length: number; seeds: [number, Uint8Array][]; stream?: FileStream; late?: Promise<[number, Uint8Array][]>; rangeXref?: RangeXref };
+	| { length: number; seeds: [number, Uint8Array][]; stream?: FileStream; late?: Promise<[number, Uint8Array][]>; rangeXref?: RangeXref; lazyXrefTailStart?: number };
 
 /** PDF requests the main thread made while opening, and when the first answered */
 export interface NetCount {
@@ -592,6 +592,8 @@ const OBJECT_BYTES = 4 * 1024;
 const NODE_BYTES = 64 * 1024;
 /** a cross-reference table larger than this is left to the workers */
 const MAX_XREF_BYTES = 4 * 1024 * 1024;
+/** maximum combined /Prev and /XRefStm hops followed when assembling a RangeXref */
+const MAX_XREF_HOPS = 8;
 /** matches worker URL_CACHE_MAX (24 MiB / 16 KiB granules) */
 const KNOWN_GRANULES_MAX = 1536;
 /** small bounded cache of page-tree / resource dictionary granules (2 MiB) */
@@ -781,37 +783,64 @@ export async function prefetchPageFromXref(
 }
 
 /**
- * PDFium reaches a page through the page tree, reading each kid before it
- * with its own synchronous request; in a flat tree, page 300 costs 300 round
- * trips. Read that path here instead: the xref table or PDF 1.5+ /Type /XRef
- * stream gives the offsets (and /ObjStm containers), fetched in parallel.
+ * Parses the document's xref table or PDF 1.5+ `/Type /XRef` stream (following
+ * up to `MAX_XREF_HOPS` `/XRefStm` and `/Prev` links) into a `RangeXref`.
+ * Uses adaptive window growth (`64 KiB -> 256 KiB -> 1 MiB -> 4 MiB`) when a
+ * root linearized xref or `/Prev` table spans beyond the initial window.
  */
-async function prefetchPagePath(
-	store: SeedBlocks,
-	tailStart: number,
-	target: number | ((count: number) => number),
-	stream: FileStream | null = null,
-	rttMs = 0,
-): Promise<{ whole: Blob | null; rangeXref: RangeXref } | null> {
+async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Promise<RangeXref | null> {
 	const tail = store.bytes(tailStart, Number.MAX_SAFE_INTEGER);
 	if (!tail) return null;
 	const startxref = findStartxref(tail);
 	if (startxref === null || startxref >= tailStart + tail.length) return null;
-	const readXrefAt = async (at: number, isRoot: boolean) => {
+	const readXrefAt = async (at: number, isRoot: boolean): Promise<ParsedXref | null> => {
 		if (at < 0 || at >= store.length) return null;
-		const spanEnd = isRoot && at < tailStart && tailStart - at <= MAX_XREF_BYTES ? tailStart : Math.min(store.length, at + NODE_BYTES);
-		if (at < tailStart) {
-			if (isRoot && tailStart - at > MAX_XREF_BYTES) return null;
-			await store.ensure([[at, spanEnd]]);
-		}
 		const from = Math.floor(at / RANGE_GRANULE) * RANGE_GRANULE;
-		const end = isRoot || at >= tailStart ? Number.MAX_SAFE_INTEGER : spanEnd;
-		const table = store.bytes(from, end);
-		return table ? parseXrefAsync(table, from, at) : null;
+		if (at >= tailStart) {
+			const table = store.bytes(from, Number.MAX_SAFE_INTEGER);
+			if (!table) return null;
+			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			return parsed.status === "ok" ? parsed.xref : null;
+		}
+		// Linearized first-page xrefs often live in the already-seeded head window: check contiguous cached bytes
+		// starting at `from` first so linearized PDFs <= 4.25 MiB never fetch the entire body up to tailStart.
+		let cachedEnd = from;
+		const maxCachedEnd = Math.min(store.length, from + MAX_XREF_BYTES);
+		while (cachedEnd < maxCachedEnd) {
+			const blk = store.blocks.get(cachedEnd);
+			if (!blk) break;
+			cachedEnd += blk.length;
+		}
+		const cached = cachedEnd > at ? store.bytes(from, cachedEnd) : null;
+		if (cached) {
+			const parsed = await parseXrefAsyncDetailed(cached, from, at);
+			if (parsed.status === "ok") return parsed.xref;
+			if (parsed.status === "invalid") return null;
+		}
+		// Tail-adjacent classic xrefs (not in head seeds) still read [at, tailStart] in one RTT when <= MAX_XREF_BYTES.
+		if (!cached && isRoot && tailStart - at <= MAX_XREF_BYTES) {
+			await store.ensure([[at, tailStart]]);
+			const table = store.bytes(from, Number.MAX_SAFE_INTEGER);
+			if (!table) return null;
+			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			return parsed.status === "ok" ? parsed.xref : null;
+		}
+		// Large /Prev tables or >64 KiB linearized head xrefs grow progressively only while `status === "truncated"`.
+		let win = cached ? Math.min(MAX_XREF_BYTES, Math.max(NODE_BYTES, cachedEnd - at) * 4) : NODE_BYTES;
+		for (;;) {
+			const spanEnd = Math.min(store.length, at + win);
+			await store.ensure([[at, spanEnd]]);
+			const table = store.bytes(from, spanEnd);
+			if (!table) return null;
+			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			if (parsed.status === "ok") return parsed.xref;
+			if (parsed.status === "invalid" || win >= MAX_XREF_BYTES || spanEnd >= store.length) return null;
+			win = Math.min(MAX_XREF_BYTES, win * 4);
+		}
 	};
 	let xref = await readXrefAt(startxref, true);
 	if (!xref) return null;
-	// Follow hybrid /XRefStm (same-revision) and up to 3 /Prev incremental xref hops if needed.
+	// Follow hybrid /XRefStm (same-revision) and up to MAX_XREF_HOPS /Prev incremental xref hops if needed.
 	// Merge each revision's /XRefStm into that revision (hybrid=true) before merging into newer
 	// tables (hybrid=false) so an older /XRefStm cannot resurrect an object freed in a newer update.
 	let hops = 0;
@@ -826,7 +855,7 @@ async function prefetchPagePath(
 	recordBoundaries(xref);
 	const attachHybrid = async (rev: ParsedXref): Promise<ParsedXref> => {
 		if (rev.xrefStm === undefined || seen.has(rev.xrefStm)) return rev;
-		if (hops >= 3) {
+		if (hops >= MAX_XREF_HOPS) {
 			completeXref = false;
 			return rev;
 		}
@@ -844,7 +873,7 @@ async function prefetchPagePath(
 	xref = await attachHybrid(xref);
 	let prevAt = xref.prev;
 	while (prevAt !== undefined && !seen.has(prevAt)) {
-		if (hops >= 3) {
+		if (hops >= MAX_XREF_HOPS) {
 			completeXref = false;
 			break;
 		}
@@ -870,6 +899,69 @@ async function prefetchPagePath(
 			if (off !== undefined) objStmOffsets.add(off);
 		}
 	}
+	return {
+		xref,
+		completeXref,
+		startxref,
+		boundaryOffsets,
+		objStmNums,
+		objStmOffsets,
+		length: store.length,
+		known: new Set(),
+		pages: new Set(),
+		dictCache: new Map(),
+	};
+}
+
+/**
+ * Lazily parses a `RangeXref` on the first jump of a linearized PDF (which
+ * skipped `prefetchPagePath` during initial page-0 open so first paint stays
+ * instant), reusing the already-fetched head/tail seeds and returning any newly
+ * fetched xref granules for worker broadcast.
+ */
+export async function loadRangeXref(
+	url: string,
+	length: number,
+	tailStart: number,
+	initialSeeds: [number, Uint8Array][],
+	net: NetCount,
+	signal: AbortSignal,
+): Promise<{ rangeXref: RangeXref; runs: [number, Uint8Array][] } | null> {
+	if (signal.aborted || length <= 0) return null;
+	const store = new SeedBlocks(url, length, net, signal);
+	// Keep an unbounded set of already-seeded granule offsets so coalesceGranuleRuns never re-broadcasts
+	// initial head granules even if initialSeeds exceeds KNOWN_GRANULES_MAX.
+	const had = new Set<number>();
+	for (const [start, bytes] of initialSeeds) {
+		store.add(start, bytes);
+		const end = Math.min(length, start + bytes.byteLength);
+		for (let s = Math.ceil(Math.max(0, start) / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
+			if (Math.min(length, s + RANGE_GRANULE) > end) break;
+			had.add(s);
+		}
+	}
+	const rangeXref = await parseRangeXrefFromStore(store, tailStart);
+	if (signal.aborted || !rangeXref) return null;
+	for (const [start, bytes] of initialSeeds) markKnownGranules(rangeXref.known, start, bytes.byteLength, length, rangeXref.pages);
+	return { rangeXref, runs: coalesceGranuleRuns(store.blocks, had) };
+}
+
+/**
+ * PDFium reaches a page through the page tree, reading each kid before it
+ * with its own synchronous request; in a flat tree, page 300 costs 300 round
+ * trips. Read that path here instead: the xref table or PDF 1.5+ /Type /XRef
+ * stream gives the offsets (and /ObjStm containers), fetched in parallel.
+ */
+async function prefetchPagePath(
+	store: SeedBlocks,
+	tailStart: number,
+	target: number | ((count: number) => number),
+	stream: FileStream | null = null,
+	rttMs = 0,
+): Promise<{ whole: Blob | null; rangeXref: RangeXref } | null> {
+	const rangeXref = await parseRangeXrefFromStore(store, tailStart);
+	if (!rangeXref) return null;
+	const { xref, completeXref, startxref, boundaryOffsets, objStmNums, objStmOffsets } = rangeXref;
 	const read = async (_num: number, offset: number, size = NODE_BYTES) => {
 		await store.ensure([[offset, offset + size]]);
 		return store.bytes(offset, offset + size);
@@ -890,18 +982,6 @@ async function prefetchPagePath(
 		},
 		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
 	);
-	const rangeXref: RangeXref = {
-		xref,
-		completeXref,
-		startxref,
-		boundaryOffsets,
-		objStmNums,
-		objStmOffsets,
-		length: store.length,
-		known: new Set(),
-		pages: new Set(),
-		dictCache: new Map(),
-	};
 	if (!path) return { whole: null, rangeXref };
 	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
 	if (typeof target === "number" && Number.isInteger(target) && target >= 0) rangeXref.pages.add(target);
@@ -961,16 +1041,19 @@ export async function openUrl(
 		const tail = store.bytes(tailStart, fileSize);
 		if (first && tail) {
 			let rangeXref: RangeXref | undefined;
+			let lazyXrefTailStart: number | undefined;
 			const lin = readLinearization(first, fileSize);
-			if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
-			else {
+			if (lin && firstPage) {
+				await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
+				lazyXrefTailStart = tailStart;
+			} else {
 				const prefetched = await prefetchPagePath(store, tailStart, target).catch(() => null);
 				rangeXref = prefetched?.rangeXref;
 			}
 			if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 			const seeds = store.seeds();
 			if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, fileSize, rangeXref.pages);
-			return { length: fileSize, seeds, ...(rangeXref && { rangeXref }) };
+			return { length: fileSize, seeds, ...(rangeXref && { rangeXref }), ...(lazyXrefTailStart !== undefined && { lazyXrefTailStart }) };
 		}
 		if (signal.aborted) throw new EngineError("lector-engine: viewer creation aborted", "destroyed", "document-load");
 	}
@@ -1067,9 +1150,12 @@ async function openRanges(
 	const first = store.bytes(0, Math.min(HEAD_BYTES, length));
 	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
 	let rangeXref: RangeXref | undefined;
+	let lazyXrefTailStart: number | undefined;
 	const lin = readLinearization(first, length);
-	if (lin && firstPage) await store.ensure([[0, probeReadBytes(lin, true, length)]]);
-	else {
+	if (lin && firstPage) {
+		await store.ensure([[0, probeReadBytes(lin, true, length)]]);
+		lazyXrefTailStart = tailStart;
+	} else {
 		const prefetched = await prefetchPagePath(store, tailStart, target, head instanceof FileStream ? head : null, rttMs).catch(() => null);
 		if (prefetched?.whole) return { blob: prefetched.whole, mode: "whole" };
 		rangeXref = prefetched?.rangeXref;
@@ -1077,7 +1163,7 @@ async function openRanges(
 	if (!(head instanceof FileStream)) {
 		const seeds = store.seeds();
 		if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, length, rangeXref.pages);
-		return { length, seeds, ...(rangeXref && { rangeXref }) };
+		return { length, seeds, ...(rangeXref && { rangeXref }), ...(lazyXrefTailStart !== undefined && { lazyXrefTailStart }) };
 	}
 	head.seeded = Math.floor(Math.min(head.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 	store.add(0, head.buf.slice(0, head.seeded));
@@ -1085,7 +1171,7 @@ async function openRanges(
 	if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, length, rangeXref.pages);
 	const sent = new Set(seeds.map(([start]) => start));
 	const late = far ? far.then(() => [...store.blocks].filter(([start]) => !sent.has(start))) : undefined;
-	return { length, seeds, stream: head, late, ...(rangeXref && { rangeXref }) };
+	return { length, seeds, stream: head, late, ...(rangeXref && { rangeXref }), ...(lazyXrefTailStart !== undefined && { lazyXrefTailStart }) };
 }
 
 function isPending(source: ViewerSource): source is PromiseLike<string | ArrayBuffer | Uint8Array> {
@@ -1198,6 +1284,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	let stream: FileStream | null = null;
 	let lateSeeds: Promise<[number, Uint8Array][]> | null = null;
 	let rangeXref: RangeXref | null = null;
+	let lazyXrefTailStart: number | null = null;
 	const target = coreOptions.initialTarget;
 	const targetPage = target && "page" in target ? target.page : (coreOptions.initialPage ?? 0);
 	const targetFraction = target && "fraction" in target ? target.fraction : undefined;
@@ -1233,6 +1320,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				stream = opened.stream ?? null;
 				lateSeeds = opened.late ?? null;
 				rangeXref = opened.rangeXref ?? null;
+				lazyXrefTailStart = opened.lazyXrefTailStart ?? null;
 			}
 			loadMode = "blob" in opened ? opened.mode : stream ? "race" : "range";
 			fetchBytes = blob?.size ?? (opened as { seeds: [number, Uint8Array][] }).seeds.reduce((sum, [, b]) => sum + b.length, 0);
@@ -1365,6 +1453,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			cancelJumpPrefetch();
 			rangeXref?.dictCache.clear();
 			rangeXref = null;
+			lazyXrefTailStart = null;
 		});
 		let fullFetch: Promise<Blob> | null = null;
 		const arrived = (b: Blob) => {
@@ -1375,6 +1464,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			stream = null;
 			rangeXref?.dictCache.clear();
 			rangeXref = null;
+			lazyXrefTailStart = null;
 			// Abort any in-flight range jump prefetch without cancelling the jump itself so it proceeds immediately on the full Blob.
 			jumpAbort?.abort();
 			sharedSeeds.length = 0;
@@ -2145,12 +2235,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			cancelJumpPrefetch();
 			if (destroyed || dead) return Promise.resolve(false);
 			const xr = rangeXref;
-			if (blob || docSource?.kind !== "url" || !xr || !Number.isInteger(page) || page < 0 || (layout.length > 0 && page >= layout.length) || xr.pages.has(page)) {
+			const lazyTail = !xr ? lazyXrefTailStart : null;
+			if (blob || docSource?.kind !== "url" || (!xr && lazyTail === null) || !Number.isInteger(page) || page < 0 || (layout.length > 0 && page >= layout.length) || xr?.pages.has(page)) {
 				return flight(make);
 			}
 			// Interrupt any active or queued flight inside core immediately so a superseded jump never lands while this one prefetches.
 			if (flights.size > 0) command({ type: "cancel-flight" });
 			const url = docSource.url;
+			const docLength = docSource.length;
 			return new Promise<boolean>((resolve) => {
 				const ac = new AbortController();
 				let cancelled = false;
@@ -2162,19 +2254,37 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					network.signal.removeEventListener("abort", onNetworkAbort);
 					resolve(false);
 				};
-				void prefetchPageFromXref(xr, url, page, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal)
-					.then(({ runs, complete }) => {
-						if (cancelled || destroyed || dead || blob || !rangeXref) return;
-						for (const [start, bytes] of runs) {
-							markKnownGranules(xr.known, start, bytes.byteLength, xr.length, xr.pages);
-							recordShared(start, bytes);
-							for (const w of rasterWorkers) {
-								const data = bytes.slice();
-								w().postMessage({ t: "block", start, data }, [data.buffer]);
-							}
+				const broadcastRuns = (target: RangeXref, runs: [number, Uint8Array][]) => {
+					for (const [start, bytes] of runs) {
+						markKnownGranules(target.known, start, bytes.byteLength, target.length, target.pages);
+						recordShared(start, bytes);
+						for (const w of rasterWorkers) {
+							const data = bytes.slice();
+							w().postMessage({ t: "block", start, data }, [data.buffer]);
 						}
-						if (complete) xr.pages.add(page);
-					})
+					}
+				};
+				void (async () => {
+					let activeXref = xr;
+					if (!activeXref && lazyTail !== null) {
+						const initialSeeds = docSource?.kind === "url" ? [...(docSource.seeds ?? []), ...sharedSeeds] : [];
+						const loaded = await loadRangeXref(url, docLength, lazyTail, initialSeeds, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal);
+						if (cancelled || destroyed || dead || blob || ac.signal.aborted) return;
+						if (!loaded) {
+							lazyXrefTailStart = null;
+							return;
+						}
+						rangeXref = loaded.rangeXref;
+						lazyXrefTailStart = null;
+						activeXref = loaded.rangeXref;
+						broadcastRuns(activeXref, loaded.runs);
+					}
+					if (!activeXref) return;
+					const { runs, complete } = await prefetchPageFromXref(activeXref, url, page, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal);
+					if (cancelled || destroyed || dead || blob || !rangeXref) return;
+					broadcastRuns(activeXref, runs);
+					if (complete) activeXref.pages.add(page);
+				})()
 					.catch(() => {})
 					.finally(() => {
 						network.signal.removeEventListener("abort", onNetworkAbort);

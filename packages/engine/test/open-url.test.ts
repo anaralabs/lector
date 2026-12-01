@@ -613,3 +613,225 @@ test("openUrl retains rangeXref and prefetchPageFromXref coalesces post-open jum
 		},
 	);
 });
+
+test("loadRangeXref and openUrl handle linearized >4.3 MiB head xrefs, >64 KiB /Prev tables, and 5-hop /Prev chains", async () => {
+	const { loadRangeXref } = await import("../src/viewer.ts");
+	const enc = (s: string) => new TextEncoder().encode(s);
+
+	// Build a ~5.2 MiB synthetic linearized PDF:
+	// - Head linearized dict + first-page xref at byte ~200 whose /Prev points to a >64 KiB classic xref table (~3,600 entries = ~72 KiB) near EOF.
+	// - Tail startxref points back to the head xref (~5.2 MiB before tailStart, exceeding MAX_XREF_BYTES = 4 MiB).
+	const parts: Uint8Array[] = [];
+	let cur = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cur += b.length;
+	};
+	push(enc("%PDF-1.7\n"));
+	// Pad body with a 5 MiB stream object 50 so tailStart - headXrefAt > 4 MiB.
+	const headLinOff = cur;
+	push(enc(`1 0 obj\n<< /Linearized 1 /L 0000000000 /H [ 500 100 ] /O 3 /E 1000 /N 2 /T 0000000000 >>\nendobj\n`));
+	const headXrefAt = cur;
+	const headXrefPlaceholder = `xref\n0 2\n0000000000 65535 f \n${String(headLinOff).padStart(10, "0")} 00000 n \ntrailer\n<< /Size 3605 /Root 2 0 R /Prev 0000000000 >>\nstartxref\n0\n%%EOF\n`;
+	const headXrefOffsetInParts = parts.length;
+	push(enc(headXrefPlaceholder));
+
+	const offsets = new Map<number, number>();
+	const addObj = (num: number, body: string | Uint8Array) => {
+		offsets.set(num, cur);
+		push(enc(`${num} 0 obj\n`));
+		push(typeof body === "string" ? enc(body) : body);
+		push(enc("\nendobj\n"));
+	};
+	addObj(2, "<< /Type /Catalog /Pages 4 0 R >>");
+	addObj(3, "<< /Type /Page /Parent 4 0 R /Contents 6 0 R >>");
+	addObj(4, "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>");
+	addObj(5, "<< /Type /Page /Parent 4 0 R /Contents 7 0 R >>");
+	addObj(6, "<< /Length 8 >>\nstream\n01234567\nendstream");
+	addObj(7, "<< /Length 8 >>\nstream\n76543210\nendstream");
+	// 5 MiB payload so fileLength > 5 MiB and tailStart - headXrefAt > 4 MiB.
+	const big = new Uint8Array(5 * 1024 * 1024);
+	addObj(8, new Uint8Array([...enc(`<< /Length ${big.length} >>\nstream\n`), ...big, ...enc("\nendstream")]));
+
+	// Large >64 KiB classic /Prev xref table (~3,600 entries = ~72 KiB).
+	const mainXrefAt = cur;
+	const totalObjs = 3605;
+	const lines: string[] = [`xref\n0 ${totalObjs}\n0000000000 65535 f \n`];
+	for (let i = 1; i < totalObjs; i++) {
+		const o = offsets.get(i);
+		lines.push(o !== undefined ? `${String(o).padStart(10, "0")} 00000 n \n` : `0000000000 65535 f \n`);
+	}
+	lines.push(`trailer\n<< /Size ${totalObjs} /Root 2 0 R >>\nstartxref\n${headXrefAt}\n%%EOF\n`);
+	const mainXrefBytes = enc(lines.join(""));
+	assert.ok(mainXrefBytes.length > 65536, `main /Prev xref table must exceed 64 KiB (got ${mainXrefBytes.length})`);
+	push(mainXrefBytes);
+
+	const totalLen = cur;
+	// Patch /L, /T, and /Prev with exact same-width 10-digit numbers so no offsets shift.
+	parts[1] = enc(`1 0 obj\n<< /Linearized 1 /L ${String(totalLen).padStart(10, "0")} /H [ 500 100 ] /O 3 /E 1000 /N 2 /T ${String(mainXrefAt).padStart(10, "0")} >>\nendobj\n`);
+	parts[headXrefOffsetInParts] = enc(
+		`xref\n0 2\n0000000000 65535 f \n${String(headLinOff).padStart(10, "0")} 00000 n \ntrailer\n<< /Size 3605 /Root 2 0 R /Prev ${String(mainXrefAt).padStart(10, "0")} >>\nstartxref\n0\n%%EOF\n`,
+	);
+	const pdfBytes = new Uint8Array(totalLen);
+	let pos = 0;
+	for (const p of parts) {
+		pdfBytes.set(p, pos);
+		pos += p.length;
+	}
+
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], pdfBytes.length - 1);
+			return new Response(pdfBytes.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${pdfBytes.length}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const tailStart = Math.floor(Math.max(0, pdfBytes.length - 65536) / 16384) * 16384;
+			const headSeed: [number, Uint8Array] = [0, pdfBytes.subarray(0, 65536)];
+			const tailSeed: [number, Uint8Array] = [tailStart, pdfBytes.subarray(tailStart)];
+			const loaded = await loadRangeXref(
+				"https://example.test/lin-5mb.pdf",
+				pdfBytes.length,
+				tailStart,
+				[headSeed, tailSeed],
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				new AbortController().signal,
+			);
+			assert.ok(loaded, "loadRangeXref parsed linearized head xref (>4.3 MiB before tail) and >64 KiB /Prev table");
+			assert.equal(loaded.rangeXref.completeXref, true);
+			assert.equal(loaded.rangeXref.xref.offsets.get(5), offsets.get(5), "page 2 object offset resolved from >64 KiB /Prev table");
+			const jump = await prefetchPageFromXref(loaded.rangeXref, "https://example.test/lin-5mb.pdf", 1, { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+			assert.equal(jump.complete, true, "prefetchPageFromXref resolved page 2 using lazily loaded linearized RangeXref");
+		},
+	);
+
+	// 5-hop /Prev chain (> old 3-hop cap, <= 8-hop cap) resolves root object in earliest revision.
+	const hops: Uint8Array[] = [];
+	let hCur = 0;
+	const hPush = (s: string) => {
+		const b = enc(s);
+		hops.push(b);
+		hCur += b.length;
+	};
+	hPush("%PDF-1.7\n");
+	const catOff = hCur;
+	hPush("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+	const pagesOff = hCur;
+	hPush("2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+	const pageOff = hCur;
+	hPush("3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+	let prev = hCur;
+	hPush(`xref\n0 4\n0000000000 65535 f \n${String(catOff).padStart(10, "0")} 00000 n \n${String(pagesOff).padStart(10, "0")} 00000 n \n${String(pageOff).padStart(10, "0")} 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n${prev}\n%%EOF\n`);
+	for (let hop = 0; hop < 5; hop++) {
+		const nextAt = hCur;
+		hPush(`xref\n0 1\n0000000000 65535 f \ntrailer << /Size 4 /Root 1 0 R /Prev ${prev} >>\nstartxref\n${nextAt}\n%%EOF\n`);
+		prev = nextAt;
+	}
+	const hopBytes = new Uint8Array(hCur);
+	let hp = 0;
+	for (const b of hops) {
+		hopBytes.set(b, hp);
+		hp += b.length;
+	}
+	const loaded5 = await loadRangeXref("https://example.test/5hops.pdf", hopBytes.length, 0, [[0, hopBytes]], { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+	assert.ok(loaded5, "5-hop /Prev chain parsed cleanly");
+	assert.equal(loaded5.rangeXref.completeXref, true, "5-hop /Prev chain stays complete under 8-hop cap");
+	assert.equal(loaded5.rangeXref.xref.offsets.get(3), pageOff, "earliest revision page object resolved after 5 hops");
+
+	// Linearized <= 4.25 MiB PDF (3 MiB) whose head xref is in [0, 64 KiB) and /Prev main xref is in tail must fetch 0 bytes!
+	const smallParts: Uint8Array[] = [];
+	let sCur = 0;
+	const sPush = (b: Uint8Array) => {
+		smallParts.push(b);
+		sCur += b.length;
+	};
+	sPush(enc("%PDF-1.7\n"));
+	const sLinOff = sCur;
+	sPush(enc(`1 0 obj\n<< /Linearized 1 /L 0000000000 /H [ 500 100 ] /O 3 /E 1000 /N 1 /T 0000000000 >>\nendobj\n`));
+	const sHeadXref = sCur;
+	const sHeadIdx = smallParts.length;
+	sPush(enc(`xref\n0 2\n0000000000 65535 f \n${String(sLinOff).padStart(10, "0")} 00000 n \ntrailer\n<< /Size 4 /Root 2 0 R /Prev 0000000000 >>\nstartxref\n0\n%%EOF\n`));
+	const sCatOff = sCur;
+	sPush(enc("2 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n"));
+	const sPad = new Uint8Array(2_800_000);
+	sPush(new Uint8Array([...enc(`3 0 obj\n<< /Type /Pages /Count 1 /Kids [2 0 R] /Pad (`), ...sPad, ...enc(") >>\nendobj\n")]));
+	const sMainXref = sCur;
+	sPush(enc(`xref\n0 4\n0000000000 65535 f \n${String(sLinOff).padStart(10, "0")} 00000 n \n${String(sCatOff).padStart(10, "0")} 00000 n \n0000000000 65535 f \ntrailer\n<< /Size 4 /Root 2 0 R >>\nstartxref\n${sHeadXref}\n%%EOF\n`));
+	smallParts[1] = enc(`1 0 obj\n<< /Linearized 1 /L ${String(sCur).padStart(10, "0")} /H [ 500 100 ] /O 3 /E 1000 /N 1 /T ${String(sMainXref).padStart(10, "0")} >>\nendobj\n`);
+	smallParts[sHeadIdx] = enc(`xref\n0 2\n0000000000 65535 f \n${String(sLinOff).padStart(10, "0")} 00000 n \ntrailer\n<< /Size 4 /Root 2 0 R /Prev ${String(sMainXref).padStart(10, "0")} >>\nstartxref\n0\n%%EOF\n`);
+	const smallPdf = new Uint8Array(sCur);
+	let sp = 0;
+	for (const b of smallParts) {
+		smallPdf.set(b, sp);
+		sp += b.length;
+	}
+	const smallNet = { requests: 0, firstByteAt: 0, bytes: 0 };
+	const sTailStart = Math.floor(Math.max(0, smallPdf.length - 65536) / 16384) * 16384;
+	const smallLoaded = await loadRangeXref(
+		"https://example.test/lin-3mb.pdf",
+		smallPdf.length,
+		sTailStart,
+		[
+			[0, smallPdf.subarray(0, 65536)],
+			[sTailStart, smallPdf.subarray(sTailStart)],
+		],
+		smallNet,
+		new AbortController().signal,
+	);
+	assert.ok(smallLoaded, "3 MiB linearized PDF parsed cleanly");
+	assert.equal(smallNet.requests, 0, "3 MiB linearized PDF with head/tail seeds must fetch 0 extra bytes");
+	assert.equal(smallLoaded.runs.length, 0);
+
+	// openUrl(fileSize > RACE_FILE_MAX) on linearized PDF with firstPage=true emits lazyXrefTailStart instead of blocking open.
+	const fakeBigSize = RACE_FILE_MAX + 2 * 1024 * 1024;
+	const linHeader = enc(`%PDF-1.7\n1 0 obj\n<< /Linearized 1 /L ${fakeBigSize} /H [ 500 100 ] /O 3 /E 1000 /N 10 /T ${fakeBigSize - 500} >>\nendobj\n`);
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const len = parsed[1] - parsed[0] + 1;
+			const buf = new Uint8Array(len);
+			if (parsed[0] === 0) buf.set(linHeader.subarray(0, Math.min(len, linHeader.length)), 0);
+			return new Response(buf, {
+				status: 206,
+				headers: { "Content-Range": `bytes ${parsed[0]}-${parsed[1]}/${fakeBigSize}`, "Content-Length": String(len) },
+			});
+		},
+		async () => {
+			const opened = await openUrl("https://example.test/lin-big.pdf", true, true, 0, new AbortController().signal, { requests: 0, firstByteAt: 0, bytes: 0 }, fakeBigSize);
+			assert.ok("seeds" in opened && opened.lazyXrefTailStart !== undefined, "openUrl emits lazyXrefTailStart for linearized firstPage open");
+			assert.equal(opened.rangeXref, undefined, "linearized firstPage open does not eagerly parse xref");
+		},
+	);
+
+	// Unsupported /Filter /ASCII85Decode xref stream outside tail must fail in 1 fetch (no 4 MiB retry storm).
+	const badNet = { requests: 0, firstByteAt: 0, bytes: 0 };
+	const badLen = 10 * 1024 * 1024;
+	const badTailStart = Math.floor((badLen - 65536) / 16384) * 16384;
+	const badTail = new Uint8Array(badLen - badTailStart);
+	const badEof = enc(`startxref\n100000\n%%EOF\n`);
+	badTail.set(badEof, badTail.length - badEof.length);
+	const badObj = enc(`5 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Filter /ASCII85Decode /Length 999999 >>\nstream\nabcd`);
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const len = parsed[1] - parsed[0] + 1;
+			const buf = new Uint8Array(len);
+			if (parsed[0] <= 100000 && parsed[1] >= 100000) {
+				buf.set(badObj.subarray(0, Math.min(badObj.length, len - (100000 - parsed[0]))), 100000 - parsed[0]);
+			}
+			return new Response(buf, {
+				status: 206,
+				headers: { "Content-Range": `bytes ${parsed[0]}-${parsed[1]}/${badLen}`, "Content-Length": String(len) },
+			});
+		},
+		async () => {
+			const res = await loadRangeXref("https://example.test/bad-xref.pdf", badLen, badTailStart, [[badTailStart, badTail]], badNet, new AbortController().signal);
+			assert.equal(res, null);
+			assert.equal(badNet.requests, 1, `unsupported xref must stop after 1 window fetch, got ${badNet.requests}`);
+		},
+	);
+});

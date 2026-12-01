@@ -27,31 +27,65 @@ export interface ParsedXref {
 	xrefStm?: number;
 }
 
+const isPdfDelim = (ch: number) =>
+	ch <= 0x20 || ch === 0x2f || ch === 0x3c || ch === 0x3e || ch === 0x5b || ch === 0x5d || ch === 0x28 || ch === 0x29 || ch === 0x25;
+
+/** Skips PDF whitespace and `%...` line comments starting at `pos`. */
+function skipWsAndComments(text: string, pos: number): number {
+	while (pos < text.length) {
+		const ch = text.charCodeAt(pos);
+		if (ch <= 0x20) {
+			pos++;
+		} else if (ch === 0x25) {
+			while (pos < text.length && text.charCodeAt(pos) !== 0x0a && text.charCodeAt(pos) !== 0x0d) pos++;
+		} else {
+			break;
+		}
+	}
+	return pos;
+}
+
+export type ParseXrefResult =
+	| { status: "ok"; xref: ParsedXref }
+	| { status: "truncated" }
+	| { status: "invalid" };
+
 /**
- * Object number -> byte offset from a classic xref table at `at` in `bytes`
- * (which start at file offset `base`), plus its trailer. Null for an xref
- * stream or a table that is not all inside `bytes`.
+ * Detailed classic xref parser distinguishing `truncated` (ran off the end of
+ * `bytes` mid-table/trailer, so a larger Range window can complete it) from
+ * `invalid` (syntax/format mismatch that retrying with more bytes cannot fix).
  */
-export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXref | null {
-	if (at < base || at >= base + bytes.length) return null;
+export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number): ParseXrefResult {
+	if (at < base || at >= base + bytes.length) return { status: "invalid" };
 	const text = latin1(bytes.subarray(at - base));
-	if (!text.startsWith("xref")) return null;
+	let pos = skipWsAndComments(text, 0);
+	if (pos >= text.length) return { status: "truncated" };
+	if (!text.startsWith("xref", pos)) {
+		return "xref".startsWith(text.slice(pos)) ? { status: "truncated" } : { status: "invalid" };
+	}
+	if (pos + 4 < text.length && !isPdfDelim(text.charCodeAt(pos + 4))) return { status: "invalid" };
 	const offsets = new Map<number, number>();
 	const free = new Set<number>();
-	let pos = 4;
-	const section = /\s*(\d+)\s+(\d+)\s*/y;
+	pos += 4;
+	const section = /(\d+)\s+(\d+)\s*/y;
 	const entry = /(\d{10}) (\d{5}) ([nf])\s{0,2}/y;
 	for (;;) {
+		pos = skipWsAndComments(text, pos);
+		if (pos >= text.length) return { status: "truncated" };
 		section.lastIndex = pos;
 		const s = section.exec(text);
-		if (!s) break;
+		if (!s) {
+			if (/^\d+\s*$/.test(text.slice(pos))) return { status: "truncated" };
+			break;
+		}
 		pos = section.lastIndex;
 		const first = Number(s[1]);
 		const count = Number(s[2]);
 		for (let i = 0; i < count; i++) {
+			if (pos + 18 > text.length) return { status: "truncated" };
 			entry.lastIndex = pos;
 			const e = entry.exec(text);
-			if (!e) return null;
+			if (!e) return { status: "invalid" };
 			pos = entry.lastIndex;
 			const num = first + i;
 			if (offsets.has(num) || free.has(num)) continue;
@@ -59,21 +93,55 @@ export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXr
 			else free.add(num);
 		}
 	}
-	const trailer = /^\s*trailer\s*(<<[\s\S]*?>>)\s*startxref/.exec(text.slice(pos))?.[1];
-	if (!trailer) return null;
+	pos = skipWsAndComments(text, pos);
+	if (pos >= text.length) return { status: "truncated" };
+	if (!text.startsWith("trailer", pos)) {
+		return "trailer".startsWith(text.slice(pos)) ? { status: "truncated" } : { status: "invalid" };
+	}
+	if (pos + 7 < text.length && !isPdfDelim(text.charCodeAt(pos + 7))) return { status: "invalid" };
+	pos = skipWsAndComments(text, pos + 7);
+	if (pos + 2 > text.length) return { status: "truncated" };
+	if (text.charCodeAt(pos) !== 0x3c || text.charCodeAt(pos + 1) !== 0x3c) return { status: "invalid" };
+	const dictRes = extractDict(text, pos);
+	if (!dictRes) return { status: "truncated" };
+	const afterTrailer = skipWsAndComments(text, dictRes.end);
+	if (afterTrailer >= text.length) return { status: "truncated" };
+	if (!text.startsWith("startxref", afterTrailer)) {
+		return "startxref".startsWith(text.slice(afterTrailer)) ? { status: "truncated" } : { status: "invalid" };
+	}
+	if (afterTrailer + 9 < text.length && !isPdfDelim(text.charCodeAt(afterTrailer + 9))) return { status: "invalid" };
+	const trailer = dictRes.dict;
 	const strippedTrailer = stripStrings(trailer);
 	const prev = numOf(strippedTrailer, "Prev");
 	const xrefStm = numOf(strippedTrailer, "XRefStm");
-	return { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) };
+	return {
+		status: "ok",
+		xref: { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) },
+	};
 }
 
-/** Replaces literal `(...)` and hex `<...>` string contents with spaces so key regexes cannot match inside string values. */
+/**
+ * Object number -> byte offset from a classic xref table at `at` in `bytes`
+ * (which start at file offset `base`), plus its trailer. Null for an xref
+ * stream or a table that is not all inside `bytes`.
+ */
+export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXref | null {
+	const res = parseXrefDetailed(bytes, base, at);
+	return res.status === "ok" ? res.xref : null;
+}
+
+/** Replaces literal `(...)`, hex `<...>` string contents, and `%...` comments with spaces so key regexes cannot match inside them. */
 function stripStrings(dict: string): string {
 	let out = "";
 	let last = 0;
 	for (let i = 0; i < dict.length; i++) {
 		const ch = dict.charCodeAt(i);
-		if (ch === 0x28) {
+		if (ch === 0x25) {
+			out += dict.slice(last, i) + " ";
+			while (i < dict.length && dict.charCodeAt(i) !== 0x0a && dict.charCodeAt(i) !== 0x0d) i++;
+			last = i;
+			i--;
+		} else if (ch === 0x28) {
 			out += dict.slice(last, i) + " ";
 			let pDepth = 1;
 			i++;
@@ -126,13 +194,28 @@ function numArrayOf(dict: string, key: string): number[] | null {
 	return [...m[1]!.matchAll(/\d+/g)].map((x) => Number(x[0]));
 }
 
-/** Extracts the balanced `<< ... >>` dictionary starting at or after `from`, skipping literal and hex strings. */
+/** Extracts the balanced `<< ... >>` dictionary starting at or after `from`, skipping literal/hex strings and comments. */
 function extractDict(text: string, from = 0): { dict: string; end: number } | null {
-	const start = text.indexOf("<<", from);
+	let start = -1;
+	for (let i = from; i < text.length; i++) {
+		const ch = text.charCodeAt(i);
+		if (ch === 0x25) {
+			while (i < text.length && text.charCodeAt(i) !== 0x0a && text.charCodeAt(i) !== 0x0d) i++;
+			continue;
+		}
+		if (ch === 0x3c && i + 1 < text.length && text.charCodeAt(i + 1) === 0x3c) {
+			start = i;
+			break;
+		}
+	}
 	if (start < 0) return null;
 	let depth = 0;
 	for (let i = start; i < text.length; i++) {
 		const ch = text.charCodeAt(i);
+		if (ch === 0x25) {
+			while (i < text.length && text.charCodeAt(i) !== 0x0a && text.charCodeAt(i) !== 0x0d) i++;
+			continue;
+		}
 		if (ch === 0x28) {
 			// Literal string (...) with nested parens and backslash escapes.
 			let pDepth = 1;
@@ -249,67 +332,91 @@ function readBigEndian(bytes: Uint8Array, pos: number, width: number): number {
 }
 
 /**
- * Parses either a classic xref table or a PDF 1.5+ `/Type /XRef` stream at `at`
- * within `bytes` (starting at file offset `base`).
+ * Detailed async xref parser (classic table or PDF 1.5+ `/Type /XRef` stream)
+ * that returns `{ status: "truncated" }` only when reading past the end of
+ * `bytes` prevented completing an otherwise supported xref.
  */
-export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number): Promise<ParsedXref | null> {
-	if (at < base || at >= base + bytes.length) return null;
-	const classic = parseXref(bytes, base, at);
-	if (classic) return classic;
+export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at: number): Promise<ParseXrefResult> {
+	if (at < base || at >= base + bytes.length) return { status: "invalid" };
+	const classic = parseXrefDetailed(bytes, base, at);
+	if (classic.status !== "invalid") return classic;
 	const local = at - base;
 	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 4096));
+	const headAtEof = local + headSlice.length >= bytes.length;
 	const headText = latin1(headSlice);
-	const objHead = /^\s*\d+\s+\d+\s+obj\b/.exec(headText);
-	if (!objHead) return null;
-	const dictRes = extractDict(headText, objHead[0].length);
-	if (!dictRes) return null;
+	const objStart = skipWsAndComments(headText, 0);
+	if (objStart >= headText.length) return headAtEof ? { status: "truncated" } : { status: "invalid" };
+	const objHead = /^\d+\s+\d+\s+obj\b/.exec(headText.slice(objStart));
+	if (!objHead) {
+		return headAtEof && /^\d+(?:\s+(?:\d+(?:\s+(?:o|ob)?)?)?)?$/.test(headText.slice(objStart))
+			? { status: "truncated" }
+			: { status: "invalid" };
+	}
+	const dictStart = skipWsAndComments(headText, objStart + objHead[0].length);
+	if (dictStart >= headText.length || (dictStart + 1 === headText.length && headText.charCodeAt(dictStart) === 0x3c)) {
+		return headAtEof ? { status: "truncated" } : { status: "invalid" };
+	}
+	if (headText.charCodeAt(dictStart) !== 0x3c || headText.charCodeAt(dictStart + 1) !== 0x3c) {
+		return { status: "invalid" };
+	}
+	const dictRes = extractDict(headText, dictStart);
+	if (!dictRes) return headAtEof ? { status: "truncated" } : { status: "invalid" };
 	const { dict, end: dictEnd } = dictRes;
 	const clean = stripStrings(dict);
-	if (!/\/Type\s*\/XRef\b/.test(clean)) return null;
+	if (!/\/Type\s*\/XRef\b/.test(clean)) return { status: "invalid" };
 	const w = numArrayOf(clean, "W");
 	const size = numOf(clean, "Size");
-	if (!w || w.length !== 3 || size === null) return null;
+	if (!w || w.length !== 3 || size === null) return { status: "invalid" };
 	const [w0, w1, w2] = w as [number, number, number];
 	const entryWidth = w0 + w1 + w2;
-	if (entryWidth <= 0 || entryWidth > 24) return null;
-	const streamKw = /^\s*stream(\r\n|\n|\r)/.exec(headText.slice(dictEnd));
-	if (!streamKw) return null;
-	const streamStart = local + dictEnd + streamKw[0].length;
+	if (entryWidth <= 0 || entryWidth > 24) return { status: "invalid" };
+	// Reject unsupported filters/predictors/indirect decode keys before checking stream truncation
+	// so callers never grow Range windows for an unsupported xref stream.
+	if (INDIRECT_DECODE_KEY.test(clean)) return { status: "invalid" };
+	const isFlate = SINGLE_FLATE.test(clean);
+	if (!isFlate && /\/Filter\b/.test(clean)) return { status: "invalid" };
+	const predictor = numOf(clean, "Predictor") ?? 1;
+	if (predictor >= 10 && predictor <= 15) {
+		if ((numOf(clean, "Colors") ?? 1) !== 1 || (numOf(clean, "BitsPerComponent") ?? 8) !== 8) return { status: "invalid" };
+	} else if (predictor !== 1) {
+		return { status: "invalid" };
+	}
+	const hasIndex = /\/Index\b/.test(clean);
+	const parsedIndex = numArrayOf(clean, "Index");
+	if (hasIndex && !parsedIndex) return { status: "invalid" };
+	const index = parsedIndex ?? [0, size];
+	if (index.length < 2 || index.length % 2 !== 0) return { status: "invalid" };
+	const streamKwPos = skipWsAndComments(headText, dictEnd);
+	const streamKw = /^stream(\r\n|\n|\r)/.exec(headText.slice(streamKwPos));
+	if (!streamKw) {
+		return headAtEof && (streamKwPos >= headText.length || "stream".startsWith(headText.slice(streamKwPos)) || /^stream\r?$/.test(headText.slice(streamKwPos)))
+			? { status: "truncated" }
+			: { status: "invalid" };
+	}
+	const streamStart = local + streamKwPos + streamKw[0].length;
 	const declaredLen = numOf(clean, "Length");
 	let streamEnd: number;
 	if (declaredLen !== null) {
 		streamEnd = streamStart + declaredLen;
-		if (streamEnd > bytes.length) return null;
+		if (streamEnd > bytes.length) return { status: "truncated" };
 	} else {
 		const tailText = latin1(bytes.subarray(streamStart));
 		const endIdx = tailText.indexOf("endstream");
-		if (endIdx < 0) return null;
+		if (endIdx < 0) return { status: "truncated" };
 		streamEnd = trimStreamEnd(bytes, streamStart, streamStart + endIdx);
 	}
-	if (INDIRECT_DECODE_KEY.test(clean)) return null;
 	let raw = bytes.subarray(streamStart, streamEnd);
-	if (SINGLE_FLATE.test(clean)) {
+	if (isFlate) {
 		const inflated = await inflateZlib(raw);
-		if (!inflated) return null;
+		if (!inflated) return { status: "invalid" };
 		raw = inflated;
-	} else if (/\/Filter\b/.test(clean)) {
-		return null;
 	}
-	const predictor = numOf(clean, "Predictor") ?? 1;
 	if (predictor >= 10 && predictor <= 15) {
-		if ((numOf(clean, "Colors") ?? 1) !== 1 || (numOf(clean, "BitsPerComponent") ?? 8) !== 8) return null;
 		const cols = numOf(clean, "Columns") ?? 1;
 		const unfiltered = unfilterPng(raw, cols);
-		if (!unfiltered) return null;
+		if (!unfiltered) return { status: "invalid" };
 		raw = unfiltered;
-	} else if (predictor !== 1) {
-		return null;
 	}
-	const hasIndex = /\/Index\b/.test(clean);
-	const parsedIndex = numArrayOf(clean, "Index");
-	if (hasIndex && !parsedIndex) return null;
-	const index = parsedIndex ?? [0, size];
-	if (index.length < 2 || index.length % 2 !== 0) return null;
 	const offsets = new Map<number, number>();
 	const compressed = new Map<number, [number, number]>();
 	const free = new Set<number>();
@@ -318,7 +425,7 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 		const first = index[s]!;
 		const count = index[s + 1]!;
 		for (let i = 0; i < count; i++) {
-			if (pos + entryWidth > raw.length) return null;
+			if (pos + entryWidth > raw.length) return { status: "invalid" };
 			const type = w0 === 0 ? 1 : readBigEndian(raw, pos, w0);
 			const f1 = w1 > 0 ? readBigEndian(raw, pos + w0, w1) : 0;
 			const f2 = w2 > 0 ? readBigEndian(raw, pos + w0 + w1, w2) : 0;
@@ -331,7 +438,16 @@ export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number
 		}
 	}
 	const prev = numOf(clean, "Prev");
-	return { offsets, compressed, ...(free.size > 0 && { free }), trailer: dict, ...(prev !== null && { prev }) };
+	return { status: "ok", xref: { offsets, compressed, ...(free.size > 0 && { free }), trailer: dict, ...(prev !== null && { prev }) } };
+}
+
+/**
+ * Parses either a classic xref table or a PDF 1.5+ `/Type /XRef` stream at `at`
+ * within `bytes` (starting at file offset `base`).
+ */
+export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number): Promise<ParsedXref | null> {
+	const res = await parseXrefAsyncDetailed(bytes, base, at);
+	return res.status === "ok" ? res.xref : null;
 }
 
 /**
@@ -486,9 +602,6 @@ interface DictKeyValue {
 	inline?: string;
 	arrayRefs?: number[];
 }
-
-const isPdfDelim = (ch: number) =>
-	ch <= 0x20 || ch === 0x2f || ch === 0x3c || ch === 0x3e || ch === 0x5b || ch === 0x5d || ch === 0x28 || ch === 0x29 || ch === 0x25;
 
 /** Reads a top-level `/Key` value (indirect ref, inline `<< ... >>`, or ref array `[ ... ]`) from a PDF dictionary. */
 function extractTopLevelKey(text: string, key: string): DictKeyValue | null {
@@ -720,7 +833,25 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 			const res = extractTopLevelKey(node, "Resources");
 			if (res) inheritedResources = res;
 		}
-		const kids = node ? kidsOf(node) : null;
+		let kids = node ? kidsOf(node) : null;
+		if (!kids && node) {
+			const kidsSpec = extractTopLevelKey(node, "Kids");
+			if (kidsSpec?.arrayRefs) {
+				kids = kidsSpec.arrayRefs;
+			} else if (kidsSpec?.ref !== undefined) {
+				const kidsOff = offsetOf(kidsSpec.ref);
+				if (kidsOff !== undefined) pushOffset(kidsOff);
+				const kidsText = await readObjText(kidsSpec.ref);
+				if (kidsText) {
+					const cleanKids = stripStrings(kidsText);
+					const arrStart = cleanKids.indexOf("[");
+					const arrEnd = arrStart >= 0 ? cleanKids.lastIndexOf("]") : -1;
+					if (arrStart >= 0 && arrEnd > arrStart) {
+						kids = [...cleanKids.slice(arrStart + 1, arrEnd).matchAll(/(\d+)\s+\d+\s+R\b/g)].map((k) => Number(k[1]));
+					}
+				}
+			}
+		}
 		if (!kids || kids.length === 0) return null;
 		const kidAt = kids.map((k) => offsetOf(k));
 		if (kidAt.some((o) => o === undefined)) return null;
@@ -889,8 +1020,8 @@ export async function pagePathResources(
 			if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
 		}
 		if (depth >= 2 || newRefs.length === 0) return;
-		// Probe headers in parallel to discover nested /Subtype /Form XObjects (e.g. embedded LaTeX figures).
-		// Skip probing when a Form already expanded into many leaf images (> MAX_FORM_PROBES_NESTED at depth 1).
+		// Probe headers in parallel to discover nested /Subtype /Form XObjects (e.g. embedded LaTeX figures)
+		// and image /SMask / /Mask streams without extra round trips.
 		if (depth === 1 && newRefs.length > MAX_FORM_PROBES_NESTED) return;
 		const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
 		const toProbe: [number, number][] = [];
@@ -907,8 +1038,20 @@ export async function pagePathResources(
 			const text = objectText(raw, toProbe[i]![0]);
 			if (!text) continue;
 			const head = extractDict(text);
-			if (!head || !/\/Subtype\s*\/Form\b/.test(stripStrings(head.dict))) continue;
-			await collectXObjects(head.dict, depth + 1, null);
+			if (!head) continue;
+			const cleanHead = stripStrings(head.dict);
+			if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
+				await collectXObjects(head.dict, depth + 1, null);
+			} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
+				for (const maskKey of ["SMask", "Mask"] as const) {
+					const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
+					if (maskRef !== undefined && !visitedXObj.has(maskRef) && visitedXObj.size < MAX_XOBJECT_REFS) {
+						visitedXObj.add(maskRef);
+						const sp = spanOf(maskRef);
+						if (sp) xobjSpans.push(sp);
+					}
+				}
+			}
 		}
 	};
 
