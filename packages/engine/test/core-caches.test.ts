@@ -845,7 +845,7 @@ test("remote mode edge cases: pre-paint remote:false resumes backgroundSizes aft
 	}
 });
 
-test("exact search stops locally before loading nextPage and remote search paces prefetch to AHEAD=2", async () => {
+test("exact search stops locally before loading nextPage and remote search paces prefetch to AHEAD=4", async () => {
 	// 1. Exact search where page 0 is cached with >limit hits must NOT request page 1 (nextPage) or prefetch pages 1..5.
 	{
 		const { port, core, ask } = makeCore(10);
@@ -894,7 +894,7 @@ test("exact search stops locally before loading nextPage and remote search paces
 		}
 	}
 
-	// 2. Remote Range mode paces search text prefetch to AHEAD=2 (instead of 6) across a multi-worker pool,
+	// 2. Remote Range mode paces search text prefetch to one page per active worker (up to 4, instead of 6),
 	// and fetchingWhole pauses uncached Range text fetches until remote:false (or fallback) arrives.
 	{
 		const canvas = fake2dCanvas();
@@ -930,19 +930,21 @@ test("exact search stops locally before loading nextPage and remote search paces
 			const searchP = askMulti(10, { type: "search-results", query: "missing", limit: 5, threshold: 1 });
 			await new Promise((r) => setTimeout(r, 0));
 			const pendingRemote = [...(core as unknown as { textPending: Map<number, number> }).textPending.keys()].sort((a, b) => a - b);
-			assert.deepEqual(pendingRemote, [0, 1], `remote search must cap prefetch at AHEAD=2, got ${JSON.stringify(pendingRemote)}`);
+			assert.deepEqual(pendingRemote, [0, 1, 2, 3], `remote search must cap prefetch at AHEAD=4, got ${JSON.stringify(pendingRemote)}`);
 
-			// Release remote mode (simulating full Blob arrival): next page expands prefetch back to AHEAD=6.
+			// Release remote mode (simulating full Blob arrival): reply to pages 0 and 1 while preserving pages 2..3 in flight, then next page expands prefetch back to AHEAD=6.
 			core.command({ type: "remote", on: false });
 			for (const p of ports) {
+				const keep: typeof p.sent = [];
 				while (p.sent.length) {
 					const m = p.sent.shift()!;
-					if (m.t === "text" && m.page === 0) {
-						p.reply({ t: "text", id: m.id, page: 0, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
-					} else if (m.t === "text" && m.page === 1) {
-						p.reply({ t: "text", id: m.id, page: 1, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					if (m.t === "text" && (m.page === 0 || m.page === 1)) {
+						p.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+					} else {
+						keep.push(m);
 					}
 				}
+				p.sent.push(...keep);
 			}
 			await new Promise((r) => setTimeout(r, 10));
 			const pendingAfterLocal = (core as unknown as { textPending: Map<number, number> }).textPending;

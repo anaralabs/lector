@@ -2269,9 +2269,9 @@ export class ViewerCore {
 		};
 		const AHEAD = 6;
 		const prefetchAhead = (fromIndex: number) => {
-			// In remote Range mode (large >32 MiB docs without whole-file handoff), cap look-ahead at 2
-			// so Range XHRs stay pipelined without saturating the connection across all 4 workers.
-			const ahead = this.pool.affinity ? 2 : AHEAD;
+			// In remote Range mode (without whole-file handoff), cap look-ahead at one page per active worker (up to 4)
+			// so Range XHRs stay pipelined across workers without queuing redundant pages per worker.
+			const ahead = this.pool.affinity ? Math.max(1, Math.min(4, this.pool.workers)) : AHEAD;
 			for (let k = fromIndex; k < Math.min(pages.length, fromIndex + ahead); k++) {
 				if (cachedFolded(pages[k]!) === null) this.requestText(pages[k]!, 500 + k);
 			}

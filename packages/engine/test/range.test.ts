@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { abandonWhole, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, raceResourcePlan, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS } from "../src/range.ts";
+import { abandonWhole, abandonWholeSearch, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, raceResourcePlan, RANGES_BESIDE_AFTER_MS, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS, WHOLE_SEARCH_MAX_WAIT_MS } from "../src/range.ts";
 
 test("Content-Range total, including when CORS hides it", () => {
 	assert.equal(totalFromContentRange("bytes 0-1023/52428800"), 52428800);
@@ -163,4 +163,28 @@ test("raceResourcePlan stops competing whole-file streams for heavy figure prefe
 	assert.equal(raceResourcePlan({ rangeBytes: 12 * MB, received: 2 * MB, length: 15 * MB, elapsedMs: 200, rttMs: 50 }), "whole");
 	// Fast 500 Mbps link where whole file finishes nearly as fast as range RTT + transfer: finish whole download cleanly.
 	assert.equal(raceResourcePlan({ rangeBytes: 6 * MB, received: 7 * MB, length: 14.4 * MB, elapsedMs: 112, rttMs: 50 }), "whole");
+});
+
+test("abandonWholeSearch releases slow whole-file search waits based on live body transfer rate", () => {
+	// Never abandons on non-finite inputs, before RANGES_BESIDE_AFTER_MS, with 0 bytes, or once complete.
+	assert.equal(abandonWholeSearch({ elapsedMs: Number.POSITIVE_INFINITY, received: 100 * 1024, length: 30 * MB }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: 500, received: 100 * 1024, length: Number.POSITIVE_INFINITY }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: Number.NaN, received: 100 * 1024, length: 30 * MB }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: RANGES_BESIDE_AFTER_MS - 1, received: 100 * 1024, length: 30 * MB }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: 500, received: 0, length: 30 * MB }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: 500, received: 30 * MB, length: 30 * MB }), false);
+	// 25 Mbps (~3.125 KB/ms): 28 MB remaining (~9.0s) stays paused; 32 MB remaining (~10.2s) abandons.
+	const rate25Mbps = (25e6 / 8) / 1000;
+	const rx300 = rate25Mbps * 300;
+	assert.equal(abandonWholeSearch({ elapsedMs: 300, received: rx300, length: 28.9e6 }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: 300, received: rx300, length: 33.1e6 }), true);
+	// 5 Mbps slow Wi-Fi: even a 10 MB file (~16s remaining) abandons promptly instead of freezing search.
+	const rx5Mbps = ((5e6 / 8) / 1000) * 300;
+	assert.equal(abandonWholeSearch({ elapsedMs: 300, received: rx5Mbps, length: 10e6 }), true);
+	// 100 Mbps fast link: 32 MiB file (~2.6s remaining) keeps waiting for whole-file swap.
+	const rx100Mbps = ((100e6 / 8) / 1000) * 300;
+	assert.equal(abandonWholeSearch({ elapsedMs: 300, received: rx100Mbps, length: RACE_FILE_MAX }), false);
+	// Exact boundary at WHOLE_SEARCH_MAX_WAIT_MS: <= stays paused, > abandons.
+	assert.equal(abandonWholeSearch({ elapsedMs: 1000, received: 1000, length: 1000 + WHOLE_SEARCH_MAX_WAIT_MS }), false);
+	assert.equal(abandonWholeSearch({ elapsedMs: 1000, received: 1000, length: 1001 + WHOLE_SEARCH_MAX_WAIT_MS }), true);
 });

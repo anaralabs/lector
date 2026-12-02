@@ -161,6 +161,20 @@ export function rangesBeside(s: { elapsedMs: number; received: number; length: n
 	return (s.length - s.received) / perMs > BESIDE_TRIPS * s.rttMs + BESIDE_BYTES / perMs;
 }
 
+/** Maximum remaining download time worth holding a Range search paused behind a whole-file fetch. */
+export const WHOLE_SEARCH_MAX_WAIT_MS = 9500;
+
+/**
+ * Whether an in-flight whole-file download is taking too long to hold a multi-page search paused behind it.
+ * Uses the body transfer rate once at least `RANGES_BESIDE_AFTER_MS` of body has streamed after the first byte.
+ */
+export function abandonWholeSearch(s: { elapsedMs: number; received: number; length: number }): boolean {
+	if (!Number.isFinite(s.elapsedMs) || !Number.isFinite(s.received) || !Number.isFinite(s.length)) return false;
+	if (s.elapsedMs < RANGES_BESIDE_AFTER_MS || s.received <= 0 || s.received >= s.length) return false;
+	const perMs = s.received / s.elapsedMs;
+	return (s.length - s.received) / perMs > WHOLE_SEARCH_MAX_WAIT_MS;
+}
+
 /** the least a worker's range read fetches (fewer round trips; costs some bytes on slow links) */
 export const RANGE_BLOCK = 256 * 1024;
 /** unit of a worker's block cache and of the main thread's seeds, so scattered objects cost little */
