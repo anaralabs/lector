@@ -28,7 +28,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -254,8 +254,20 @@ class ServerResponse extends Error {
 	}
 }
 
+export class SearchWholeAbandoned extends Error {
+	constructor() {
+		super("whole-file search wait abandoned");
+	}
+}
+
 /** The whole file. A dropped connection (before or mid-body) or a retryable status fetches it again; errors read as `fetchPdf`'s. */
-async function downloadPdf(url: string, init: RequestInit = {}, onResponse?: (res: Response) => void): Promise<Blob> {
+export async function downloadPdf(
+	url: string,
+	init: RequestInit = {},
+	onResponse?: (res: Response) => void,
+	onProgress?: (p: { elapsedMs: number; received: number; length: number }) => boolean,
+	expectedLength?: number,
+): Promise<Blob> {
 	try {
 		return await retrying(
 			async () => {
@@ -265,12 +277,38 @@ async function downloadPdf(url: string, init: RequestInit = {}, onResponse?: (re
 					void res.body?.cancel().catch(() => {});
 					throw new ServerResponse(res.status);
 				}
-				return await res.blob();
+				const reader = onProgress ? res.body?.getReader() : undefined;
+				if (!reader) return await res.blob();
+				const identity = (res.headers.get("Content-Encoding") ?? "identity") === "identity";
+				const headerLen = identity ? Number(res.headers.get("Content-Length") ?? "") : 0;
+				const totalLen = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : (expectedLength ?? 0);
+				const chunks: Uint8Array<ArrayBuffer>[] = [];
+				let received = 0;
+				let firstAt = 0;
+				try {
+					for (;;) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						if (value && value.byteLength > 0) {
+							chunks.push(value as Uint8Array<ArrayBuffer>);
+							received += value.byteLength;
+							firstAt ||= performance.now();
+							if (totalLen > 0 && onProgress!({ elapsedMs: performance.now() - firstAt, received, length: totalLen })) {
+								throw new SearchWholeAbandoned();
+							}
+						}
+					}
+				} catch (err) {
+					void reader.cancel().catch(() => {});
+					throw err;
+				}
+				return new Blob(chunks, { type: "application/pdf" });
 			},
-			(err) => (err instanceof ServerResponse ? retryableStatus(err.status) : isNetworkError(err)),
+			(err) => !(err instanceof SearchWholeAbandoned) && (err instanceof ServerResponse ? retryableStatus(err.status) : isNetworkError(err)),
 			{ signal: init.signal },
 		);
 	} catch (err) {
+		if (err instanceof SearchWholeAbandoned) throw err;
 		if (err instanceof ServerResponse) throw new EngineError(`Unexpected server response (${err.status}) while retrieving PDF "${url}".`, "fetch", "document-load", url);
 		throw new EngineError(`Failed to fetch PDF "${url}": ${String((err as Error)?.message ?? err)}`, "fetch", "document-load", url);
 	}
@@ -390,6 +428,8 @@ class FileStream {
 	received = 0;
 	/** stopped before the end: slower than range reads, failed, or no longer wanted */
 	stopped = false;
+	/** stopped specifically because search abandoned waiting on the whole-file stream */
+	abandonedForSearch = false;
 	/** bytes [0, seeded) were handed to the workers */
 	seeded = 0;
 	readonly whole: Promise<Blob | null>;
@@ -430,6 +470,7 @@ class FileStream {
 				this.firstAt ||= performance.now();
 				this.settle();
 				this.onData?.();
+				if (this.stopped) return null;
 				if (this.received >= this.length) continue;
 				const progress = { elapsedMs: performance.now() - this.firstAt, received: this.received, length: this.length, rttMs: this.rttMs };
 				if (this.onSlow && rangesBeside(progress)) {
@@ -1457,10 +1498,23 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		});
 		let fullFetch: Promise<Blob> | null = null;
 		let fullFetchUrgent = false;
+		let fullFetchRequired = false;
+		let wholeSearchReleased = true;
+		let wholeSearchAbandoned = false;
+		let deferredAutoFetch = false;
+		const releaseWholeSearchWait = () => {
+			if (wholeSearchReleased) return;
+			wholeSearchReleased = true;
+			if (!blob && !destroyed && !dead) command({ type: "remote", on: true, fetchingWhole: false });
+		};
 		const arrived = (b: Blob) => {
 			if (blob) return blob;
 			blob = b;
 			fullFetchUrgent = false;
+			fullFetchRequired = false;
+			wholeSearchReleased = true;
+			wholeSearchAbandoned = false;
+			deferredAutoFetch = false;
 			if (docSource?.kind === "url") docSource.seeds = undefined;
 			stream?.stop();
 			stream = null;
@@ -1475,25 +1529,63 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			command({ type: "remote", on: false });
 			return b;
 		};
-		const fetchAll = (urgent = false): Promise<Blob> => {
+		const fetchAll = (urgent = false, required = false): Promise<Blob> => {
 			if (blob) return Promise.resolve(blob);
 			if (urgent) fullFetchUrgent = true;
-			if (fullFetch) return fullFetch;
+			if (required) fullFetchRequired = true;
+			if (fullFetch) {
+				if (!required) return fullFetch;
+				return fullFetch.catch((err) => (err instanceof SearchWholeAbandoned ? fetchAll(false, true) : Promise.reject(err)));
+			}
 			// a racing download still running is the full fetch
 			if (stream && !stream.stopped) {
-				fullFetch = stream.whole.then((b) => {
+				const s = stream;
+				const prevOnData = s.onData;
+				s.onData = () => {
+					prevOnData?.();
+					if (fullFetchUrgent && urgentSearches.size > 0 && abandonWholeSearch({ elapsedMs: s.elapsedMs, received: s.received, length: s.length })) {
+						wholeSearchAbandoned = true;
+						deferredAutoFetch = true;
+						releaseWholeSearchWait();
+						if (!fullFetchRequired) {
+							s.abandonedForSearch = true;
+							s.stop();
+						}
+					}
+				};
+				fullFetch = s.whole.then((b) => {
 					fullFetch = null;
-					return b ? arrived(b) : fetchAll(fullFetchUrgent);
+					if (b) return arrived(b);
+					if (s.abandonedForSearch && !fullFetchRequired) {
+						fullFetchUrgent = false;
+						throw new SearchWholeAbandoned();
+					}
+					return fetchAll(fullFetchUrgent, fullFetchRequired);
 				});
 				return fullFetch;
 			}
 			const url = (docSource as { url: string }).url;
 			// Low priority for passive background caching; normal priority when full-document search explicitly needs all pages.
 			const init = fullFetchUrgent ? { signal: network.signal } : ({ priority: "low", signal: network.signal } as RequestInit);
-			fullFetch = downloadPdf(url, init).then(arrived, (err) => {
+			fullFetch = downloadPdf(
+				url,
+				init,
+				undefined,
+				(p) => {
+					if (fullFetchUrgent && urgentSearches.size > 0 && abandonWholeSearch(p)) {
+						wholeSearchAbandoned = true;
+						deferredAutoFetch = true;
+						releaseWholeSearchWait();
+						return !fullFetchRequired;
+					}
+					return false;
+				},
+				fileBytes > 0 ? fileBytes : undefined,
+			).then(arrived, (err) => {
 				fullFetch = null;
 				fullFetchUrgent = false;
-				if (!blob && !destroyed && !dead) command({ type: "remote", on: true, fetchingWhole: false });
+				fullFetchRequired = false;
+				releaseWholeSearchWait();
 				throw err;
 			});
 			return fullFetch;
@@ -1879,12 +1971,41 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				autoFetchTimer = null;
 			}
 			if (autoFetch && !blob && !destroyed && !dead && docSource?.kind === "url") {
-				// For <= RACE_FILE_MAX PDFs during urgent multi-page search, let core pause competing per-page
-				// sync Range XHRs so the uncontested full download lands and swaps all workers to local Blob.
-				if (urgent && fileBytes > 0 && fileBytes <= RACE_FILE_MAX) {
-					command({ type: "remote", on: true, fetchingWhole: true });
+				if (!urgent) {
+					// Never respawn a competing full-file background download while a search is actively using Range reads.
+					if (searches.size > 0) {
+						deferredAutoFetch = true;
+						return;
+					}
+					void fetchAll(false).catch(() => {});
+					return;
 				}
-				void fetchAll(urgent).catch(() => {});
+				// Only <= RACE_FILE_MAX PDFs pause Range search behind a normal-priority full download;
+				// larger PDFs stay on uncontested Range reads and defer passive autoFetch until search settles.
+				if (!(fileBytes > 0 && fileBytes <= RACE_FILE_MAX)) {
+					deferredAutoFetch = true;
+					return;
+				}
+				// If a previous check already proved this link/file is too slow for a whole-file search wait,
+				// do not re-pause or restart doomed downloads on every search query.
+				if (wholeSearchAbandoned) {
+					deferredAutoFetch = true;
+					return;
+				}
+				const s = stream && !stream.stopped ? stream : null;
+				if (s && abandonWholeSearch({ elapsedMs: s.elapsedMs, received: s.received, length: s.length })) {
+					wholeSearchAbandoned = true;
+					deferredAutoFetch = true;
+					releaseWholeSearchWait();
+					if (!fullFetchRequired) {
+						s.abandonedForSearch = true;
+						s.stop();
+					}
+					return;
+				}
+				wholeSearchReleased = false;
+				command({ type: "remote", on: true, fetchingWhole: true });
+				void fetchAll(true).catch(() => {});
 			}
 		};
 		cleanups.push(() => {
@@ -2335,14 +2456,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			});
 		// Running searches: id -> abort (rejects the caller's promise with an AbortError).
 		const searches = new Map<number, () => void>();
+		const urgentSearches = new Set<number>();
 		const aborted = () => new DOMException("Search aborted", "AbortError");
 		const runSearch = <T>(req: Request, signal: AbortSignal | undefined, onProgress?: (r: SearchResults) => void) => {
 			if (signal?.aborted) return Promise.reject(aborted());
-			// Multi-page non-empty search on a live opened range-loaded doc: start the full download
-			// immediately at normal priority instead of waiting on the 1.5s post-paint timer.
-			if (!dead && opened && layout.length > 1 && "query" in req && req.query.trim().length > 0 && (!("pages" in req) || !req.pages || req.pages.length > 1)) {
-				triggerAutoFetch(true);
-			}
+			const isMultiPage = !dead && opened && layout.length > 1 && "query" in req && req.query.trim().length > 0 && (!("pages" in req) || !req.pages || req.pages.length > 1);
 			let id = 0;
 			const abort = () => {
 				const p = pending.get(id);
@@ -2357,11 +2475,26 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			return request<T>(req, (i) => {
 				id = i;
 				searches.set(id, abort);
+				if (isMultiPage) {
+					urgentSearches.add(id);
+					// Multi-page non-empty search on a live opened range-loaded doc: start the full download
+					// immediately at normal priority instead of waiting on the 1.5s post-paint timer.
+					triggerAutoFetch(true);
+				}
 				if (onProgress) progressFns.set(id, onProgress);
 			}).finally(() => {
 				searches.delete(id);
+				const wasUrgent = urgentSearches.delete(id);
 				progressFns.delete(id);
 				signal?.removeEventListener("abort", abort);
+				if (wasUrgent && urgentSearches.size === 0) {
+					fullFetchUrgent = false;
+					releaseWholeSearchWait();
+				}
+				if (searches.size === 0 && deferredAutoFetch) {
+					deferredAutoFetch = false;
+					triggerAutoFetch(false);
+				}
 			});
 		};
 
@@ -2641,7 +2774,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			pageText: (page) => request<string>({ type: "page-text", page }),
 			pageTextMap: (page) => request<{ text: string; chars: Int32Array }>({ type: "page-text-map", page }),
 			rects: (page, from, to) => request<Rect[]>({ type: "rects", page, from, to }),
-			getData: async () => new Uint8Array(await (await fetchAll()).arrayBuffer()),
+			getData: async () => new Uint8Array(await (await fetchAll(false, true)).arrayBuffer()),
 			saveDocument: () => {
 				formLayer.commit();
 				return request<Uint8Array>({ type: "save-document" });

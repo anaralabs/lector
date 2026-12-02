@@ -29,7 +29,7 @@ export async function load(url, c, n) {
 `;
 register(`data:text/javascript,${encodeURIComponent(loader)}`);
 
-const { coalesceGranuleRuns, filterMissingSpans, markKnownGranules, openUrl, prefetchPageFromXref } = await import("../src/viewer.ts");
+const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, markKnownGranules, openUrl, prefetchPageFromXref, SearchWholeAbandoned } = await import("../src/viewer.ts");
 
 const BIG_SIZE = RACE_FILE_MAX + 1024 * 1024; // 33 MiB
 
@@ -832,6 +832,90 @@ test("loadRangeXref and openUrl handle linearized >4.3 MiB head xrefs, >64 KiB /
 			const res = await loadRangeXref("https://example.test/bad-xref.pdf", badLen, badTailStart, [[badTailStart, badTail]], badNet, new AbortController().signal);
 			assert.equal(res, null);
 			assert.equal(badNet.requests, 1, `unsupported xref must stop after 1 window fetch, got ${badNet.requests}`);
+		},
+	);
+});
+
+test("downloadPdf streams progress, cancels cleanly on SearchWholeAbandoned without retrying, and guards Content-Encoding / non-finite Content-Length", async () => {
+	// 1. onProgress returning true cancels the stream once and throws SearchWholeAbandoned with zero retries.
+	let fetchCount = 0;
+	let cancelCount = 0;
+	await withMockFetch(
+		async () => {
+			fetchCount++;
+			let sent = 0;
+			const body = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					sent++;
+					controller.enqueue(new Uint8Array(64 * 1024));
+					if (sent >= 5) controller.close();
+				},
+				cancel() {
+					cancelCount++;
+				},
+			});
+			return new Response(body, { status: 200, headers: { "Content-Length": String(32 * 1024 * 1024) } });
+		},
+		async () => {
+			let calls = 0;
+			await assert.rejects(
+				downloadPdf("https://example.test/slow.pdf", {}, undefined, (p) => {
+					calls++;
+					assert.equal(p.length, 32 * 1024 * 1024);
+					return calls >= 2;
+				}),
+				(err) => err instanceof SearchWholeAbandoned,
+			);
+			assert.equal(fetchCount, 1, "SearchWholeAbandoned must not trigger fetch retries");
+			assert.equal(cancelCount, 1, "abandoned stream reader must be cancelled exactly once");
+		},
+	);
+
+	// 2. Content-Encoding: gzip ignores compressed Content-Length and falls back to expectedLength; non-finite Content-Length also falls back.
+	const seenLengths: number[] = [];
+	for (const headers of [
+		{ "Content-Encoding": "gzip", "Content-Length": "123" },
+		{ "Content-Length": "Infinity" },
+	]) {
+		await withMockFetch(
+			async () => {
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+						controller.close();
+					},
+				});
+				return new Response(body, { status: 200, headers });
+			},
+			async () => {
+				const blob = await downloadPdf("https://example.test/enc.pdf", {}, undefined, (p) => {
+					seenLengths.push(p.length);
+					return false;
+				}, 9999);
+				assert.equal(blob.size, 4);
+			},
+		);
+	}
+	assert.deepEqual(seenLengths, [9999, 9999]);
+
+	// 3. Transient 503 retries cleanly and returns the full streamed Blob.
+	let attempts = 0;
+	await withMockFetch(
+		async () => {
+			attempts++;
+			if (attempts === 1) return new Response(null, { status: 503 });
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+					controller.close();
+				},
+			});
+			return new Response(body, { status: 200, headers: { "Content-Length": "4" } });
+		},
+		async () => {
+			const blob = await downloadPdf("https://example.test/retry.pdf", {}, undefined, () => false, 4);
+			assert.equal(attempts, 2);
+			assert.equal(blob.size, 4);
 		},
 	);
 });
