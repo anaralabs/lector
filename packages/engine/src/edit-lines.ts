@@ -7,8 +7,8 @@ import type { PageLine, PageObject } from "./edit-types";
 import type { Box } from "./forms";
 
 const DESCENDERS = /[gjpqyQ,;()[\]{}|/_@$]/;
-/** Hard cap so pathological pages with tens of thousands of glyph objects stay well under 50 ms. */
-const MAX_GROUPED_OBJECTS = 20_000;
+/** Hard cap so pathological pages with tens of thousands of glyph objects stay well under 50 ms even on slow CPUs. */
+const MAX_GROUPED_OBJECTS = 10_000;
 
 export function unionBox(a: Box, b: Box): Box {
 	return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
