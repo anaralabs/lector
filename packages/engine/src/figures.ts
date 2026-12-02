@@ -663,10 +663,29 @@ function absorbText(
 	box: Box,
 	lines: FigureLine[],
 	captionLines: Set<number>,
+	pageH: number,
+	captionBox?: Box,
 ): Box {
 	const width = box[2] - box[0];
+	const topChromeY = 0.095 * pageH;
+	const botChromeY = 0.93 * pageH;
+	const capAbove = Boolean(captionBox && captionBox[3] <= box[1] + 4);
+	const capBelow = Boolean(captionBox && captionBox[1] >= box[3] - 4);
+	const isRunningChrome = (line: FigureLine) => {
+		if (line.box[3] <= box[1] - 2 && line.box[3] <= topChromeY) {
+			if (capAbove && line.box[1] >= captionBox![3] - 2) return false;
+			return true;
+		}
+		if (line.box[1] >= box[3] + 2 && line.box[1] >= botChromeY) {
+			if (capBelow && line.box[3] <= captionBox![1] + 2) return false;
+			return true;
+		}
+		return false;
+	};
 	const isLabel = (line: FigureLine) =>
-		line.box[2] - line.box[0] <= Math.max(60, width * 0.6) && !prose(line.text);
+		line.box[2] - line.box[0] <= Math.max(60, width * 0.6) &&
+		!prose(line.text) &&
+		!isRunningChrome(line);
 	let out = box;
 	lines.forEach((line, i) => {
 		if (!captionLines.has(i) && inside(line.box, grow(box, 2)) >= 0.9)
@@ -711,6 +730,82 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		}
 		return false;
 	};
+	// Index surviving wide horizontal rules (excluding unconditionally dropped <8% / >92% chrome rules)
+	// by 1pt-quantized (x0, x1) with sorted y0s/y1s so marginal 8-10% / 90-92% sibling checks stay O(log R).
+	const wideRuleBuckets = new Map<
+		number,
+		Map<number, { y0s: number[]; y1s: number[]; sorted: boolean }>
+	>();
+	for (const box of input.paths) {
+		const bw = box[2] - box[0];
+		const bh = box[3] - box[1];
+		if (
+			bw > 0.75 * w &&
+			bh < RULE_MAX &&
+			bw > 12 * bh &&
+			bw * bh < MAX_AREA_FRACTION * pageArea &&
+			box[3] >= 0.08 * h &&
+			box[1] <= 0.92 * h
+		) {
+			const rx0 = Math.round(box[0]);
+			const rx1 = Math.round(box[2]);
+			let inner = wideRuleBuckets.get(rx0);
+			if (!inner) {
+				inner = new Map();
+				wideRuleBuckets.set(rx0, inner);
+			}
+			let bucket = inner.get(rx1);
+			if (!bucket) {
+				bucket = { y0s: [], y1s: [], sorted: false };
+				inner.set(rx1, bucket);
+			}
+			bucket.y0s.push(box[1]);
+			bucket.y1s.push(box[3]);
+		}
+	}
+	const hasSiblingTableRule = (rule: Box, dir: 1 | -1): boolean => {
+		const rx0 = Math.round(rule[0]);
+		const rx1 = Math.round(rule[2]);
+		for (let dx0 = -3; dx0 <= 3; dx0++) {
+			const inner = wideRuleBuckets.get(rx0 + dx0);
+			if (!inner) continue;
+			for (let dx1 = -3; dx1 <= 3; dx1++) {
+				const bucket = inner.get(rx1 + dx1);
+				if (!bucket) continue;
+				if (!bucket.sorted) {
+					bucket.y0s.sort((a, b) => a - b);
+					bucket.y1s.sort((a, b) => a - b);
+					bucket.sorted = true;
+				}
+				if (dir === 1) {
+					const ys = bucket.y0s;
+					const minY = rule[3] + 4;
+					const maxY = rule[3] + 260;
+					let lo = 0;
+					let hi = ys.length;
+					while (lo < hi) {
+						const mid = (lo + hi) >> 1;
+						if (ys[mid]! < minY) lo = mid + 1;
+						else hi = mid;
+					}
+					if (lo < ys.length && ys[lo]! <= maxY) return true;
+				} else {
+					const ys = bucket.y1s;
+					const minY = rule[1] - 260;
+					const maxY = rule[1] - 4;
+					let lo = 0;
+					let hi = ys.length;
+					while (lo < hi) {
+						const mid = (lo + hi) >> 1;
+						if (ys[mid]! <= maxY) lo = mid + 1;
+						else hi = mid;
+					}
+					if (lo > 0 && ys[lo - 1]! >= minY) return true;
+				}
+			}
+		}
+		return false;
+	};
 	for (const box of input.images)
 		if (
 			area(box) < MAX_AREA_FRACTION * pageArea &&
@@ -731,8 +826,11 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		// and large page-wrapping background/clip paths behind body text so they never swallow figures.
 		if (isRule) {
 			if (bh > 0.72 * h && bw < RULE_MAX) continue;
-			if (bw > 0.75 * w && bh < RULE_MAX && (box[3] < 0.08 * h || box[1] > 0.92 * h))
-				continue;
+			if (bw > 0.75 * w && bh < RULE_MAX) {
+				if (box[3] < 0.08 * h || box[1] > 0.92 * h) continue;
+				if (box[3] < 0.1 * h && !hasSiblingTableRule(box, 1)) continue;
+				if (box[1] > 0.9 * h && !hasSiblingTableRule(box, -1)) continue;
+			}
 		} else if (boxArea >= 0.4 * pageArea && underText(box)) {
 			continue;
 		}
@@ -933,7 +1031,7 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 
 	const out: PageFigure[] = [];
 	for (const f of figures) {
-		let box = absorbText(f.box, input.lines, captionLines);
+		let box = absorbText(f.box, input.lines, captionLines, h, f.caption?.box);
 		box = [
 			Math.max(0, box[0]),
 			Math.max(0, box[1]),

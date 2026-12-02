@@ -692,13 +692,99 @@ test("captions: stops before body paragraph even when superscripts inflate line 
 		`two-column right column must not be starved by left-column inline fragments, got: ${twoColCaps[0]!.text}`,
 	);
 
-	// Adversarial micro-fuzz: 16k caption-like lines stay well under 50ms.
+	// Adversarial micro-fuzz: 16k caption-like lines stay linear and fast (< 50ms locally, < 250ms CPU on CI).
 	const fuzz: FigureLine[] = [];
 	for (let k = 0; k < 16_000; k++) {
 		fuzz.push(line(k % 10 === 0 ? `Figure ${k}:` : "continuation text", 72 + (k % 10) * 20, k * 12, 40, 10));
 	}
-	const t0 = performance.now();
+	findCaptions(fuzz.slice(0, 20));
+	const fuzzCpuStart = process.cpuUsage();
 	const fuzzCaps = findCaptions(fuzz);
+	const fuzzCpu = process.cpuUsage(fuzzCpuStart);
+	const fuzzCpuMs = (fuzzCpu.user + fuzzCpu.system) / 1000;
 	assert.ok(fuzzCaps.length > 0);
-	assert.ok(performance.now() - t0 < 50, "findCaptions on 16k lines must stay under 50ms");
+	assert.ok(fuzzCpuMs < 250, `findCaptions on 16k lines must stay under 250ms CPU, took ${fuzzCpuMs.toFixed(1)}ms`);
+});
+
+test("running headers, page numbers, and header rules do not bleed into top figures while preserving booktabs rules and axis labels", () => {
+	// Running header + page number sitting 11pt above a top-of-page figure (y=52..64 vs image y=76..356)
+	const headerFigs = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [[90, 76, 518, 356]],
+		paths: [[42, 74, 550, 75]], // full-width running header rule at 9.4% of page height (no sibling table rule)
+		lines: [
+			line("16", 90, 52.7, 12, 11.9),
+			line("Journal Running Header", 250, 52.7, 120, 11.9),
+			line("1.0", 76, 74, 12, 9), // top y-axis tick label beside the figure (must stay absorbed)
+			line("Figure 5. Evolution of gas mass fraction.", 90, 368, 420, 12),
+		],
+	});
+	assert.equal(headerFigs.length, 1);
+	const hRect = headerFigs[0]!.rect;
+	assert.ok(
+		hRect.y >= 74 && hRect.x >= 75 && hRect.x <= 77 && hRect.x + hRect.w <= 520,
+		`top figure must reject running header/rule while keeping side tick label, got rect=${JSON.stringify(hRect)}`,
+	);
+
+	// Top (caption below) and bottom 1-inch US Letter full-width booktabs tables keep their toprule/bottomrule.
+	const letterTables = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [],
+		paths: [
+			[72, 72, 540, 73],
+			[72, 88, 540, 89],
+			[72, 220, 540, 221],
+			[72, 600, 540, 601],
+			[72, 616, 540, 617],
+			[72, 716, 540, 717],
+		],
+		lines: [
+			line("ColA ColB ColC", 80, 75, 420, 10),
+			line("Table 1: Top booktabs with caption below.", 72, 232, 340, 11),
+			line("Table 2: Bottom booktabs table.", 72, 580, 340, 11),
+			line("Metric Score Delta", 80, 603, 420, 10),
+		],
+	});
+	const t1 = letterTables.find((f) => f.label === "Table 1");
+	const t2 = letterTables.find((f) => f.label === "Table 2");
+	assert.ok(t1 && t1.rect.y <= 73 && t1.rect.h >= 145, `top 1-inch booktabs must keep toprule, got ${JSON.stringify(t1?.rect)}`);
+	assert.ok(t2 && t2.rect.h >= 115, `bottom 1-inch booktabs must keep bottomrule, got ${JSON.stringify(t2?.rect)}`);
+
+	// Bottom-of-page plot keeps x-axis ticks and axis title inside botChromeY (>93% h) when above its caption,
+	// while rejecting running footer page numbers below the caption.
+	const botPlot = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [[90, 500, 518, 722]],
+		paths: [],
+		lines: [
+			line("0", 100, 724, 10, 9),
+			line("100", 500, 724, 18, 9),
+			line("Training Step", 270, 738, 70, 10), // y=738 > 0.93 * 792 = 736.56, exercises capBelow guard
+			line("Figure 3: Convergence over training steps.", 90, 754, 320, 10),
+			line("12", 295, 770, 14, 10), // running footer below caption
+		],
+	});
+	assert.equal(botPlot.length, 1);
+	assert.ok(
+		botPlot[0]!.rect.y + botPlot[0]!.rect.h >= 747 && botPlot[0]!.rect.y + botPlot[0]!.rect.h <= 754,
+		`bottom plot must keep x-axis title above caption and exclude footer, got rect=${JSON.stringify(botPlot[0]!.rect)}`,
+	);
+
+	// Adversarial perf: 30,000 wide rules stay linear and fast (< 50ms locally, < 250ms CPU on CI).
+	const advRules: Box[] = [
+		...Array.from({ length: 15_000 }, (): Box => [42, 74, 550, 75]),
+		...Array.from({ length: 15_000 }, (): Box => [50, 100, 560, 101]),
+	];
+	detectFigures({ page: 0, w: 612, h: 792, images: [], paths: advRules.slice(0, 20), lines: [] });
+	const rulesCpuStart = process.cpuUsage();
+	detectFigures({ page: 0, w: 612, h: 792, images: [], paths: advRules, lines: [] });
+	const rulesCpu = process.cpuUsage(rulesCpuStart);
+	const rulesCpuMs = (rulesCpu.user + rulesCpu.system) / 1000;
+	assert.ok(rulesCpuMs < 250, `30k wide rules must stay under 250ms CPU, took ${rulesCpuMs.toFixed(1)}ms`);
 });
