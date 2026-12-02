@@ -99,8 +99,14 @@ test("adversarial micro-fuzz: 30k scattered objects and 16k repeated delimiters 
 		const col = Math.floor(i / 500);
 		scattered.push(textObj(i, "x", [col * 10, row * 14, col * 10 + 6, row * 14 + 10]));
 	}
-	// Measure process CPU time (immune to OS scheduler preemption during parallel test runs)
-	// alongside a generous wall-clock sanity bound.
+	// Warm up V8 JIT on a small slice so process.cpuUsage() measures the algorithm,
+	// not one-time background Maglev/TurboFan compilation on slower CI runners.
+	const repeated = "a,".repeat(8000);
+	groupPageLines(scattered.slice(0, 500));
+	wrapText(repeated.slice(0, 200), 120, (s) => s.length * 6);
+	findLineMatches(groupPageLines([textObj(0, repeated.slice(0, 200), [0, 0, 1000, 12])]), "a,a,", { caseSensitive: false });
+
+	// Measure process CPU time (immune to OS scheduler preemption during parallel test runs).
 	const c0 = process.cpuUsage();
 	const lines = groupPageLines(scattered);
 	const u0 = process.cpuUsage(c0);
@@ -108,7 +114,6 @@ test("adversarial micro-fuzz: 30k scattered objects and 16k repeated delimiters 
 	assert.ok(lines.length > 0);
 	assert.ok(groupMs < 50, `groupPageLines took ${groupMs.toFixed(1)} ms CPU (budget < 50 ms)`);
 
-	const repeated = "a,".repeat(8000);
 	const c1 = process.cpuUsage();
 	const wrapped = wrapText(repeated, 120, (s) => s.length * 6);
 	const u1 = process.cpuUsage(c1);
