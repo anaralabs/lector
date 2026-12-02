@@ -19,6 +19,7 @@ import {
 	ViewerCore,
 } from "./core";
 import type { PdfAnnotation } from "./annotations";
+import type { EditHistory, EditOp, EditOptions, EditOutcome, PageObject, PageSnapshot, RegisterFontOptions } from "./edit-types";
 import type { PageFigure } from "./figures";
 import type { SearchOptions } from "./search";
 import { retryCompositor, SWITCH_WATCHDOG_MS, visibleTimer } from "./context-loss";
@@ -191,6 +192,28 @@ export interface Viewer {
 	/** a search is running */
 	readonly isSearching: boolean;
 	outline(): Promise<OutlineItem[]>;
+	/**
+	 * Applies a single PDF content edit across every raster worker in identical order.
+	 * Pass `{ dryRun: true }` to validate font encoding, match resolution, and overflow without committing.
+	 */
+	edit(op: EditOp, options?: EditOptions): Promise<EditOutcome>;
+	/**
+	 * Applies an atomic batch of PDF content edits as one undoable transaction.
+	 * If any op fails, earlier ops in the batch roll back cleanly and the rejection carries `opIndex`.
+	 */
+	editBatch(ops: EditOp[], options?: EditOptions): Promise<EditOutcome>;
+	/** Reverses the last committed edit transaction (resolves `null` if nothing to undo). */
+	undo(): Promise<EditOutcome | null>;
+	/** Re-applies the last undone edit transaction (resolves `null` if nothing to redo). */
+	redo(): Promise<EditOutcome | null>;
+	/** Serializable edit history (applied & undone transactions) for inspection, diffing, or replay. */
+	editHistory(): Promise<EditHistory>;
+	/** Registers a custom TrueType/OpenType font across every worker for Unicode text editing. */
+	registerFont(name: string, data: Uint8Array, options?: RegisterFontOptions): Promise<void>;
+	/** Top-level content objects on `page` with page-point boxes (top-left origin). */
+	pageObjects(page: number): Promise<PageObject[]>;
+	/** Structured agent snapshot of `page`: reconstructed visual lines, objects, annotations, and form widgets. */
+	inspectPage(page: number): Promise<PageSnapshot>;
 	/**
 	 * The markup annotations already in the file on a page (0-based): highlights,
 	 * underlines, notes with their replies, ink, free text, shapes. Read once per
@@ -2271,6 +2294,16 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				failedPages.setLayout(e.layout);
 				textLayer?.setLayout(e.layout);
 				forms?.update();
+			} else if (e.type === "edited") {
+				if (e.structure) {
+					failedPages.clear();
+					textLayer?.invalidateAll();
+					forms?.invalidateAll();
+				} else {
+					textLayer?.invalidate(e.pages);
+					forms?.invalidate(e.pages);
+				}
+				forms?.update();
 			} else if (e.type === "error" && e.code === "password" && e.phase === "document-load") {
 				for (const resolve of unlocks.splice(0)) resolve(false);
 			} else if (e.type === "error" && (e.phase === "document-load" || e.phase === "engine-load") && !opened) {
@@ -2589,9 +2622,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				const id = nextRequest++;
 				pending.set(id, {
 					resolve: (result) => {
-						const error = (result as { error?: string } | null)?.error;
-						if (error) reject(new Error(error));
-						else resolve(result as T);
+						const errObj = result as { error?: string; opIndex?: number } | null;
+						if (errObj?.error) {
+							const err = new Error(errObj.error) as Error & { opIndex?: number };
+							if (errObj.opIndex !== undefined) err.opIndex = errObj.opIndex;
+							reject(err);
+						} else {
+							resolve(result as T);
+						}
 					},
 					reject,
 				});
@@ -2907,6 +2945,38 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				return searches.size > 0;
 			},
 			outline: () => request<OutlineItem[]>({ type: "outline" }),
+			edit: async (op, options) => {
+				await loaded;
+				return request<EditOutcome>({ type: "edit", ops: [op], ...(options && { options }) });
+			},
+			editBatch: async (ops, options) => {
+				await loaded;
+				return request<EditOutcome>({ type: "edit", ops, ...(options && { options }) });
+			},
+			undo: async () => {
+				await loaded;
+				return request<EditOutcome | null>({ type: "undo" });
+			},
+			redo: async () => {
+				await loaded;
+				return request<EditOutcome | null>({ type: "redo" });
+			},
+			editHistory: async () => {
+				await loaded;
+				return request<EditHistory>({ type: "edit-history" });
+			},
+			registerFont: async (name, data, options) => {
+				await loaded;
+				return request<void>({ type: "register-font", name, data, ...(options && { options }) });
+			},
+			pageObjects: async (page) => {
+				await loaded;
+				return request<PageObject[]>({ type: "page-objects", page });
+			},
+			inspectPage: async (page) => {
+				await loaded;
+				return request<PageSnapshot>({ type: "inspect-page", page });
+			},
 			annotations: async (page) => {
 				await loaded;
 				return request<PdfAnnotation[]>({ type: "annotations", page });
@@ -2919,8 +2989,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			pageTextMap: (page) => request<{ text: string; chars: Int32Array }>({ type: "page-text-map", page }),
 			rects: (page, from, to) => request<Rect[]>({ type: "rects", page, from, to }),
 			getData: async () => new Uint8Array(await (await fetchAll(false, true)).arrayBuffer()),
-			saveDocument: () => {
+			saveDocument: async () => {
 				formLayer.commit();
+				// If still reading via HTTP Range requests, hydrate the whole file first so FPDF_SaveAsCopy reads locally.
+				if (docSource?.kind === "url" && !blob) await fetchAll(false, true).catch(() => {});
 				return request<Uint8Array>({ type: "save-document" });
 			},
 			thumbnail: async (page, width) => {

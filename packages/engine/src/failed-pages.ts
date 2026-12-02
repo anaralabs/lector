@@ -35,6 +35,12 @@ export class FailedPages {
 		if (this.root) this.root.style.transform = `matrix(${cam.zoom},0,0,${cam.zoom},${-cam.x * cam.zoom},${-cam.y * cam.zoom})`;
 	}
 
+	/** Drops every page placeholder (e.g. after structural page insert/delete/move). */
+	clear() {
+		for (const el of this.els.values()) el.remove();
+		this.els.clear();
+	}
+
 	destroy() {
 		this.root?.remove();
 		this.root = null;

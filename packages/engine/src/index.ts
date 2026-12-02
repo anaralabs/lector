@@ -4,6 +4,22 @@ export { createViewer, disposeWarmWorkers, preloadPdfium, warmupWorkers, type Re
 export type { Camera, Color, Command, CoreEvent, CoreOptions, Cursor, FlightCause, Highlight, InitialTarget, LoadTimings, PulseKind, RevealAlign, SearchHit, SearchResults, SelectionInfo, SelectionUnit, Stats } from "./core";
 export type { SearchOptions } from "./search";
 export type { DocumentInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize } from "./protocol";
+export type {
+	EditableAnnotationSubtype,
+	EditHistory,
+	EditHistoryEntry,
+	EditOp,
+	EditOptions,
+	EditOutcome,
+	EditRgb,
+	FontName,
+	PageLine,
+	PageObject,
+	PageSnapshot,
+	RegisterFontOptions,
+	StdFont,
+	TextFitMode,
+} from "./edit-types";
 export { EngineError } from "./errors";
 export { type FigureKind, figureAt, type PageFigure } from "./figures";
 export { type AnnotationKind, type AnnotationReply, type PdfAnnotation, parsePdfDate } from "./annotations";

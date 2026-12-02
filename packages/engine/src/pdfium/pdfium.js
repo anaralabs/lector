@@ -28,7 +28,7 @@ var readyPromise = new Promise((resolve, reject) => {
   readyPromiseResolve = resolve;
   readyPromiseReject = reject;
 });
-["_EPDFAnnot_GetColor","_EPDFAnnot_GetObjectNumber","_FORM_ForceToKillFocus","_FORM_OnAfterLoadPage","_FORM_OnBeforeClosePage","_FORM_OnChar","_FORM_OnLButtonDown","_FORM_OnLButtonUp","_FORM_OnMouseMove","_FORM_ReplaceSelection","_FORM_SelectAllText","_FORM_SetFocusedAnnot","_FORM_SetIndexSelected","_FPDF_CloseDocument","_FPDF_ClosePage","_FPDF_FFLDraw","_FPDF_GetFileVersion","_FPDF_GetFormType","_FPDF_GetLastError","_FPDF_GetMetaText","_FPDF_GetPageCount","_FPDF_GetPageSizeByIndexF","_FPDF_GetSecurityHandlerRevision","_FPDF_LoadCustomDocument","_FPDF_LoadPage","_FPDF_PageToDevice","_FPDF_RenderPage_Close","_FPDF_RenderPage_Continue","_FPDF_RenderPageBitmap_Start","_FPDF_SetFormFieldHighlightAlpha","_FPDFAction_GetDest","_FPDFAction_GetType","_FPDFAction_GetURIPath","_FPDFAnnot_CountAttachmentPoints","_FPDFAnnot_GetAttachmentPoints","_FPDFAnnot_GetColor","_FPDFAnnot_GetFlags","_FPDFAnnot_GetFontSize","_FPDFAnnot_GetFormFieldAtPoint","_FPDFAnnot_GetFormFieldFlags","_FPDFAnnot_GetFormFieldName","_FPDFAnnot_GetFormFieldType","_FPDFAnnot_GetFormFieldValue","_FPDFAnnot_GetInkListCount","_FPDFAnnot_GetInkListPath","_FPDFAnnot_GetLinkedAnnot","_FPDFAnnot_GetNumberValue","_FPDFAnnot_GetOptionCount","_FPDFAnnot_GetOptionLabel","_FPDFAnnot_GetRect","_FPDFAnnot_GetStringValue","_FPDFAnnot_GetSubtype","_FPDFAnnot_HasKey","_FPDFAnnot_SetFlags","_FPDFBitmap_Create","_FPDFBitmap_Destroy","_FPDFBitmap_FillRect","_FPDFBitmap_GetBuffer","_FPDFBitmap_GetFormat","_FPDFBitmap_GetHeight","_FPDFBitmap_GetStride","_FPDFBitmap_GetWidth","_FPDFBookmark_GetAction","_FPDFBookmark_GetDest","_FPDFBookmark_GetFirstChild","_FPDFBookmark_GetNextSibling","_FPDFBookmark_GetTitle","_FPDFDest_GetDestPageIndex","_FPDFDest_GetLocationInPage","_FPDFFormObj_CountObjects","_FPDFFormObj_GetObject","_FPDFImageObj_GetBitmap","_FPDFImageObj_GetImageMetadata","_FPDFImageObj_GetRenderedBitmap","_FPDFLink_Enumerate","_FPDFLink_GetAction","_FPDFLink_GetAnnotRect","_FPDFLink_GetDest","_FPDFPage_CloseAnnot","_FPDFPage_CountObjects","_FPDFPage_GetAnnot","_FPDFPage_GetAnnotCount","_FPDFPage_GetAnnotIndex","_FPDFPage_GetObject","_FPDFPage_GetRotation","_FPDFPage_SetRotation","_FPDFPageObj_GetBounds","_FPDFPageObj_GetMatrix","_FPDFPageObj_GetType","_FPDFText_ClosePage","_FPDFText_CountChars","_FPDFText_GetBoundedText","_FPDFText_GetLooseCharBox","_FPDFText_GetUnicode","_FPDFText_IsGenerated","_FPDFText_LoadPage","_PDFiumExt_CloseFileWriter","_PDFiumExt_GetFileWriterData","_PDFiumExt_GetFileWriterSize","_PDFiumExt_Init","_PDFiumExt_InitFormFillEnvironment","_PDFiumExt_OpenFileWriter","_PDFiumExt_OpenFormFillInfo","_PDFiumExt_SaveAsCopy","_malloc","_free","_memory","___indirect_function_table","onRuntimeInitialized"].forEach((prop) => {
+["_EPDF_SetMetaText","_EPDFAnnot_GenerateAppearance","_EPDFAnnot_GetColor","_EPDFAnnot_GetObjectNumber","_EPDFAnnot_SetDefaultAppearance","_EPDFImageObj_SetJpeg","_EPDFImageObj_SetPng","_EPDFPage_ApplyRedactions","_FORM_ForceToKillFocus","_FORM_OnAfterLoadPage","_FORM_OnBeforeClosePage","_FORM_OnChar","_FORM_OnLButtonDown","_FORM_OnLButtonUp","_FORM_OnMouseMove","_FORM_ReplaceSelection","_FORM_SelectAllText","_FORM_SetFocusedAnnot","_FORM_SetIndexSelected","_FPDF_CloseDocument","_FPDF_ClosePage","_FPDF_FFLDraw","_FPDF_GetFileVersion","_FPDF_GetFormType","_FPDF_GetLastError","_FPDF_GetMetaText","_FPDF_GetPageCount","_FPDF_GetPageSizeByIndexF","_FPDF_GetSecurityHandlerRevision","_FPDF_LoadCustomDocument","_FPDF_LoadPage","_FPDF_MovePages","_FPDF_PageToDevice","_FPDF_RenderPage_Close","_FPDF_RenderPage_Continue","_FPDF_RenderPageBitmap_Start","_FPDF_SaveAsCopy","_FPDF_SetFormFieldHighlightAlpha","_FPDFAction_GetDest","_FPDFAction_GetType","_FPDFAction_GetURIPath","_FPDFAnnot_AppendAttachmentPoints","_FPDFAnnot_CountAttachmentPoints","_FPDFAnnot_GetAttachmentPoints","_FPDFAnnot_GetColor","_FPDFAnnot_GetFlags","_FPDFAnnot_GetFontSize","_FPDFAnnot_GetFormFieldAtPoint","_FPDFAnnot_GetFormFieldFlags","_FPDFAnnot_GetFormFieldName","_FPDFAnnot_GetFormFieldType","_FPDFAnnot_GetFormFieldValue","_FPDFAnnot_GetInkListCount","_FPDFAnnot_GetInkListPath","_FPDFAnnot_GetLinkedAnnot","_FPDFAnnot_GetNumberValue","_FPDFAnnot_GetOptionCount","_FPDFAnnot_GetOptionLabel","_FPDFAnnot_GetRect","_FPDFAnnot_GetStringValue","_FPDFAnnot_GetSubtype","_FPDFAnnot_HasKey","_FPDFAnnot_SetColor","_FPDFAnnot_SetFlags","_FPDFAnnot_SetRect","_FPDFAnnot_SetStringValue","_FPDFBitmap_Create","_FPDFBitmap_Destroy","_FPDFBitmap_FillRect","_FPDFBitmap_GetBuffer","_FPDFBitmap_GetFormat","_FPDFBitmap_GetHeight","_FPDFBitmap_GetStride","_FPDFBitmap_GetWidth","_FPDFBookmark_GetAction","_FPDFBookmark_GetDest","_FPDFBookmark_GetFirstChild","_FPDFBookmark_GetNextSibling","_FPDFBookmark_GetTitle","_FPDFDest_GetDestPageIndex","_FPDFDest_GetLocationInPage","_FPDFFont_Close","_FPDFFont_GetBaseFontName","_FPDFFont_GetFlags","_FPDFFont_GetIsEmbedded","_FPDFFont_GetWeight","_FPDFFormObj_CountObjects","_FPDFFormObj_GetObject","_FPDFImageObj_GetBitmap","_FPDFImageObj_GetImageMetadata","_FPDFImageObj_GetRenderedBitmap","_FPDFImageObj_SetMatrix","_FPDFLink_Enumerate","_FPDFLink_GetAction","_FPDFLink_GetAnnotRect","_FPDFLink_GetDest","_FPDFPage_CloseAnnot","_FPDFPage_CountObjects","_FPDFPage_CreateAnnot","_FPDFPage_Delete","_FPDFPage_GenerateContent","_FPDFPage_GetAnnot","_FPDFPage_GetAnnotCount","_FPDFPage_GetAnnotIndex","_FPDFPage_GetCropBox","_FPDFPage_GetMediaBox","_FPDFPage_GetObject","_FPDFPage_GetRotation","_FPDFPage_InsertObject","_FPDFPage_InsertObjectAtIndex","_FPDFPage_New","_FPDFPage_RemoveAnnot","_FPDFPage_RemoveObject","_FPDFPage_SetCropBox","_FPDFPage_SetRotation","_FPDFPageObj_CreateNewRect","_FPDFPageObj_CreateTextObj","_FPDFPageObj_Destroy","_FPDFPageObj_GetBounds","_FPDFPageObj_GetFillColor","_FPDFPageObj_GetMatrix","_FPDFPageObj_GetStrokeColor","_FPDFPageObj_GetStrokeWidth","_FPDFPageObj_GetType","_FPDFPageObj_NewImageObj","_FPDFPageObj_SetFillColor","_FPDFPageObj_SetMatrix","_FPDFPageObj_SetStrokeColor","_FPDFPageObj_SetStrokeWidth","_FPDFPageObj_Transform","_FPDFPath_SetDrawMode","_FPDFText_ClosePage","_FPDFText_CountChars","_FPDFText_GetBoundedText","_FPDFText_GetCharBox","_FPDFText_GetLooseCharBox","_FPDFText_GetTextObject","_FPDFText_GetUnicode","_FPDFText_IsGenerated","_FPDFText_LoadFont","_FPDFText_LoadPage","_FPDFText_LoadStandardFont","_FPDFText_SetText","_FPDFTextObj_GetFont","_FPDFTextObj_GetFontSize","_FPDFTextObj_GetText","_FPDFTextObj_GetTextRenderMode","_FPDFTextObj_SetTextRenderMode","_PDFiumExt_CloseFileWriter","_PDFiumExt_ExitFormFillEnvironment","_PDFiumExt_GetFileWriterData","_PDFiumExt_GetFileWriterSize","_PDFiumExt_Init","_PDFiumExt_InitFormFillEnvironment","_PDFiumExt_OpenFileWriter","_PDFiumExt_OpenFormFillInfo","_PDFiumExt_SaveAsCopy","_malloc","_free","_memory","___indirect_function_table","onRuntimeInitialized"].forEach((prop) => {
   if (!Object.getOwnPropertyDescriptor(readyPromise, prop)) {
     Object.defineProperty(readyPromise, prop, {
       get: () => abort('You are getting ' + prop + ' on the Promise object, instead of the instance. Use .then() to get called back with the instance, see the MODULARIZE docs in src/settings.js'),
@@ -4723,20 +4723,28 @@ Module['_PDFiumExt_GetFileWriterSize'] = createExportWrapper('PDFiumExt_GetFileW
 Module['_PDFiumExt_GetFileWriterData'] = createExportWrapper('PDFiumExt_GetFileWriterData', 3);
 Module['_PDFiumExt_CloseFileWriter'] = createExportWrapper('PDFiumExt_CloseFileWriter', 1);
 Module['_PDFiumExt_SaveAsCopy'] = createExportWrapper('PDFiumExt_SaveAsCopy', 2);
+Module['_FPDF_SaveAsCopy'] = createExportWrapper('FPDF_SaveAsCopy', 3);
 Module['_PDFiumExt_OpenFormFillInfo'] = createExportWrapper('PDFiumExt_OpenFormFillInfo', 0);
 Module['_PDFiumExt_InitFormFillEnvironment'] = createExportWrapper('PDFiumExt_InitFormFillEnvironment', 2);
+Module['_PDFiumExt_ExitFormFillEnvironment'] = createExportWrapper('PDFiumExt_ExitFormFillEnvironment', 1);
+Module['_FPDFPage_CreateAnnot'] = createExportWrapper('FPDFPage_CreateAnnot', 2);
 Module['_FPDFPage_GetAnnotCount'] = createExportWrapper('FPDFPage_GetAnnotCount', 1);
 Module['_FPDFPage_GetAnnot'] = createExportWrapper('FPDFPage_GetAnnot', 2);
 Module['_FPDFPage_GetAnnotIndex'] = createExportWrapper('FPDFPage_GetAnnotIndex', 2);
 Module['_FPDFPage_CloseAnnot'] = createExportWrapper('FPDFPage_CloseAnnot', 1);
+Module['_FPDFPage_RemoveAnnot'] = createExportWrapper('FPDFPage_RemoveAnnot', 2);
 Module['_FPDFAnnot_GetSubtype'] = createExportWrapper('FPDFAnnot_GetSubtype', 1);
+Module['_FPDFAnnot_SetColor'] = createExportWrapper('FPDFAnnot_SetColor', 6);
 Module['_FPDFAnnot_GetColor'] = createExportWrapper('FPDFAnnot_GetColor', 6);
+Module['_FPDFAnnot_AppendAttachmentPoints'] = createExportWrapper('FPDFAnnot_AppendAttachmentPoints', 2);
 Module['_FPDFAnnot_CountAttachmentPoints'] = createExportWrapper('FPDFAnnot_CountAttachmentPoints', 1);
 Module['_FPDFAnnot_GetAttachmentPoints'] = createExportWrapper('FPDFAnnot_GetAttachmentPoints', 3);
+Module['_FPDFAnnot_SetRect'] = createExportWrapper('FPDFAnnot_SetRect', 2);
 Module['_FPDFAnnot_GetRect'] = createExportWrapper('FPDFAnnot_GetRect', 2);
 Module['_FPDFAnnot_GetInkListCount'] = createExportWrapper('FPDFAnnot_GetInkListCount', 1);
 Module['_FPDFAnnot_GetInkListPath'] = createExportWrapper('FPDFAnnot_GetInkListPath', 4);
 Module['_FPDFAnnot_HasKey'] = createExportWrapper('FPDFAnnot_HasKey', 2);
+Module['_FPDFAnnot_SetStringValue'] = createExportWrapper('FPDFAnnot_SetStringValue', 3);
 Module['_FPDFAnnot_GetStringValue'] = createExportWrapper('FPDFAnnot_GetStringValue', 4);
 Module['_FPDFAnnot_GetNumberValue'] = createExportWrapper('FPDFAnnot_GetNumberValue', 3);
 Module['_FPDFAnnot_GetLinkedAnnot'] = createExportWrapper('FPDFAnnot_GetLinkedAnnot', 2);
@@ -4751,6 +4759,9 @@ Module['_FPDFAnnot_GetOptionCount'] = createExportWrapper('FPDFAnnot_GetOptionCo
 Module['_FPDFAnnot_GetOptionLabel'] = createExportWrapper('FPDFAnnot_GetOptionLabel', 5);
 Module['_FPDFAnnot_GetFontSize'] = createExportWrapper('FPDFAnnot_GetFontSize', 3);
 Module['_EPDFAnnot_GetColor'] = createExportWrapper('EPDFAnnot_GetColor', 5);
+Module['_EPDFAnnot_GenerateAppearance'] = createExportWrapper('EPDFAnnot_GenerateAppearance', 1);
+Module['_EPDFAnnot_SetDefaultAppearance'] = createExportWrapper('EPDFAnnot_SetDefaultAppearance', 6);
+Module['_EPDFPage_ApplyRedactions'] = createExportWrapper('EPDFPage_ApplyRedactions', 1);
 Module['_EPDFAnnot_GetObjectNumber'] = createExportWrapper('EPDFAnnot_GetObjectNumber', 1);
 Module['_FPDFBookmark_GetFirstChild'] = createExportWrapper('FPDFBookmark_GetFirstChild', 2);
 Module['_FPDFBookmark_GetNextSibling'] = createExportWrapper('FPDFBookmark_GetNextSibling', 2);
@@ -4767,18 +4778,55 @@ Module['_FPDFLink_GetAction'] = createExportWrapper('FPDFLink_GetAction', 1);
 Module['_FPDFLink_Enumerate'] = createExportWrapper('FPDFLink_Enumerate', 3);
 Module['_FPDFLink_GetAnnotRect'] = createExportWrapper('FPDFLink_GetAnnotRect', 2);
 Module['_FPDF_GetMetaText'] = createExportWrapper('FPDF_GetMetaText', 4);
+Module['_EPDF_SetMetaText'] = createExportWrapper('EPDF_SetMetaText', 3);
+Module['_FPDFPageObj_NewImageObj'] = createExportWrapper('FPDFPageObj_NewImageObj', 1);
+Module['_FPDFImageObj_SetMatrix'] = createExportWrapper('FPDFImageObj_SetMatrix', 7);
 Module['_FPDFImageObj_GetBitmap'] = createExportWrapper('FPDFImageObj_GetBitmap', 1);
 Module['_FPDFImageObj_GetRenderedBitmap'] = createExportWrapper('FPDFImageObj_GetRenderedBitmap', 3);
 Module['_FPDFImageObj_GetImageMetadata'] = createExportWrapper('FPDFImageObj_GetImageMetadata', 3);
+Module['_EPDFImageObj_SetPng'] = createExportWrapper('EPDFImageObj_SetPng', 5);
+Module['_EPDFImageObj_SetJpeg'] = createExportWrapper('EPDFImageObj_SetJpeg', 5);
+Module['_FPDFPage_Delete'] = createExportWrapper('FPDFPage_Delete', 2);
+Module['_FPDF_MovePages'] = createExportWrapper('FPDF_MovePages', 4);
+Module['_FPDFPage_New'] = createExportWrapper('FPDFPage_New', 4);
 Module['_FPDFPage_GetRotation'] = createExportWrapper('FPDFPage_GetRotation', 1);
+Module['_FPDFPage_InsertObject'] = createExportWrapper('FPDFPage_InsertObject', 2);
+Module['_FPDFPage_InsertObjectAtIndex'] = createExportWrapper('FPDFPage_InsertObjectAtIndex', 3);
+Module['_FPDFPage_RemoveObject'] = createExportWrapper('FPDFPage_RemoveObject', 2);
 Module['_FPDFPage_CountObjects'] = createExportWrapper('FPDFPage_CountObjects', 1);
 Module['_FPDFPage_GetObject'] = createExportWrapper('FPDFPage_GetObject', 2);
+Module['_FPDFPageObj_Destroy'] = createExportWrapper('FPDFPageObj_Destroy', 1);
 Module['_FPDFPageObj_GetType'] = createExportWrapper('FPDFPageObj_GetType', 1);
+Module['_FPDFPage_GenerateContent'] = createExportWrapper('FPDFPage_GenerateContent', 1);
+Module['_FPDFPageObj_Transform'] = createExportWrapper('FPDFPageObj_Transform', 7);
 Module['_FPDFPageObj_GetMatrix'] = createExportWrapper('FPDFPageObj_GetMatrix', 2);
+Module['_FPDFPageObj_SetMatrix'] = createExportWrapper('FPDFPageObj_SetMatrix', 2);
 Module['_FPDFPage_SetRotation'] = createExportWrapper('FPDFPage_SetRotation', 2);
+Module['_FPDFPageObj_SetFillColor'] = createExportWrapper('FPDFPageObj_SetFillColor', 5);
+Module['_FPDFPageObj_GetFillColor'] = createExportWrapper('FPDFPageObj_GetFillColor', 5);
 Module['_FPDFPageObj_GetBounds'] = createExportWrapper('FPDFPageObj_GetBounds', 5);
+Module['_FPDFPageObj_SetStrokeColor'] = createExportWrapper('FPDFPageObj_SetStrokeColor', 5);
+Module['_FPDFPageObj_GetStrokeColor'] = createExportWrapper('FPDFPageObj_GetStrokeColor', 5);
+Module['_FPDFPageObj_SetStrokeWidth'] = createExportWrapper('FPDFPageObj_SetStrokeWidth', 2);
+Module['_FPDFPageObj_GetStrokeWidth'] = createExportWrapper('FPDFPageObj_GetStrokeWidth', 2);
 Module['_FPDFFormObj_CountObjects'] = createExportWrapper('FPDFFormObj_CountObjects', 1);
 Module['_FPDFFormObj_GetObject'] = createExportWrapper('FPDFFormObj_GetObject', 2);
+Module['_FPDFPageObj_CreateNewRect'] = createExportWrapper('FPDFPageObj_CreateNewRect', 4);
+Module['_FPDFPath_SetDrawMode'] = createExportWrapper('FPDFPath_SetDrawMode', 3);
+Module['_FPDFText_SetText'] = createExportWrapper('FPDFText_SetText', 2);
+Module['_FPDFText_LoadFont'] = createExportWrapper('FPDFText_LoadFont', 5);
+Module['_FPDFText_LoadStandardFont'] = createExportWrapper('FPDFText_LoadStandardFont', 2);
+Module['_FPDFTextObj_GetFontSize'] = createExportWrapper('FPDFTextObj_GetFontSize', 2);
+Module['_FPDFTextObj_GetText'] = createExportWrapper('FPDFTextObj_GetText', 4);
+Module['_FPDFFont_Close'] = createExportWrapper('FPDFFont_Close', 1);
+Module['_FPDFPageObj_CreateTextObj'] = createExportWrapper('FPDFPageObj_CreateTextObj', 3);
+Module['_FPDFTextObj_GetTextRenderMode'] = createExportWrapper('FPDFTextObj_GetTextRenderMode', 1);
+Module['_FPDFTextObj_SetTextRenderMode'] = createExportWrapper('FPDFTextObj_SetTextRenderMode', 2);
+Module['_FPDFTextObj_GetFont'] = createExportWrapper('FPDFTextObj_GetFont', 1);
+Module['_FPDFFont_GetBaseFontName'] = createExportWrapper('FPDFFont_GetBaseFontName', 3);
+Module['_FPDFFont_GetIsEmbedded'] = createExportWrapper('FPDFFont_GetIsEmbedded', 1);
+Module['_FPDFFont_GetFlags'] = createExportWrapper('FPDFFont_GetFlags', 1);
+Module['_FPDFFont_GetWeight'] = createExportWrapper('FPDFFont_GetWeight', 1);
 Module['_malloc'] = createExportWrapper('malloc', 1);
 Module['_free'] = createExportWrapper('free', 1);
 Module['_FORM_OnMouseMove'] = createExportWrapper('FORM_OnMouseMove', 5);
@@ -4801,9 +4849,14 @@ Module['_FPDFText_LoadPage'] = createExportWrapper('FPDFText_LoadPage', 1);
 Module['_FPDFText_ClosePage'] = createExportWrapper('FPDFText_ClosePage', 1);
 Module['_FPDFText_CountChars'] = createExportWrapper('FPDFText_CountChars', 1);
 Module['_FPDFText_GetUnicode'] = createExportWrapper('FPDFText_GetUnicode', 2);
+Module['_FPDFText_GetTextObject'] = createExportWrapper('FPDFText_GetTextObject', 2);
 Module['_FPDFText_IsGenerated'] = createExportWrapper('FPDFText_IsGenerated', 2);
+Module['_FPDFText_GetCharBox'] = createExportWrapper('FPDFText_GetCharBox', 6);
 Module['_FPDFText_GetLooseCharBox'] = createExportWrapper('FPDFText_GetLooseCharBox', 3);
 Module['_FPDFText_GetBoundedText'] = createExportWrapper('FPDFText_GetBoundedText', 7);
+Module['_FPDFPage_SetCropBox'] = createExportWrapper('FPDFPage_SetCropBox', 5);
+Module['_FPDFPage_GetMediaBox'] = createExportWrapper('FPDFPage_GetMediaBox', 5);
+Module['_FPDFPage_GetCropBox'] = createExportWrapper('FPDFPage_GetCropBox', 5);
 Module['_FPDF_GetFormType'] = createExportWrapper('FPDF_GetFormType', 1);
 Module['_FPDF_LoadCustomDocument'] = createExportWrapper('FPDF_LoadCustomDocument', 2);
 Module['_FPDF_GetFileVersion'] = createExportWrapper('FPDF_GetFileVersion', 2);
@@ -5363,8 +5416,14 @@ for (const prop of Object.keys(Module)) {
 
 /* AUTO-GENERATED — DO NOT EDIT BY HAND */
 const functions = {
+    EPDF_SetMetaText: [["number", "string", "number"], 'boolean'],
+    EPDFAnnot_GenerateAppearance: [["number"], 'boolean'],
     EPDFAnnot_GetColor: [["number", "number", "number", "number", "number"], 'boolean'],
     EPDFAnnot_GetObjectNumber: [["number"], 'number'],
+    EPDFAnnot_SetDefaultAppearance: [["number", "number", "number", "number", "number", "number"], 'boolean'],
+    EPDFImageObj_SetJpeg: [["number", "number", "number", "number", "number"], 'boolean'],
+    EPDFImageObj_SetPng: [["number", "number", "number", "number", "number"], 'boolean'],
+    EPDFPage_ApplyRedactions: [["number"], 'boolean'],
     FORM_ForceToKillFocus: [["number"], 'boolean'],
     FORM_OnAfterLoadPage: [["number", "number"], null],
     FORM_OnBeforeClosePage: [["number", "number"], null],
@@ -5388,14 +5447,17 @@ const functions = {
     FPDF_GetSecurityHandlerRevision: [["number"], 'number'],
     FPDF_LoadCustomDocument: [["number", "string"], 'number'],
     FPDF_LoadPage: [["number", "number"], 'number'],
+    FPDF_MovePages: [["number", "number", "number", "number"], 'boolean'],
     FPDF_PageToDevice: [["number", "number", "number", "number", "number", "number", "number", "number", "number", "number"], 'boolean'],
     FPDF_RenderPage_Close: [["number"], null],
     FPDF_RenderPage_Continue: [["number", "number"], 'number'],
     FPDF_RenderPageBitmap_Start: [["number", "number", "number", "number", "number", "number", "number", "number", "number"], 'number'],
+    FPDF_SaveAsCopy: [["number", "number", "number"], 'boolean'],
     FPDF_SetFormFieldHighlightAlpha: [["number", "number"], null],
     FPDFAction_GetDest: [["number", "number"], 'number'],
     FPDFAction_GetType: [["number"], 'number'],
     FPDFAction_GetURIPath: [["number", "number", "number", "number"], 'number'],
+    FPDFAnnot_AppendAttachmentPoints: [["number", "number"], 'boolean'],
     FPDFAnnot_CountAttachmentPoints: [["number"], 'number'],
     FPDFAnnot_GetAttachmentPoints: [["number", "number", "number"], 'boolean'],
     FPDFAnnot_GetColor: [["number", "number", "number", "number", "number", "number"], 'boolean'],
@@ -5416,7 +5478,10 @@ const functions = {
     FPDFAnnot_GetStringValue: [["number", "string", "number", "number"], 'number'],
     FPDFAnnot_GetSubtype: [["number"], 'number'],
     FPDFAnnot_HasKey: [["number", "string"], 'boolean'],
+    FPDFAnnot_SetColor: [["number", "number", "number", "number", "number", "number"], 'boolean'],
     FPDFAnnot_SetFlags: [["number", "number"], 'boolean'],
+    FPDFAnnot_SetRect: [["number", "number"], 'boolean'],
+    FPDFAnnot_SetStringValue: [["number", "string", "number"], 'boolean'],
     FPDFBitmap_Create: [["number", "number", "number"], 'number'],
     FPDFBitmap_Destroy: [["number"], null],
     FPDFBitmap_FillRect: [["number", "number", "number", "number", "number", "number"], 'boolean'],
@@ -5432,34 +5497,75 @@ const functions = {
     FPDFBookmark_GetTitle: [["number", "number", "number"], 'number'],
     FPDFDest_GetDestPageIndex: [["number", "number"], 'number'],
     FPDFDest_GetLocationInPage: [["number", "number", "number", "number", "number", "number", "number"], 'boolean'],
+    FPDFFont_Close: [["number"], null],
+    FPDFFont_GetBaseFontName: [["number", "number", "number"], 'number'],
+    FPDFFont_GetFlags: [["number"], 'number'],
+    FPDFFont_GetIsEmbedded: [["number"], 'number'],
+    FPDFFont_GetWeight: [["number"], 'number'],
     FPDFFormObj_CountObjects: [["number"], 'number'],
     FPDFFormObj_GetObject: [["number", "number"], 'number'],
     FPDFImageObj_GetBitmap: [["number"], 'number'],
     FPDFImageObj_GetImageMetadata: [["number", "number", "number"], 'boolean'],
     FPDFImageObj_GetRenderedBitmap: [["number", "number", "number"], 'number'],
+    FPDFImageObj_SetMatrix: [["number", "number", "number", "number", "number", "number", "number"], 'boolean'],
     FPDFLink_Enumerate: [["number", "number", "number"], 'boolean'],
     FPDFLink_GetAction: [["number"], 'number'],
     FPDFLink_GetAnnotRect: [["number", "number"], 'boolean'],
     FPDFLink_GetDest: [["number", "number"], 'number'],
     FPDFPage_CloseAnnot: [["number"], null],
     FPDFPage_CountObjects: [["number"], 'number'],
+    FPDFPage_CreateAnnot: [["number", "number"], 'number'],
+    FPDFPage_Delete: [["number", "number"], null],
+    FPDFPage_GenerateContent: [["number"], 'boolean'],
     FPDFPage_GetAnnot: [["number", "number"], 'number'],
     FPDFPage_GetAnnotCount: [["number"], 'number'],
     FPDFPage_GetAnnotIndex: [["number", "number"], 'number'],
+    FPDFPage_GetCropBox: [["number", "number", "number", "number", "number"], 'boolean'],
+    FPDFPage_GetMediaBox: [["number", "number", "number", "number", "number"], 'boolean'],
     FPDFPage_GetObject: [["number", "number"], 'number'],
     FPDFPage_GetRotation: [["number"], 'number'],
+    FPDFPage_InsertObject: [["number", "number"], null],
+    FPDFPage_InsertObjectAtIndex: [["number", "number", "number"], 'boolean'],
+    FPDFPage_New: [["number", "number", "number", "number"], 'number'],
+    FPDFPage_RemoveAnnot: [["number", "number"], 'boolean'],
+    FPDFPage_RemoveObject: [["number", "number"], 'boolean'],
+    FPDFPage_SetCropBox: [["number", "number", "number", "number", "number"], null],
     FPDFPage_SetRotation: [["number", "number"], null],
+    FPDFPageObj_CreateNewRect: [["number", "number", "number", "number"], 'number'],
+    FPDFPageObj_CreateTextObj: [["number", "number", "number"], 'number'],
+    FPDFPageObj_Destroy: [["number"], null],
     FPDFPageObj_GetBounds: [["number", "number", "number", "number", "number"], 'boolean'],
+    FPDFPageObj_GetFillColor: [["number", "number", "number", "number", "number"], 'boolean'],
     FPDFPageObj_GetMatrix: [["number", "number"], 'boolean'],
+    FPDFPageObj_GetStrokeColor: [["number", "number", "number", "number", "number"], 'boolean'],
+    FPDFPageObj_GetStrokeWidth: [["number", "number"], 'boolean'],
     FPDFPageObj_GetType: [["number"], 'number'],
+    FPDFPageObj_NewImageObj: [["number"], 'number'],
+    FPDFPageObj_SetFillColor: [["number", "number", "number", "number", "number"], 'boolean'],
+    FPDFPageObj_SetMatrix: [["number", "number"], 'boolean'],
+    FPDFPageObj_SetStrokeColor: [["number", "number", "number", "number", "number"], 'boolean'],
+    FPDFPageObj_SetStrokeWidth: [["number", "number"], 'boolean'],
+    FPDFPageObj_Transform: [["number", "number", "number", "number", "number", "number", "number"], null],
+    FPDFPath_SetDrawMode: [["number", "number", "boolean"], 'boolean'],
     FPDFText_ClosePage: [["number"], null],
     FPDFText_CountChars: [["number"], 'number'],
     FPDFText_GetBoundedText: [["number", "number", "number", "number", "number", "number", "number"], 'number'],
+    FPDFText_GetCharBox: [["number", "number", "number", "number", "number", "number"], 'boolean'],
     FPDFText_GetLooseCharBox: [["number", "number", "number"], 'boolean'],
+    FPDFText_GetTextObject: [["number", "number"], 'number'],
     FPDFText_GetUnicode: [["number", "number"], 'number'],
     FPDFText_IsGenerated: [["number", "number"], 'number'],
+    FPDFText_LoadFont: [["number", "number", "number", "number", "boolean"], 'number'],
     FPDFText_LoadPage: [["number"], 'number'],
+    FPDFText_LoadStandardFont: [["number", "string"], 'number'],
+    FPDFText_SetText: [["number", "number"], 'boolean'],
+    FPDFTextObj_GetFont: [["number"], 'number'],
+    FPDFTextObj_GetFontSize: [["number", "number"], 'boolean'],
+    FPDFTextObj_GetText: [["number", "number", "number", "number"], 'number'],
+    FPDFTextObj_GetTextRenderMode: [["number"], 'number'],
+    FPDFTextObj_SetTextRenderMode: [["number", "number"], 'boolean'],
     PDFiumExt_CloseFileWriter: [["number"], null],
+    PDFiumExt_ExitFormFillEnvironment: [["number"], null],
     PDFiumExt_GetFileWriterData: [["number", "number", "number"], 'number'],
     PDFiumExt_GetFileWriterSize: [["number"], 'number'],
     PDFiumExt_Init: [[], null],
