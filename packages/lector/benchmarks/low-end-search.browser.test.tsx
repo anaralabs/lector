@@ -26,9 +26,10 @@ test("low-end search latency and event-loop responsiveness", async () => {
 		"../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs",
 		import.meta.url,
 	).href;
-	const document = await pdfjs.getDocument(
-		new URL("../../docs/public/pdf/large.pdf", import.meta.url).href,
-	).promise;
+	const loadingTask = pdfjs.getDocument({
+		url: new URL("../../docs/public/pdf/large.pdf", import.meta.url).href,
+	});
+	const document = await loadingTask.promise;
 	let indexing: ReturnType<typeof acquireDocumentText> | undefined;
 	try {
 		const proxies = await mapConcurrent(
@@ -99,7 +100,7 @@ test("low-end search latency and event-loop responsiveness", async () => {
 		}
 	} finally {
 		indexing?.release();
-		await document.destroy();
+		await loadingTask.destroy();
 		await protocol.send("Emulation.setCPUThrottlingRate", { rate: 1 });
 	}
 }, 120000);
