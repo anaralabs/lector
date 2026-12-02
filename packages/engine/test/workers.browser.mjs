@@ -25,21 +25,89 @@ await writeFile(join(root, "cut.pdf"), docBytes.subarray(0, Math.floor(docBytes.
 await writeFile(
 	join(root, "index.html"),
 	`<!doctype html><body style="margin:0"><div id="v" style="width:800px;height:600px"></div><script type="module">
-import { createViewer } from "/app/index.js";
+import { createViewer, disposeWarmWorkers, warmupWorkers } from "/app/index.js";
 const q = new URLSearchParams(location.search);
 const deadRaster = new Set((q.get("deadRaster") ?? "").split(",").filter(Boolean));
 const loader = q.get("loader");
 const classicLoader = (url) => URL.createObjectURL(new Blob(["importScripts(" + JSON.stringify(url) + ");"], { type: "text/javascript" }));
 const moduleLoader = (url) => URL.createObjectURL(new Blob(["import(" + JSON.stringify(url) + ").catch(function (e) { setTimeout(function () { throw e; }); });"], { type: "text/javascript" }));
 const types = [];
+const spawned = [];
 const createWorker = (url, name, options) => {
 	types.push(options?.type);
 	if (deadRaster.has(name)) url = new URL("/assets/missing-" + name + ".js", location.href);
-	if (loader) return new Worker((options?.type === "classic" ? classicLoader : moduleLoader)(url.href), { name });
-	return new Worker(url, { type: options?.type ?? "module", name });
+	const w = loader
+		? new Worker((options?.type === "classic" ? classicLoader : moduleLoader)(url.href), { name })
+		: new Worker(url, { type: options?.type ?? "module", name });
+	spawned.push({ name, worker: w });
+	return w;
 };
 window.result = (async () => {
 	const errors = [];
+	const mode = q.get("mode");
+	if (mode === "warm") {
+		const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
+		warmupWorkers({ wasmUrl: "/assets/pdfium.wasm", workerUrls, createWorker });
+		// Give the standby pair time to boot and pre-instantiate PDFium WASM.
+		await new Promise((r) => setTimeout(r, 800));
+		const afterWarmup = spawned.length;
+		const bytes = new Uint8Array(await (await fetch("/doc.pdf")).arrayBuffer());
+		const openOnce = async () => {
+			let loadTimings = null;
+			let spawnedAtLoad = -1;
+			const painted = new Promise((resolve) => {
+				const onEvent = (e) => {
+					if (e.type === "error") errors.push(e.code + ": " + e.message);
+					if (e.type === "load") {
+						loadTimings = e.timings;
+						spawnedAtLoad = spawned.length;
+						resolve();
+					}
+				};
+				createViewer(document.getElementById("v"), bytes, {
+					wasmUrl: "/assets/pdfium.wasm",
+					workerUrls,
+					workers: 1,
+					createWorker,
+					onEvent,
+				}).then((viewer) => {
+					v = viewer;
+				});
+			});
+			let v = null;
+			await painted;
+			const { info } = await v.loaded;
+			const text = await v.pageText(0);
+			v.destroy();
+			return { pages: info.pageCount, text, loadTimings, spawnedAtLoad };
+		};
+		const first = await openOnce();
+		const afterFirst = first.spawnedAtLoad;
+		// Wait for automatic background replenishment after paint.
+		await new Promise((r) => setTimeout(r, 900));
+		const afterReplenish = spawned.length;
+		const second = await openOnce();
+		const afterSecond = second.spawnedAtLoad;
+		disposeWarmWorkers();
+		return { first, second, afterWarmup, afterFirst, afterReplenish, afterSecond, errors };
+	}
+	if (mode === "warm-fail") {
+		const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
+		warmupWorkers({ wasmUrl: "/assets/pdfium.wasm", workerUrls, createWorker });
+		await new Promise((r) => setTimeout(r, 300));
+		const v = await createViewer(document.getElementById("v"), "/doc.pdf", {
+			wasmUrl: "/assets/pdfium.wasm",
+			workerUrls,
+			workers: 1,
+			createWorker,
+			onEvent: (e) => e.type === "error" && errors.push(e.code + ": " + e.message),
+		});
+		const { info } = await v.loaded;
+		const text = await v.pageText(0);
+		v.destroy();
+		disposeWarmWorkers();
+		return { pages: info.pageCount, text, errors };
+	}
 	// bytes the host downloaded that stop short of the file, as a dropped or short cached download leaves them
 	const cut = Number(q.get("cut") ?? 0);
 	let source = "/doc.pdf";
@@ -252,6 +320,36 @@ const cases = [
 			assert.ok(r.types.every((t) => t === "module"), r.types.join());
 		},
 	},
+	{
+		name: "warm standby workers cut boot to ~0ms and auto-replenish for the next viewer",
+		query: "mode=warm",
+		check: (r) => {
+			assert.equal(r.first.pages, 4, JSON.stringify(r));
+			assert.equal(r.second.pages, 4, JSON.stringify(r));
+			assert.match(r.first.text, /page 1/);
+			assert.match(r.second.text, /page 1/);
+			assert.deepEqual(r.errors, []);
+			// First viewer claimed the warmed standby pair without spawning extra workers.
+			assert.equal(r.afterFirst, r.afterWarmup, JSON.stringify(r));
+			assert.ok(r.first.loadTimings.workerBootMs >= 0 && r.first.loadTimings.workerBootMs < 20, JSON.stringify(r.first.loadTimings));
+			assert.ok(r.first.loadTimings.wasmMs >= 0 && r.first.loadTimings.wasmMs < 20, JSON.stringify(r.first.loadTimings));
+			// Background replenishment spawned a fresh standby pair, claimed by the second viewer.
+			assert.ok(r.afterReplenish > r.afterFirst, JSON.stringify(r));
+			assert.equal(r.afterSecond, r.afterReplenish, JSON.stringify(r));
+			assert.ok(r.second.loadTimings.workerBootMs >= 0 && r.second.loadTimings.workerBootMs < 20, JSON.stringify(r.second.loadTimings));
+			assert.ok(r.second.loadTimings.wasmMs >= 0 && r.second.loadTimings.wasmMs < 20, JSON.stringify(r.second.loadTimings));
+		},
+	},
+	{
+		name: "failed standby workers are discarded silently and createViewer falls back to cold spawn",
+		query: "mode=warm-fail",
+		drop: { "assets/raster-worker.js": 1, "assets/core-worker.js": 1 },
+		check: (r) => {
+			assert.equal(r.pages, 4, JSON.stringify(r));
+			assert.match(r.text, /page 1/);
+			assert.deepEqual(r.errors, []);
+		},
+	},
 ];
 
 const launchers = { chromium, webkit, firefox };
@@ -259,7 +357,9 @@ const names = (process.env.BROWSERS ?? "chromium,webkit").split(",");
 let failed = 0;
 try {
 	for (const name of names) {
-		const browser = await launchers[name].launch({ headless: true, args: name === "chromium" ? ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] : [] });
+		const browser = await launchers[name]
+			.launch({ headless: true, args: name === "chromium" ? ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] : [] })
+			.catch((err) => (name === "chromium" ? chromium.launch({ channel: "chrome", headless: true }) : Promise.reject(err)));
 		try {
 			for (const c of cases) {
 				const page = await browser.newPage();

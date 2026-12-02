@@ -174,3 +174,34 @@ test("retries load the script from a fresh URL", () => {
 	assert.notEqual(retryUrl(url, 1, 1).href, retryUrl(url, 2, 1).href);
 	assert.equal(url.search, "?v=1");
 });
+
+test("an adopted already-booted worker resolves immediately and crashes instead of retrying", async () => {
+	const adopted = new FakeWorker();
+	const h = harness({ adopted: { worker: adopted as unknown as Worker, booted: true } });
+	try {
+		assert.equal(await h.started.booted, adopted);
+		assert.equal(h.started.current(), adopted as unknown as Worker);
+		assert.deepEqual(h.attempts, []);
+		adopted.fail("boom");
+		assert.deepEqual(h.crashed, ["boom"]);
+		assert.equal(h.timers.length, 0);
+	} finally {
+		h.restore();
+	}
+});
+
+test("an adopted worker still booting resolves on boot or retries on load failure", async () => {
+	const adopted = new FakeWorker();
+	const h = harness({ adopted: { worker: adopted as unknown as Worker, booted: false } });
+	try {
+		assert.deepEqual(h.attempts, []);
+		adopted.fail("import failed");
+		assert.equal(adopted.terminated, true);
+		await h.flush();
+		assert.deepEqual(h.attempts, [1]);
+		h.workers[0]!.boot();
+		assert.equal(await h.started.booted, h.workers[0]);
+	} finally {
+		h.restore();
+	}
+});

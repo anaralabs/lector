@@ -19,6 +19,8 @@ export function retryUrl(url: URL, attempt: number, stamp = Date.now()): URL {
 export interface StartWorkerOptions {
 	/** a fresh worker for this attempt (0 first, then each retry) */
 	create: (attempt: number) => Worker;
+	/** a pre-spawned standby worker adopted for attempt 0 (already booted, or still booting) */
+	adopted?: { worker: Worker; booted: boolean };
 	onmessage?: (ev: MessageEvent) => void;
 	/** every attempt failed before the worker booted */
 	onLoadFailed: (ev: ErrorEvent) => void;
@@ -41,24 +43,28 @@ function whenOnline(): Promise<void> {
 	return new Promise((resolve) => addEventListener("online", () => resolve(), { once: true }));
 }
 
-export function startWorker({ create, onmessage, onLoadFailed, onCrashed, stopped, delays = WORKER_RETRY_DELAYS_MS, online = whenOnline }: StartWorkerOptions): StartedWorker {
+export function startWorker({ create, adopted, onmessage, onLoadFailed, onCrashed, stopped, delays = WORKER_RETRY_DELAYS_MS, online = whenOnline }: StartWorkerOptions): StartedWorker {
 	let worker: Worker;
 	let resolveBooted: (w: Worker) => void = () => {};
 	const booted = new Promise<Worker>((resolve) => {
 		resolveBooted = resolve;
 	});
 	const start = (attempt: number) => {
-		const w = create(attempt);
+		const w = attempt === 0 && adopted ? adopted.worker : create(attempt);
 		worker = w;
-		let isBooted = false;
+		let isBooted = attempt === 0 && !!adopted?.booted;
 		if (onmessage) w.onmessage = onmessage;
-		const onBoot = (ev: MessageEvent) => {
-			if ((ev.data as { t?: string } | null)?.t !== "boot") return;
-			w.removeEventListener("message", onBoot);
-			isBooted = true;
+		if (isBooted) {
 			resolveBooted(w);
-		};
-		w.addEventListener("message", onBoot);
+		} else {
+			const onBoot = (ev: MessageEvent) => {
+				if ((ev.data as { t?: string } | null)?.t !== "boot") return;
+				w.removeEventListener("message", onBoot);
+				isBooted = true;
+				resolveBooted(w);
+			};
+			w.addEventListener("message", onBoot);
+		}
 		w.addEventListener("error", (ev) => {
 			if (stopped() || w !== worker) return;
 			if (isBooted) {
