@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { performance } from "node:perf_hooks";
-import { boundedDistance, buildHaystack, extendMatchPage, matchPage, type RawMatch } from "../src/search.ts";
+import { boundedDistance, buildHaystack, extendMatchPage, foldQuery, matchPage, type RawMatch } from "../src/search.ts";
 
 /** Reference brute-force matcher (pre-prefilter algorithm) for exact-equivalence testing. */
 function bruteMatchPage(text: string, pageEnd: number, query: string, maxDistance: number) {
@@ -157,4 +157,83 @@ test("ASCII bidi/numeric classification matches Unicode regexes across all 0..12
 		const fast = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) ? "ltr" : code >= 0x30 && code <= 0x39 ? "num" : "neutral";
 		assert.equal(fast, expected, `ASCII classification mismatch at code ${code}`);
 	}
+});
+
+test("buildHaystack and foldQuery fold fullwidth ASCII (U+FF01..U+FF5E) symmetrically with ASCII", () => {
+	const toCodes = (s: string) => Uint32Array.from(Array.from(s, (ch) => ch.codePointAt(0)!));
+
+	// Fullwidth Latin letters, digits, punctuation, and grave accent fold identically to ASCII.
+	const page = "付属のＨＤＭＩケーブル（１）～（３）：ＬＲＰ｀test｀";
+	const h = buildHaystack(toCodes(page));
+	assert.equal(h.text, "付属のhdmiケーブル(1)~(3):lrp'test'");
+	assert.equal(foldQuery("HDMI"), "hdmi");
+	assert.equal(foldQuery("ＨＤＭＩ"), "hdmi");
+	assert.equal(foldQuery("（１）"), "(1)");
+	assert.equal(matchPage(h.text, h.text.length, foldQuery("HDMI"), 0, null).exact.length, 1);
+	assert.equal(matchPage(h.text, h.text.length, foldQuery("(1)~(3)"), 0, null).exact.length, 1);
+
+	// Combining diacritic after fullwidth Latin letter is stripped when matchDiacritics: false.
+	const fwAccent = Uint32Array.from([0xff45, 0x0301]); // 'ｅ' + combining acute
+	assert.equal(buildHaystack(fwAccent, { matchDiacritics: false }).text, "e");
+	assert.equal(buildHaystack(fwAccent, { matchDiacritics: true }).text, "e\u0301");
+
+	// Fullwidth hyphen at line break joins with lowercase continuation when ignoreHyphenation: true, not uppercase.
+	const fwHyph = toCodes("pro\uff0d\r\n\uff47ram");
+	assert.equal(buildHaystack(fwHyph, { ignoreHyphenation: true }).text, "program");
+	assert.equal(buildHaystack(fwHyph, { ignoreHyphenation: false }).text, "pro- gram");
+	assert.equal(buildHaystack(toCodes("pro\uff0d\r\n\uff27ram"), { ignoreHyphenation: true }).text, "pro- gram");
+
+	// Code points immediately outside U+FF01..U+FF5E stay untouched.
+	assert.equal(buildHaystack(Uint32Array.from([0xff00, 0xff5f])).text, "\uff00\uff5f");
+});
+
+test("buildHaystack strips U+200B (ZWSP) and U+FEFF (BOM/ZWNBSP) without breaking tokens or char maps", () => {
+	const toCodes = (s: string) => Uint32Array.from(Array.from(s, (ch) => ch.codePointAt(0)!));
+
+	// Mid-token ZWSP (URLs/DOIs/identifiers) and BOM strip cleanly with accurate char map indices.
+	const url = "https://\u200bdoi.\u200borg/\u200b10.\u200b1234";
+	const hUrl = buildHaystack(toCodes(url));
+	assert.equal(hUrl.text, "https://doi.org/10.1234");
+	assert.equal(matchPage(hUrl.text, hUrl.text.length, foldQuery("doi.org/10.1234"), 0, null).exact.length, 1);
+	const m = matchPage(hUrl.text, hUrl.text.length, "doi.org", 0, null).exact[0]!;
+	assert.equal(hUrl.map[m.start], 9); // 'd' after U+200B at index 8
+	assert.equal(hUrl.map[m.end - 1], 16); // 'g'
+
+	// Mid-word U+FEFF does NOT emit a spurious space, and leading/adjacent U+FEFF preserves surrounding spaces.
+	const bom = "\ufefffoo\ufeffbar  baz \ufeffqux \u200b end";
+	const hBom = buildHaystack(toCodes(bom));
+	assert.equal(hBom.text, "foobar baz qux end");
+	assert.equal(hBom.map[0], 1); // points to 'f', not leading BOM
+
+	// Combining mark after ZWSP/BOM is not stripped as a diacritic of the preceding letter (matches 0x02 semantics).
+	assert.equal(buildHaystack(Uint32Array.from([0x65, 0x200b, 0x0301]), { matchDiacritics: false }).text, "e\u0301");
+	assert.equal(buildHaystack(Uint32Array.from([0x65, 0xfeff, 0x0301]), { matchDiacritics: false }).text, "e\u0301");
+
+	// Hyphenation across ZWSP + newline joins cleanly when ignoreHyphenation: true.
+	assert.equal(buildHaystack(toCodes("pro-\u200b\r\n\u200bgram"), { ignoreHyphenation: true }).text, "program");
+	assert.equal(foldQuery("  \u200b\ufeff  "), "");
+});
+
+test("buildHaystack adversarial micro-fuzz: 32k fullwidth, ZWSP/BOM, and hyphen-break runs stay under 50ms CPU", () => {
+	const n = 32_768;
+	const fw = new Uint32Array(n);
+	const zw = new Uint32Array(n);
+	const hy = new Uint32Array(n);
+	for (let i = 0; i < n; i++) {
+		fw[i] = 0xff01 + (i % 94);
+		zw[i] = i % 2 === 0 ? 0x200b : i % 4 === 1 ? 0xfeff : 0x61;
+		hy[i] = i % 3 === 0 ? 0x2d : i % 3 === 1 ? 0x200b : 0x0a;
+	}
+	// Warmup
+	buildHaystack(fw.subarray(0, 64), { ignoreHyphenation: true });
+	const cpu0 = process.cpuUsage();
+	const hFw = buildHaystack(fw, { ignoreHyphenation: true, matchDiacritics: false });
+	const hZw = buildHaystack(zw, { ignoreHyphenation: true, matchDiacritics: false });
+	const hHy = buildHaystack(hy, { ignoreHyphenation: true, matchDiacritics: false });
+	const d = process.cpuUsage(cpu0);
+	const cpuMs = (d.user + d.system) / 1000;
+	assert.equal(hFw.text.length, n);
+	assert.equal(hZw.text.length, n / 4);
+	assert.ok(hHy.text.length > 0);
+	assert.ok(cpuMs < 50, `buildHaystack adversarial 3x32k fuzz took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
 });

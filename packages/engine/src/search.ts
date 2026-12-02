@@ -51,10 +51,33 @@ const MARK = /\p{M}/u;
 const SPACE = /\s/u;
 const LOWER = /\p{Ll}/u;
 
+const isZeroWidth = (code: number) => code === 0x200b || code === 0xfeff;
+const isSpace = (code: number) =>
+	code === 0 || code === 0x20 || code === 0x0a || code === 0x0d || code === 0x09 || code === 0x0c || code === 0x0b || (code >= 0x80 && SPACE.test(String.fromCodePoint(code)));
+
+/** If a line-end hyphen at `i` is followed by a line break and a lowercase letter, return that letter's index; else -1. */
+function hyphenBreakNext(codes: Uint32Array, i: number): number {
+	const n = codes.length;
+	let j = i + 1;
+	let br = false;
+	while (j < n) {
+		const cj = codes[j]!;
+		if (cj === 0x0a || cj === 0x0d) br = true;
+		else if (!isZeroWidth(cj) && !isSpace(cj)) break;
+		j++;
+	}
+	if (!br || j >= n) return -1;
+	const raw = codes[j]!;
+	const next = raw >= 0xff01 && raw <= 0xff5e ? raw - 0xfee0 : raw;
+	if ((next >= 0x61 && next <= 0x7a) || (next >= 0x80 && LOWER.test(String.fromCodePoint(next)))) return j;
+	return -1;
+}
+
 /** Fold one character (a code point as a string) for matching; "" drops it. */
 function foldChar(ch: string, matchDiacritics: boolean, prevBase: string): string {
 	const code = ch.codePointAt(0)!;
-	if (code === 0x02 || code === 0xad) return ""; // PDFium's line-end hyphen marker, soft hyphen
+	if (code === 0x02 || code === 0xad || isZeroWidth(code)) return ""; // PDFium line-end hyphen, soft hyphen, ZWSP/BOM
+	if (code >= 0xff01 && code <= 0xff5e) ch = String.fromCharCode(code - 0xfee0);
 	if (code >= 0xfb00 && code <= 0xfb06) return LIGATURES[code - 0xfb00]!;
 	const q = QUOTES[ch];
 	if (q) return q;
@@ -81,13 +104,14 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 	let prevBase = "";
 	for (let i = 0; i < n; i++) {
 		const c = codes[i]!;
-		// Fast ASCII path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase() for >95% of PDF chars.
-		if (c < 0x80) {
-			if (c === 0x02) {
+		// Fast ASCII + Fullwidth ASCII (U+FF01..U+FF5E) path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase().
+		const ac = c >= 0xff01 && c <= 0xff5e ? c - 0xfee0 : c;
+		if (ac < 0x80) {
+			if (ac === 0x02) {
 				prevBase = "\x02";
 				continue; // PDFium line-end hyphen marker
 			}
-			if (c === 0 || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x0c || c === 0x0b) {
+			if (ac === 0 || ac === 0x20 || ac === 0x0a || ac === 0x0d || ac === 0x09 || ac === 0x0c || ac === 0x0b) {
 				if (!space && outCodes.length > 0) {
 					outCodes.push(0x20);
 					map.push(i);
@@ -95,28 +119,23 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 				space = true;
 				continue;
 			}
-			if (ignoreHyphenation && c === 0x2d) {
-				let j = i + 1;
-				let br = false;
-				while (j < n) {
-					const cj = codes[j]!;
-					if (cj === 0x0a || cj === 0x0d) br = true;
-					else if (cj !== 0 && cj !== 0x20 && cj !== 0x09 && cj !== 0x0c && cj !== 0x0b && !(cj >= 0x80 && SPACE.test(String.fromCodePoint(cj)))) break;
-					j++;
-				}
-				if (br && j < n) {
-					const next = codes[j]!;
-					if ((next >= 0x61 && next <= 0x7a) || (next >= 0x80 && LOWER.test(String.fromCodePoint(next)))) {
-						i = j - 1;
-						continue;
-					}
+			if (ignoreHyphenation && ac === 0x2d) {
+				const j = hyphenBreakNext(codes, i);
+				if (j >= 0) {
+					i = j - 1;
+					continue;
 				}
 			}
-			const mapped = c === 0x60 ? 0x27 : c >= 0x41 && c <= 0x5a ? c + 32 : c;
-			prevBase = String.fromCharCode(c);
+			const mapped = ac === 0x60 ? 0x27 : ac >= 0x41 && ac <= 0x5a ? ac + 32 : ac;
+			prevBase = String.fromCharCode(ac);
 			space = false;
 			outCodes.push(mapped);
 			map.push(i);
+			continue;
+		}
+		// Strip zero-width invisible format markers (ZWSP, BOM/ZWNBSP) before SPACE.test so U+FEFF never inserts a space mid-token.
+		if (isZeroWidth(c)) {
+			prevBase = String.fromCharCode(c);
 			continue;
 		}
 		const ch = String.fromCodePoint(c);
@@ -129,13 +148,8 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 			continue;
 		}
 		if (ignoreHyphenation && c === 0x2010) {
-			let j = i + 1;
-			let br = false;
-			while (j < n && SPACE.test(String.fromCodePoint(codes[j]! || 0x20))) {
-				if (codes[j] === 0x0a || codes[j] === 0x0d) br = true;
-				j++;
-			}
-			if (br && j < n && LOWER.test(String.fromCodePoint(codes[j]!))) {
+			const j = hyphenBreakNext(codes, i);
+			if (j >= 0) {
 				i = j - 1;
 				continue;
 			}
