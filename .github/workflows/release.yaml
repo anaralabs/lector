@@ -78,6 +78,8 @@ jobs:
         browser: [chromium, firefox]
     env:
       LECTOR_TEST_BROWSER: ${{ matrix.browser }}
+      # Avoid Windows NTFS hardlink realpath resolution into extensionless pnpm store paths during tsup DTS
+      npm_config_package_import_method: copy
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
