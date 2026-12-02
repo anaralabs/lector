@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { performance } from "node:perf_hooks";
-import { type BitmapView, mayBeStencilMask, paperVerdict } from "../src/scan-paper.ts";
+import { type BitmapView, classifyScanImage, mayBeStencilMask, paperVerdict, selectToneMappedImages } from "../src/scan-paper.ts";
 
 type Px = (x: number, y: number) => [number, number, number, number];
 
@@ -163,4 +163,171 @@ test("mayBeStencilMask skips full-res metadata decode on multi-color opaque & MR
 	const tMulti = performance.now();
 	assert.equal(mayBeStencilMask({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), false);
 	assert.ok(performance.now() - tMulti < 50, "mayBeStencilMask multi-color 4096x4096 scan must stay well under 50ms");
+});
+
+test("warm/aged scanned paper classifies as paper-inked while cool sky/colored graphics stay photo", () => {
+	// Aged cream/parchment book scan (~RGB 232,219,174) with dark ink lines.
+	const aged = bitmap(400, 560, 4, (x, y) => {
+		const ink = x > 40 && x < 360 && y > 40 && y < 520 && y % 18 < 6 && x % 5 < 2;
+		return ink ? [35, 30, 22, 255] : [232, 219, 174, 255];
+	});
+	assert.equal(classifyScanImage(aged), "paper-inked");
+	assert.deepEqual(paperVerdict(aged), { inked: true });
+
+	// Antique darker sepia paper (~RGB 185,171,131) with dark ink.
+	const sepia = bitmap(400, 560, 4, (x, y) => {
+		const ink = x > 40 && x < 360 && y > 40 && y < 520 && y % 20 < 5 && x % 6 < 2;
+		return ink ? [40, 35, 28, 255] : [185, 171, 131, 255];
+	});
+	assert.equal(classifyScanImage(sepia), "paper-inked");
+
+	// Cool light-blue sky, pastel green, and pastel pink slides with dark text: must NOT be treated as paper.
+	const sky = bitmap(400, 300, 4, (x, y) => (y > 240 ? [30, 30, 30, 255] : [170, 210, 245, 255]));
+	assert.equal(classifyScanImage(sky), "photo");
+	assert.equal(paperVerdict(sky), null);
+
+	const pastelGreen = bitmap(400, 300, 4, (x, y) => (y > 240 ? [30, 30, 30, 255] : [175, 225, 175, 255]));
+	assert.equal(classifyScanImage(pastelGreen), "photo");
+
+	const pastelPink = bitmap(400, 300, 4, (x, y) => (y > 240 ? [30, 30, 30, 255] : [230, 175, 195, 255]));
+	assert.equal(classifyScanImage(pastelPink), "photo");
+});
+
+test("MRC multi-layer scans, cropped ink masks, tiled scans, and rejected cover groups behave cleanly", () => {
+	// Dark brown sepia MRC foreground ink (high relative chroma but small absolute RGB delta <= 48).
+	const sepiaFg = bitmap(360, 520, 4, (x, y) => (x > 30 && x < 330 && y % 16 < 3 && x % 5 === 0 ? [65, 42, 18, 255] : [0, 0, 0, 0]));
+	assert.equal(classifyScanImage(sepiaFg), "ink-mask");
+
+	// Semi-transparent colorful image (/ca ~ 0.85, alpha=217) with one dark corner: must stay photo (N3).
+	const translucent = bitmap(200, 200, 4, (x, y) => (x < 8 && y < 8 ? [20, 20, 20, 255] : [220, 60, 40, 217]));
+	assert.equal(classifyScanImage(translucent), "photo");
+
+	// Thin antialiased dark equation bitmap (alpha 80..200, ClearType fringes): must still classify as ink-mask (N3).
+	const aaEq = bitmap(73, 12, 4, (x, y) => (x >= 4 && x <= 68 && y >= 2 && y <= 9 && (x + y) % 5 === 0 ? [45, 25, 65, 140] : [0, 0, 0, 0]));
+	assert.equal(classifyScanImage(aaEq), "ink-mask");
+
+	const fullPage: [number, number, number, number] = [0, 0, 612, 792];
+	const mrcSelected = selectToneMappedImages(
+		[
+			{ box: fullPage, kind: "paper-blank" },
+			{ box: fullPage, kind: "ink-mask" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...mrcSelected], [0, 1]);
+
+	// Cropped MRC ink-mask (< SCAN_COVERAGE_MIN) over full-page paper-blank background must still tone-map both (N2).
+	const croppedMrc = selectToneMappedImages(
+		[
+			{ box: fullPage, kind: "paper-blank" },
+			{ box: [60, 80, 520, 420], kind: "ink-mask" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...croppedMrc], [0, 1]);
+
+	// Wide-margin book scan (~64% area coverage) must still be treated as scan paper.
+	const wideMargin = selectToneMappedImages([{ box: [60, 80, 552, 712], kind: "paper-inked" }], 612, 792, () => "photo");
+	assert.deepEqual([...wideMargin], [0]);
+
+	// Full-page photo + full-page ink-mask overlay: rejected group must NOT leak its ink-mask member into out (N1/N5).
+	const coverSelected = selectToneMappedImages(
+		[
+			{ box: fullPage, kind: "photo" },
+			{ box: fullPage, kind: "ink-mask" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...coverSelected], []);
+
+	// Mixed tiled page (photo strip + diagram strip): rejected group must NOT leak diagram strip to cause zebra bands (N1).
+	const mixedTiles = selectToneMappedImages(
+		[
+			{ box: [0, 0, 612, 396], kind: "diagram" },
+			{ box: [0, 396, 612, 792], kind: "photo" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...mixedTiles], []);
+
+	// Tiled scan using lazy classify callback fallback (no precomputed kind).
+	let calls = 0;
+	const lazyTiles = selectToneMappedImages(
+		[
+			{ box: [0, 0, 612, 396] },
+			{ box: [0, 396, 612, 792] },
+		],
+		612,
+		792,
+		(i) => {
+			calls++;
+			return i === 0 ? "paper-blank" : "paper-inked";
+		},
+	);
+	assert.deepEqual([...lazyTiles], [0, 1]);
+	assert.equal(calls, 2);
+});
+
+test("transparent dark-ink equation bitmaps and white-paper plots classify for dark-mode tone mapping while photos stay untouched", () => {
+	// Small 73x12 transparent equation bitmap (~10% opaque dark ink strokes).
+	const eq = bitmap(73, 12, 4, (x, y) => (x >= 4 && x <= 68 && y >= 2 && y <= 9 && (x + y) % 5 === 0 ? [20, 20, 20, 255] : [0, 0, 0, 0]));
+	assert.equal(classifyScanImage(eq), "ink-mask");
+
+	// Transparent colorful logo/icon: must remain photo (high saturation).
+	const logo = bitmap(80, 80, 4, (x, y) => (Math.hypot(x - 40, y - 40) < 20 ? [230, 40, 20, 255] : [0, 0, 0, 0]));
+	assert.equal(classifyScanImage(logo), "photo");
+
+	// Crisp white-paper raster line plot with thin colored curve and white margins.
+	const plot = bitmap(420, 280, 4, (x, y) => {
+		const axis = (x === 45 && y >= 25 && y <= 245) || (y === 245 && x >= 45 && x <= 390);
+		if (axis) return [20, 20, 20, 255];
+		const curveY = Math.round(140 + 60 * Math.sin(x / 30));
+		if (x >= 50 && x <= 385 && Math.abs(y - curveY) <= 1) return [20, 90, 220, 255];
+		return [255, 255, 255, 255];
+	});
+	assert.equal(classifyScanImage(plot), "diagram");
+
+	// Dark fluorescence microscopy image: stays photo.
+	const micro = bitmap(320, 240, 4, (x, y) => (Math.hypot(x - 160, y - 120) < 40 ? [40, 220, 80, 255] : [15, 18, 15, 255]));
+	assert.equal(classifyScanImage(micro), "photo");
+
+	// Non-full-page diagram + real photo on the same page: only diagram is tone-mapped.
+	const mixed = selectToneMappedImages(
+		[
+			{ box: [40, 40, 460, 320], kind: "diagram" },
+			{ box: [40, 360, 460, 620], kind: "photo" },
+			{ box: [40, 650, 113, 662], kind: "ink-mask" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...mixed], [0, 2]);
+});
+
+test("tightly-cropped strictly achromatic white text strip classifies as diagram", () => {
+	// Monochrome 1-line OCR strip: top/bottom ascenders touch ~40% of the perimeter (bwFrac ~ 0.60, < 0.75) while interior is >= 80% pure white and 0% saturated.
+	const strip = bitmap(320, 32, 4, (x, y) => {
+		const borderStroke = (y <= 5 || y >= 26) && x >= 80 && x < 240 && x % 2 === 0;
+		const bodyStroke = y >= 10 && y <= 21 && x >= 100 && x < 220 && x % 15 === 0;
+		return borderStroke || bodyStroke ? [15, 15, 15, 255] : [255, 255, 255, 255];
+	});
+	assert.equal(classifyScanImage(strip), "diagram");
+});
+
+test("classifyScanImage adversarial 4096x4096 bitmap stays under 50ms", () => {
+	const warm = new Uint8Array(128 * 128 * 4).fill(255);
+	classifyScanImage({ data: warm, offset: 0, width: 128, height: 128, stride: 128 * 4, bpp: 4, alpha: true });
+	const big = new Uint8Array(4096 * 4096 * 4).fill(255);
+	const t0 = performance.now();
+	assert.equal(classifyScanImage({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "paper-blank");
+	assert.ok(performance.now() - t0 < 50, "classifyScanImage on 4096x4096 must stay under 50ms");
 });
