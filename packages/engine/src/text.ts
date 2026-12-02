@@ -175,7 +175,9 @@ export class PageText {
 					// Digits run left to right, so in an RTL line they form a run like Latin.
 					const against = rtlLine ? kind === "ltr" || kind === "num" : kind === "rtl";
 					// RTL lines move left (Latin and digits may step right a little); LTR lines move right.
-					const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2;
+					// Break on wide horizontal jumps (column gutters, table cells, form labels) as well as backward column jumps.
+					const stepH = Math.max(6, lastB - lastT, b - t);
+					const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2 || l > cur.r + stepH * 3;
 					// A run starts beyond the line's far edge, then moves back towards it.
 					const leavesRun = !prev
 						? rtlLine
