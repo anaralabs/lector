@@ -541,3 +541,148 @@ test("two-column gutter never lets a vertical caption steal the neighbouring col
 	assert.ok(f1.rect.x < 100, "Figure 1 matched its own left-column image");
 	assert.ok(f2.rect.x > 290, "Figure 2 matched its own right-column image");
 });
+
+test("captions: joins bold same-row lead-ins, inline math splits, and label-only header lines", () => {
+	const caps = findCaptions([
+		// Bold "Figure 3." split onto its own FigureLine at the same y as the caption body + inline math fragment
+		line("Figure 3.", 155.9, 515.4, 32.9, 12.5),
+		line("Manhattan plot visualizing results across loci.", 194.3, 515.7, 340.9, 12.2),
+		line("The dashed line marks significance (P = 5 ×", 155.9, 526.0, 314.8, 12.2),
+		line("\u00ad", 471.2, 535.0, 0.5, 0),
+		line("10−8).", 471.7, 526.0, 20.0, 12.2),
+		// Label-only line above a wider caption body
+		line("Table 1.", 72, 600, 42, 11),
+		line("Summary of evaluation metrics across every dataset split.", 72, 613, 380, 11),
+		// Split punctuation after label updates strong without inserting a stray space
+		line("Figure 4", 72, 680, 38, 11),
+		line(": Accuracy across temperature settings.", 111, 680, 220, 11),
+	]);
+	assert.equal(caps.length, 3);
+	assert.equal(
+		caps[0]!.text,
+		"Figure 3. Manhattan plot visualizing results across loci. The dashed line marks significance (P = 5 ×10−8).",
+	);
+	assert.ok(caps[0]!.box[2] > 530, "same-row continuation expands caption box width");
+	assert.equal(
+		caps[1]!.text,
+		"Table 1. Summary of evaluation metrics across every dataset split.",
+	);
+	assert.equal(caps[2]!.strong, true);
+	assert.equal(caps[2]!.text, "Figure 4: Accuracy across temperature settings.");
+});
+
+test("captions: stops before body paragraph even when superscripts inflate line height or paragraph indents", () => {
+	const caps = findCaptions([
+		line("Figure 5. Mass fraction fM(t) across temperature regimes.", 90, 364.7, 432, 11.9),
+		line("Regime 1 has Tg < 100 K; Regime 2 has 100 ≤ Tg < 9000 K;", 90, 376.4, 431.9, 18.9),
+		line("and Regime 5 has Tg ≥ 10^5 K.", 90, 389.0, 128.8, 20.4),
+		// Body paragraph starts 12.7pt below the inflated superscript box (pitch 33.1pt vs 12pt caption pitch)
+		line("When the cell size is refined, the cold phase fraction increases", 90, 422.1, 432.3, 12.7),
+		line("monotonically across the simulation runs.", 90, 437.7, 260, 12.0),
+		// Second case: tight gap (4pt) but indented body paragraph after short sentence-ending caption line
+		line("Figure 6: Training loss curves for all baseline models.", 72, 500, 400, 10),
+		line("Lower values indicate better fit.", 72, 512, 150, 10),
+		line("In Section 4 we compare these curves against the ablation.", 88, 526, 384, 10),
+		// Third case: centered multi-line caption must NOT split on symmetrical inset
+		line("Figure 7: Comparison across all benchmark suites and ablations.", 72, 600, 400, 10),
+		line("All models evaluated on identical splits.", 132, 612, 280, 10),
+		line("Shaded bands denote 95% CI.", 162, 624, 220, 10),
+	]);
+	assert.equal(caps.length, 3);
+	assert.ok(
+		!caps[0]!.text.includes("When the cell size"),
+		`caption 5 must not bleed into body paragraph, got: ${caps[0]!.text}`,
+	);
+	assert.ok(
+		caps[0]!.text.endsWith("Tg ≥ 10^5 K."),
+		`caption 5 should keep its final line, got: ${caps[0]!.text}`,
+	);
+	assert.ok(
+		!caps[1]!.text.includes("In Section 4"),
+		`caption 6 must not bleed into indented body paragraph, got: ${caps[1]!.text}`,
+	);
+	assert.ok(
+		caps[2]!.text.includes("Shaded bands denote 95% CI."),
+		`centered caption 7 must stay intact, got: ${caps[2]!.text}`,
+	);
+
+	// Pitch-jump break where gap (6pt) is <= refLh * 0.7 (7.0pt) so only rowPitches stops the bleed.
+	const pitchCaps = findCaptions([
+		line("Figure 8: Tight-leading caption line one.", 72, 100, 360, 10),
+		line("Second line at 11pt baseline pitch.", 72, 111, 360, 10),
+		line("Third line ends caption.", 72, 122, 200, 10),
+		line("Body paragraph starts after a 6pt gap (16pt pitch vs 11pt).", 72, 138, 360, 10),
+	]);
+	assert.ok(
+		!pitchCaps[0]!.text.includes("Body paragraph"),
+		`pitch jump must stop body bleed even when gap <= 0.7*lh, got: ${pitchCaps[0]!.text}`,
+	);
+
+	// Math-inflated Row 1 (20.4pt -> 11.9pt) and larger-font label Row 1 (15pt -> 9pt) must still shrink baseLh and stop before body prose,
+	// and a ragged-right indented body line after a flush-left short caption line must not be treated as centered.
+	const row1Caps = findCaptions([
+		line("Figure 14. Mass fraction with Tg >= 10^5 K across bins.", 90, 100, 432, 20.4),
+		line("Solid curve shows the median across simulation runs.", 90, 123.3, 432, 11.9),
+		line("When the cell size is refined, the cold phase increases.", 90, 147.9, 432, 12.7),
+		line("Table 2.", 72, 240, 50, 15),
+		line("Summary of benchmark scores across splits.", 72, 258, 360, 9),
+		line("Body text begins here after a 9pt gap.", 72, 276, 400, 10),
+		line("Figure 15: Training loss curves for all baseline models.", 72, 340, 400, 10),
+		line("Lower values indicate better fit.", 72, 352, 150, 10),
+		line("In Section 4 we compare these curves against our new", 87, 366, 373, 10),
+	]);
+	assert.ok(!row1Caps[0]!.text.includes("When the cell size"), "math-inflated Row 1 must not bleed into body prose");
+	assert.ok(!row1Caps[1]!.text.includes("Body text begins"), "larger-font label Row 1 must not bleed into body prose");
+	assert.ok(!row1Caps[2]!.text.includes("In Section 4"), "ragged-right indented body line after flush-left caption must stop");
+
+	// Hanging-indent caption, small inline superscript fragment, upward-inflated math row, narrow 2-col gutter, and 2-col right column after inline math splits.
+	const edgeCaps = findCaptions([
+		// Hanging indent: row 2 short ending in ".", row 3 aligned with row 2 x0=118 must stay joined
+		line("Figure 9: Summary of results across all tasks and models.", 72, 100, 400, 10),
+		line("(a) Baseline accuracy on test split.", 118, 112, 160, 10),
+		line("(b) Proposed method with adaptive regularization.", 118, 124, 354, 10),
+		// Small inline superscript fragment (h=6.2) must NOT shrink baseLh and drop row 2 at 6pt gap
+		line("Figure 10: Distribution of P < 10", 72, 200, 180, 12),
+		line("−8", 253, 200, 10, 6.2),
+		line("across cohorts.", 265, 200, 90, 12),
+		line("Error bars denote 95% confidence intervals.", 72, 218, 280, 12),
+		// Narrow 9pt two-column gutter must NOT bridge left caption into right column body
+		line("Figure 11: Left column caption text.", 50, 385, 240, 11),
+		line("Right column body paragraph begins here.", 299, 385, 240, 11),
+		// Upward-inflated math row (y=469.5..487.5) must NOT poison rowPitches and drop row 3
+		line("Figure 12: Spectrum with tall inline fraction.", 72, 460, 300, 12),
+		line("Normalized by E/E0 = 1/2 across bins.", 72, 469.5, 300, 18),
+		line("Solid curve shows the median fit.", 72, 491, 240, 12),
+	]);
+	assert.ok(edgeCaps[0]!.text.includes("(b) Proposed method"), "hanging-indent row 3 must stay joined");
+	assert.ok(edgeCaps[1]!.text.includes("Error bars denote"), "inline superscript must not collapse baseLh");
+	assert.ok(!edgeCaps[2]!.text.includes("Right column body"), "narrow 9pt 2-col gutter must not merge right column");
+	assert.ok(edgeCaps[3]!.text.includes("Solid curve shows"), "upward-inflated math row must not poison rowPitches");
+
+	// Two-column caption whose left column has 24 FigureLines (8 rows x 3 inline fragments) still reads right column rows 1+
+	const twoColLines: FigureLine[] = [];
+	for (let r = 0; r < 8; r++) {
+		const y = 100 + r * 12;
+		twoColLines.push(line(r === 0 ? "Figure 13: Left" : "Left part", 50, y, 60, 10));
+		twoColLines.push(line("x2", 112, y, 10, 6));
+		twoColLines.push(line("rest of row.", 124, y, 120, 10));
+	}
+	twoColLines.push(line("Right column row zero.", 264, 100, 200, 10));
+	twoColLines.push(line("Right column row one.", 264, 112, 200, 10));
+	twoColLines.push(line("Right column row two.", 264, 124, 200, 10));
+	const twoColCaps = findCaptions(twoColLines);
+	assert.ok(
+		twoColCaps[0]!.text.includes("Right column row two."),
+		`two-column right column must not be starved by left-column inline fragments, got: ${twoColCaps[0]!.text}`,
+	);
+
+	// Adversarial micro-fuzz: 16k caption-like lines stay well under 50ms.
+	const fuzz: FigureLine[] = [];
+	for (let k = 0; k < 16_000; k++) {
+		fuzz.push(line(k % 10 === 0 ? `Figure ${k}:` : "continuation text", 72 + (k % 10) * 20, k * 12, 40, 10));
+	}
+	const t0 = performance.now();
+	const fuzzCaps = findCaptions(fuzz);
+	assert.ok(fuzzCaps.length > 0);
+	assert.ok(performance.now() - t0 < 50, "findCaptions on 16k lines must stay under 50ms");
+});
