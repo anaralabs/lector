@@ -6,7 +6,7 @@
 
 ## Get a PDF on screen
 
-Use React 19+. The current source expects `pdfjs-dist` `^5.5.207`. These docs track `main`; check the [releases](https://github.com/anaralabs/lector/releases) against your installed package version.
+Use React 19+. The current source expects `pdfjs-dist` `^5.5.207` or `^6.0.0`. These docs track `main`; check the [releases](https://github.com/anaralabs/lector/releases) against your installed package version.
 
 ```bash
 npm install @anaralabs/lector pdfjs-dist@^5.5.207
