@@ -867,7 +867,16 @@ interface PageWalkResult {
 
 async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<PageWalkResult | null> {
 	const { offsets, compressed, trailer } = xref;
-	const objStmCache = new Map<number, Map<number, string> | null>();
+	const objStmCache = new Map<number, Promise<Map<number, string> | null>>();
+	const loadObjStm = (stmNum: number): Promise<Map<number, string> | null> => {
+		let p = objStmCache.get(stmNum);
+		if (p === undefined) {
+			const stmAt = offsets.get(stmNum);
+			p = stmAt === undefined ? Promise.resolve(null) : reader.read(stmNum, stmAt).then((bytes) => (bytes ? parseObjStm(bytes, stmNum) : null));
+			objStmCache.set(stmNum, p);
+		}
+		return p;
+	};
 	const offsetOf = (num: number | null): number | undefined => {
 		if (num === null) return undefined;
 		const direct = offsets.get(num);
@@ -883,21 +892,13 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 		}
 		const comp = compressed?.get(num);
 		if (!comp) return null;
-		const stmNum = comp[0];
-		let stm = objStmCache.get(stmNum);
-		if (stm === undefined) {
-			const stmAt = offsets.get(stmNum);
-			if (stmAt === undefined) return null;
-			const bytes = await reader.read(stmNum, stmAt);
-			stm = bytes ? await parseObjStm(bytes, stmNum) : null;
-			objStmCache.set(stmNum, stm);
-		}
+		const stm = await loadObjStm(comp[0]);
 		return stm?.get(num) ?? null;
 	};
 	const readManyTexts = async (nums: number[]): Promise<(string | null)[]> => {
 		const directFetch: [number, number][] = [];
 		const seenDirect = new Set<number>();
-		const stmFetch: [number, number][] = [];
+		const stmNums: number[] = [];
 		const seenStm = new Set<number>();
 		for (const num of nums) {
 			const direct = offsets.get(num);
@@ -908,32 +909,26 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				}
 			} else {
 				const comp = compressed?.get(num);
-				if (comp && !objStmCache.has(comp[0]) && !seenStm.has(comp[0])) {
-					const stmAt = offsets.get(comp[0]);
-					if (stmAt !== undefined) {
-						seenStm.add(comp[0]);
-						stmFetch.push([comp[0], stmAt]);
-					}
+				if (comp && !seenStm.has(comp[0])) {
+					seenStm.add(comp[0]);
+					stmNums.push(comp[0]);
 				}
 			}
 		}
 		// Fetch uncached /ObjStm containers through `reader.read` (64 KiB) rather than 4 KiB `readMany` so multi-ObjStm trees don't truncate.
-		const [directBytes, stmBytesList] = await Promise.all([
+		const [directBytes, stmMaps] = await Promise.all([
 			directFetch.length ? reader.readMany(directFetch) : Promise.resolve([] as (Uint8Array | null)[]),
-			Promise.all(stmFetch.map(([id, at]) => reader.read(id, at))),
+			Promise.all(stmNums.map((id) => loadObjStm(id))),
 		]);
 		const directMap = new Map<number, Uint8Array | null>();
 		for (let i = 0; i < directFetch.length; i++) directMap.set(directFetch[i]![0], directBytes[i] ?? null);
-		for (let i = 0; i < stmFetch.length; i++) {
-			const [id] = stmFetch[i]!;
-			const bytes = stmBytesList[i] ?? null;
-			objStmCache.set(id, bytes ? await parseObjStm(bytes, id) : null);
-		}
+		const resolvedStms = new Map<number, Map<number, string> | null>();
+		for (let i = 0; i < stmNums.length; i++) resolvedStms.set(stmNums[i]!, stmMaps[i] ?? null);
 		return nums.map((num) => {
 			const direct = directMap.get(num);
 			if (direct) return objectText(direct, num);
 			const comp = compressed?.get(num);
-			return comp ? (objStmCache.get(comp[0])?.get(num) ?? null) : null;
+			return comp ? (resolvedStms.get(comp[0])?.get(num) ?? null) : null;
 		});
 	};
 
@@ -1213,6 +1208,7 @@ export async function pagePathResources(
 		}
 		if (toProbe.length === 0) return;
 		const headers = await headerReader(toProbe);
+		const nestedForms: string[] = [];
 		for (let i = 0; i < toProbe.length; i++) {
 			const raw = headers[i];
 			if (!raw) continue;
@@ -1222,7 +1218,7 @@ export async function pagePathResources(
 			if (!head) continue;
 			const cleanHead = stripStrings(head.dict);
 			if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
-				await collectResources(head.dict, depth + 1, null);
+				nestedForms.push(head.dict);
 			} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
 				for (const maskKey of ["SMask", "Mask"] as const) {
 					const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
@@ -1233,6 +1229,9 @@ export async function pagePathResources(
 					}
 				}
 			}
+		}
+		if (nestedForms.length > 0) {
+			await Promise.all(nestedForms.map((dict) => collectResources(dict, depth + 1, null)));
 		}
 	};
 

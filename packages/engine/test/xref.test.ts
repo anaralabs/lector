@@ -965,3 +965,101 @@ test("pagePathResources prefetches simple, Type0 CID, inline, ObjStm, and nested
 	assert.ok(advReadManyBatches >= 2, `adversarial cyclic font test must execute Stage 2 (got ${advReadManyBatches} batches)`);
 	assert.ok(ms < 50, `64x14KiB + 200 cyclic fonts took ${ms.toFixed(2)}ms (budget 50ms)`);
 });
+
+test("pagePathResources resolves sibling nested Form XObjects concurrently and deduplicates concurrent ObjStm loads", async () => {
+	// 4 sibling Form XObjects (objs 10..13), each referencing an indirect /Resources dict (20..23) -> /XObject image (30..33).
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F0 10 0 R /F1 11 0 R /F2 12 0 R /F3 13 0 R >> >> >>"],
+		[4, "<< /Length 16 >>\nstream\n0123456789abcdef\nendstream"],
+	];
+	for (let k = 0; k < 4; k++) {
+		objects.push([10 + k, `<< /Type /XObject /Subtype /Form /Resources ${20 + k} 0 R /Length 4 >>\nstream\ntest\nendstream`]);
+		objects.push([20 + k, `<< /XObject << /Im${k} ${30 + k} 0 R >> >>`]);
+		objects.push([30 + k, `<< /Type /XObject /Subtype /Image /Length 100 >>\nstream\n${"x".repeat(100)}\nendstream`]);
+	}
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const res = await pagePathResources(
+		xref,
+		0,
+		{
+			read: async (id, off) => {
+				if (id >= 20 && id <= 23) {
+					inFlight++;
+					if (inFlight > maxInFlight) maxInFlight = inFlight;
+					await new Promise((r) => setTimeout(r, 8));
+					inFlight--;
+				}
+				return bytes.subarray(off, off + 65536);
+			},
+			readMany: async (objs) => objs.map(([, off]) => bytes.subarray(off, off + 4096)),
+			readHeaders: async (objs) => objs.map(([, off]) => bytes.subarray(off, off + 16384)),
+		},
+		{ fileLength: bytes.length, completeXref: true, xrefOffset: startxref, coalesceGap: 0 },
+	);
+	assert.ok(res);
+	assert.equal(maxInFlight, 4, `all 4 sibling Form /Resources reads must overlap in parallel, got maxInFlight=${maxInFlight}`);
+	for (let k = 0; k < 4; k++) {
+		const off = offsets.get(30 + k)!;
+		assert.ok(res.spans.some(([s, e]) => s <= off && e > off), `child image ${30 + k} covered`);
+	}
+
+	// Concurrent sibling Form XObjects whose indirect /Resources live in the same ObjStm must only read that ObjStm once.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const stmEntries: [number, string][] = [
+		[20, "<< /XObject << /Im0 30 0 R >> >>"],
+		[21, "<< /XObject << /Im1 31 0 R >> >>"],
+	];
+	let hdr = "";
+	let body = "";
+	for (const [id, text] of stmEntries) {
+		hdr += `${id} ${body.length} `;
+		body += `${text}\n`;
+	}
+	const defl = new Uint8Array(deflateSync(enc(hdr + body)));
+	const stmHead = enc(`50 0 obj\n<< /Type /ObjStm /N 2 /First ${hdr.length} /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+	const stmTail = enc(`\nendstream\nendobj\n`);
+	const stmBuf = new Uint8Array(stmHead.length + defl.length + stmTail.length);
+	stmBuf.set(stmHead, 0);
+	stmBuf.set(defl, stmHead.length);
+	stmBuf.set(stmTail, stmHead.length + defl.length);
+	const rawBodies = new Map<number, Uint8Array>([
+		[1, enc("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")],
+		[2, enc("2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n")],
+		[3, enc("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F0 10 0 R /F1 11 0 R >> >> >>\nendobj\n")],
+		[4, enc("4 0 obj\n<< /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[10, enc("10 0 obj\n<< /Type /XObject /Subtype /Form /Resources 20 0 R /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[11, enc("11 0 obj\n<< /Type /XObject /Subtype /Form /Resources 21 0 R /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[50, stmBuf],
+	]);
+	let stmReads = 0;
+	const stmRes = await pagePathResources(
+		{
+			offsets: new Map([[1, 100], [2, 200], [3, 300], [4, 400], [10, 500], [11, 700], [50, 1000], [30, 3000], [31, 4000]]),
+			compressed: new Map<number, [number, number]>([[20, [50, 0]], [21, [50, 1]]]),
+			trailer: "<< /Root 1 0 R >>",
+		},
+		0,
+		{
+			read: async (id) => {
+				if (id === 50) {
+					stmReads++;
+					await new Promise((r) => setTimeout(r, 8));
+				}
+				return rawBodies.get(id) ?? null;
+			},
+			readMany: async (objs) => objs.map(([id]) => rawBodies.get(id) ?? null),
+			readHeaders: async (objs) => objs.map(([id]) => rawBodies.get(id) ?? null),
+		},
+		{ fileLength: 5000, completeXref: true, coalesceGap: 0 },
+	);
+	assert.ok(stmRes);
+	assert.equal(stmReads, 1, `concurrent Form XObjects sharing ObjStm 50 must read it once, got ${stmReads}`);
+	assert.ok(stmRes.spans.some(([s, e]) => s <= 3000 && e > 3000), "image 30 covered");
+	assert.ok(stmRes.spans.some(([s, e]) => s <= 4000 && e > 4000), "image 31 covered");
+});
