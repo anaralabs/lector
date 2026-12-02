@@ -195,30 +195,408 @@ export class PageLayout {
 		this.cut(body, blocks);
 		const boxes = blocks.map((ids) => this.union(ids));
 		const n = boxes.length;
-		const same = (a: Box, b: Box) => xOverlap(a, b) >= 0.5 * Math.min(a.r - a.l, b.r - b.l);
-		const spans = boxes.map((a, i) => {
-			const over = boxes.filter((b, j) => j !== i && same(a, b));
-			return over.some((b, j) => over.some((c, k) => k > j && xOverlap(b, c) <= 0));
-		});
-		const parent = Array.from({ length: n }, (_, i) => i);
-		const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i]!)));
-		for (let i = 0; i < n; i++)
-			for (let j = i + 1; j < n; j++) if (spans[i] === spans[j] && same(boxes[i]!, boxes[j]!)) parent[find(i)] = find(j);
-		const colOf = new Map<number, number>();
-		for (let i = 0; i < n; i++) {
-			const root = find(i);
-			let c = colOf.get(root);
-			if (c === undefined) {
-				c = this.columns.push({ ...boxes[i]!, margin: false }) - 1;
-				colOf.set(root, c);
+		if (n > 0) {
+			const same = (a: Box, b: Box) => {
+				const minW = Math.min(a.r - a.l, b.r - b.l);
+				return minW > 0 && xOverlap(a, b) >= 0.5 * minW;
+			};
+			const sideBySide = (a: Box, b: Box) => Math.min(a.b, b.b) - Math.max(a.t, b.t) > 0 && !same(a, b);
+			const sameSpanWidth = (a: Box, b: Box) => {
+				const maxW = Math.max(a.r - a.l, b.r - b.l);
+				return maxW > 0 && xOverlap(a, b) >= 0.5 * maxW;
+			};
+			const nextPow2 = (k: number) => {
+				let s = 1;
+				while (s < k) s <<= 1;
+				return s;
+			};
+			const lowerBound = (len: number, less: (i: number) => boolean) => {
+				let lo = 0;
+				let hi = len;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					if (less(mid)) lo = mid + 1;
+					else hi = mid;
+				}
+				return lo;
+			};
+			const idxArr = () => Array.from({ length: n }, (_, i) => i);
+			const xOrder = idxArr().sort((a, b) => boxes[a]!.l - boxes[b]!.l || boxes[a]!.t - boxes[b]!.t);
+			const xRank = new Int32Array(n);
+			for (let p = 0; p < n; p++) xRank[xOrder[p]!] = p;
+			const yOrder = idxArr().sort((a, b) => boxes[a]!.t - boxes[b]!.t || boxes[a]!.l - boxes[b]!.l);
+			const bOrder = idxArr().sort((a, b) => boxes[a]!.b - boxes[b]!.b);
+
+			// Coordinate-compress all X endpoints into elementary intervals [xs[j], xs[j+1]) for O(log n) 2D overlap trees.
+			const rawX = new Float64Array(n * 2);
+			for (let i = 0; i < n; i++) {
+				rawX[i * 2] = boxes[i]!.l;
+				rawX[i * 2 + 1] = boxes[i]!.r;
 			}
-			const col = this.columns[c]!;
-			const b = boxes[i]!;
-			col.l = Math.min(col.l, b.l);
-			col.t = Math.min(col.t, b.t);
-			col.r = Math.max(col.r, b.r);
-			col.b = Math.max(col.b, b.b);
-			for (const id of blocks[i]!) rows[id]!.column = c;
+			rawX.sort();
+			const xs: number[] = [rawX[0]!];
+			for (let i = 1; i < rawX.length; i++) if (rawX[i]! !== rawX[i - 1]!) xs.push(rawX[i]!);
+			const bLi = new Int32Array(n);
+			const bRi = new Int32Array(n);
+			for (let i = 0; i < n; i++) {
+				bLi[i] = lowerBound(xs.length, (m) => xs[m]! < boxes[i]!.l);
+				bRi[i] = lowerBound(xs.length, (m) => xs[m]! < boxes[i]!.r);
+			}
+
+			// A block spans multiple columns only when it overlaps two blocks that sit side by side vertically.
+			// Sweep top-to-bottom in O(n log n) using a min-`r` segment tree over xRank with bOrder expiration.
+			const Sn = nextPow2(n);
+			const actMinR = new Float64Array(Sn * 2).fill(Infinity);
+			const setActive = (rank: number, val: number) => {
+				let u = Sn + rank;
+				actMinR[u] = val;
+				for (u >>= 1; u >= 1; u >>= 1) actMinR[u] = Math.min(actMinR[u << 1]!, actMinR[(u << 1) | 1]!);
+			};
+			const prevActiveR = (limitRank: number, maxR: number) => {
+				for (let l = Sn, r = Sn + limitRank; l < r; l >>= 1, r >>= 1) {
+					if (r & 1 && actMinR[--r]! <= maxR) {
+						let u = r;
+						while (u < Sn) u = actMinR[(u << 1) | 1]! <= maxR ? (u << 1) | 1 : u << 1;
+						return u - Sn;
+					}
+				}
+				return -1;
+			};
+			const nextActive = (startRank: number) => {
+				if (startRank >= n) return -1;
+				for (let l = Sn + startRank, r = Sn * 2; l < r; l >>= 1, r >>= 1) {
+					if (l & 1) {
+						if (actMinR[l]! < Infinity) {
+							let u = l;
+							while (u < Sn) u = actMinR[u << 1]! < Infinity ? u << 1 : (u << 1) | 1;
+							return u - Sn;
+						}
+						l++;
+					}
+				}
+				return -1;
+			};
+
+			const sbsSeen = new Set<string>();
+			const sbsPairs: [Box, Box][] = [];
+			const addSbs = (a: Box, b: Box) => {
+				const [left, right] = a.l <= b.l ? [a, b] : [b, a];
+				const key = `${left.l},${left.r},${right.l},${right.r}`;
+				if (sbsSeen.has(key)) return;
+				sbsSeen.add(key);
+				sbsPairs.push([left, right]);
+			};
+			let bp = 0;
+			for (let p = 0; p < n; p++) {
+				const idx = yOrder[p]!;
+				const cur = boxes[idx]!;
+				if (!(cur.b > cur.t && cur.r > cur.l)) continue;
+				while (bp < n && boxes[bOrder[bp]!]!.b <= cur.t) {
+					const bi = bOrder[bp++]!;
+					if (actMinR[Sn + xRank[bi]!]! < Infinity) setActive(xRank[bi]!, Infinity);
+				}
+				const rank = xRank[idx]!;
+				const dL = prevActiveR(rank, cur.l);
+				if (dL >= 0) addSbs(boxes[xOrder[dL]!]!, cur);
+				for (let k = prevActiveR(rank, Number.MAX_VALUE), steps = 0; k > dL && steps < 8; k = prevActiveR(k, Number.MAX_VALUE), steps++) {
+					const other = boxes[xOrder[k]!]!;
+					if (!same(other, cur)) addSbs(other, cur);
+				}
+				const firstGE = lowerBound(n, (m) => boxes[xOrder[m]!]!.l < cur.r);
+				const dR = nextActive(firstGE);
+				if (dR >= 0) addSbs(cur, boxes[xOrder[dR]!]!);
+				for (let k = nextActive(rank + 1), steps = 0; k >= 0 && k < firstGE && steps < 8; k = nextActive(k + 1), steps++) {
+					const other = boxes[xOrder[k]!]!;
+					if (!same(other, cur)) addSbs(cur, other);
+				}
+				setActive(rank, cur.r);
+			}
+
+			// For any side-by-side pair (b, c) with b.l <= c.l and !same(b, c), positive-width `a` satisfies
+			// `same(a, b) && same(a, c)` iff (a.l <= mid(b) || mid(a) <= b.r) && (a.r >= mid(c) || mid(a) >= c.l).
+			// Each of the 4 clauses is a 2D dominance query solved in O((n + m) log n) via delete-on-hit max-segtree.
+			const spans = new Uint8Array(n);
+			if (sbsPairs.length > 0) {
+				const xsA = new Float64Array(n);
+				const ysA = new Float64Array(n);
+				const markDom = (xOf: (a: Box) => number, yOf: (a: Box) => number, qx: (b: Box, c: Box) => number, qy: (b: Box, c: Box) => number) => {
+					const items: number[] = [];
+					for (let i = 0; i < n; i++) {
+						if (!spans[i] && boxes[i]!.r > boxes[i]!.l) {
+							items.push(i);
+							xsA[i] = xOf(boxes[i]!);
+							ysA[i] = yOf(boxes[i]!);
+						}
+					}
+					const m = items.length;
+					if (m === 0) return;
+					items.sort((a, b) => xsA[a]! - xsA[b]!);
+					const Sm = nextPow2(m);
+					const tree = new Float64Array(Sm * 2).fill(-Infinity);
+					for (let k = 0; k < m; k++) tree[Sm + k] = ysA[items[k]!]!;
+					for (let u = Sm - 1; u >= 1; u--) tree[u] = Math.max(tree[u << 1]!, tree[(u << 1) | 1]!);
+					const pop = (root: number, minY: number) => {
+						let u = root;
+						while (u < Sm) u = tree[u << 1]! >= minY ? u << 1 : (u << 1) | 1;
+						spans[items[u - Sm]!] = 1;
+						tree[u] = -Infinity;
+						for (u >>= 1; u >= 1; u >>= 1) tree[u] = Math.max(tree[u << 1]!, tree[(u << 1) | 1]!);
+					};
+					for (let s = 0; s < sbsPairs.length; s++) {
+						const [b, c] = sbsPairs[s]!;
+						const X = qx(b, c);
+						const Y = qy(b, c);
+						const hi = lowerBound(m, (k) => xsA[items[k]!]! <= X);
+						for (let l = Sm, r = Sm + hi; l < r; l >>= 1, r >>= 1) {
+							if (l & 1) {
+								while (tree[l]! >= Y) pop(l, Y);
+								l++;
+							}
+							if (r & 1) {
+								--r;
+								while (tree[r]! >= Y) pop(r, Y);
+							}
+						}
+					}
+				};
+				const midX = (a: Box) => (a.l + a.r) * 0.5;
+				markDom((a) => a.l, (a) => a.r, (b) => midX(b), (_, c) => midX(c));
+				markDom((a) => a.l, midX, (b) => midX(b), (_, c) => c.l);
+				markDom(midX, (a) => a.r, (b) => b.r, (_, c) => midX(c));
+				markDom(midX, midX, (b) => b.r, (_, c) => c.l);
+			}
+
+			// Interval segment trees over elementary X intervals [xs[j], xs[j+1]) for O(log n) 2D collision checks:
+			// `future` tracks min `t` of unassigned blocks; `assigned`/`curTTree` track top-2 distinct column `b` values.
+			const Sx = nextPow2(Math.max(1, xs.length - 1));
+			const forRange = (li: number, ri: number, onCanon: (u: number) => void, onAnc?: (u: number) => void) => {
+				if (li >= ri) return;
+				const L = Sx + li;
+				const R = Sx + ri;
+				for (let l = L, r = R; l < r; l >>= 1, r >>= 1) {
+					if (l & 1) onCanon(l++);
+					if (r & 1) onCanon(--r);
+				}
+				if (onAnc) {
+					for (let u = L >> 1; u >= 1; u >>= 1) onAnc(u);
+					for (let u = (R - 1) >> 1; u >= 1; u >>= 1) onAnc(u);
+				}
+			};
+			const futLists: (number[] | undefined)[] = new Array(Sx * 2);
+			const futHead = new Int32Array(Sx * 2);
+			const futEx = new Float64Array(Sx * 2).fill(Infinity);
+			const futSub = new Float64Array(Sx * 2).fill(Infinity);
+			const pullFut = (u: number) => {
+				futSub[u] = u >= Sx ? futEx[u]! : Math.min(futEx[u]!, futSub[u << 1]!, futSub[(u << 1) | 1]!);
+			};
+			for (let p = 0; p < n; p++) {
+				const idx = yOrder[p]!;
+				const bi = boxes[idx]!;
+				if (bi.b > bi.t && bi.r > bi.l) forRange(bLi[idx]!, bRi[idx]!, (u) => (futLists[u] ??= []).push(p));
+			}
+			for (let u = Sx * 2 - 1; u >= 1; u--) {
+				const list = futLists[u];
+				if (list) futEx[u] = boxes[yOrder[list[0]!]!]!.t;
+				pullFut(u);
+			}
+			const popFuture = (idx: number, p: number) =>
+				forRange(
+					bLi[idx]!,
+					bRi[idx]!,
+					(u) => {
+						const list = futLists[u];
+						if (!list || futHead[u]! >= list.length || list[futHead[u]!] !== p) return;
+						const h = ++futHead[u]!;
+						futEx[u] = h < list.length ? boxes[yOrder[list[h]!]!]!.t : Infinity;
+						pullFut(u);
+					},
+					pullFut,
+				);
+			const minFutureT = (li: number, ri: number) => {
+				let ans = Infinity;
+				forRange(li, ri, (u) => (ans = Math.min(ans, futSub[u]!)), (u) => (ans = Math.min(ans, futEx[u]!)));
+				return ans;
+			};
+
+			const makeMaxBTree = () => {
+				const sz = Sx * 2;
+				const exB = new Float64Array(sz * 2).fill(-Infinity);
+				const exI = new Int32Array(sz * 2).fill(-1);
+				const subB = new Float64Array(sz * 2).fill(-Infinity);
+				const subI = new Int32Array(sz * 2).fill(-1);
+				const stamp = new Int32Array(sz);
+				let gen = 1;
+				const touch = (u: number) => {
+					if (stamp[u] === gen) return;
+					stamp[u] = gen;
+					const k = u << 1;
+					exB[k] = exB[k + 1] = subB[k] = subB[k + 1] = -Infinity;
+					exI[k] = exI[k + 1] = subI[k] = subI[k + 1] = -1;
+				};
+				const addTop2 = (B: Float64Array, I: Int32Array, u: number, val: number, id: number) => {
+					if (id < 0) return;
+					const k = u << 1;
+					if (I[k] === id) {
+						if (val > B[k]!) B[k] = val;
+					} else if (val > B[k]!) {
+						B[k + 1] = B[k]!;
+						I[k + 1] = I[k]!;
+						B[k] = val;
+						I[k] = id;
+					} else if (val > B[k + 1]!) {
+						B[k + 1] = val;
+						I[k + 1] = id;
+					}
+				};
+				const pull = (u: number) => {
+					touch(u);
+					const k = u << 1;
+					subB[k] = exB[k]!;
+					subI[k] = exI[k]!;
+					subB[k + 1] = exB[k + 1]!;
+					subI[k + 1] = exI[k + 1]!;
+					if (u < Sx) {
+						for (let c = u << 1; c <= ((u << 1) | 1); c++) {
+							if (stamp[c] !== gen) continue;
+							const ck = c << 1;
+							addTop2(subB, subI, u, subB[ck]!, subI[ck]!);
+							addTop2(subB, subI, u, subB[ck + 1]!, subI[ck + 1]!);
+						}
+					}
+				};
+				const pick = (B: Float64Array, I: Int32Array, u: number, ex: number) =>
+					stamp[u] !== gen ? -Infinity : I[u << 1] !== ex ? B[u << 1]! : B[(u << 1) | 1]!;
+				return {
+					clear: () => gen++,
+					insert: (li: number, ri: number, b: number, id: number) =>
+						forRange(li, ri, (u) => (touch(u), addTop2(exB, exI, u, b, id), pull(u)), pull),
+					maxOther: (li: number, ri: number, ex: number) => {
+						let ans = -Infinity;
+						forRange(li, ri, (u) => (ans = Math.max(ans, pick(subB, subI, u, ex))), (u) => (ans = Math.max(ans, pick(exB, exI, u, ex))));
+						return ans;
+					},
+				};
+			};
+			const assigned = makeMaxBTree();
+			const curTTree = makeMaxBTree();
+
+			// Top-down assignment: stack each block onto the closest compatible open column above it,
+			// refusing merges whose combined box would swallow another column or an intervening future block.
+			const cols: { l: number; t: number; r: number; b: number; li: number; ri: number; span: number }[] = [];
+			const open: number[] = [];
+			const blockCol = new Int32Array(n).fill(-1);
+			let curT = -Infinity;
+			const sameTCols: number[] = [];
+			const sameTMark = new Int32Array(n);
+			let sameTGen = 1;
+			const hasOtherCol = (li: number, ri: number, minB: number, mb: number, excludeCol: number) =>
+				li < ri && (assigned.maxOther(li, ri, excludeCol) > minB || (mb > curT && curTTree.maxOther(li, ri, excludeCol) > minB));
+
+			for (let p = 0; p < n; p++) {
+				const i = yOrder[p]!;
+				const bi = boxes[i]!;
+				const biLi = bLi[i]!;
+				const biRi = bRi[i]!;
+				const sp = spans[i]!;
+				if (bi.t > curT) {
+					for (let k = 0; k < sameTCols.length; k++) {
+						const c = sameTCols[k]!;
+						assigned.insert(cols[c]!.li, cols[c]!.ri, cols[c]!.b, c);
+					}
+					sameTCols.length = 0;
+					sameTGen++;
+					curTTree.clear();
+					curT = bi.t;
+				}
+				if (bi.b > bi.t && bi.r > bi.l) popFuture(i, p);
+
+				const lo = lowerBound(open.length, (m) => cols[open[m]!]!.r <= bi.l);
+				let end = lo;
+				while (end < open.length && cols[open[end]!]!.l < bi.r) end++;
+
+				let best = -1;
+				let bestGap = Infinity;
+				if (bi.b > bi.t || end - lo <= 2) {
+					for (let oi = lo; oi < end; oi++) {
+						const c = open[oi]!;
+						const col = cols[c]!;
+						if (col.span !== sp || !same(col, bi) || (sp && !sameSpanWidth(col, bi)) || sideBySide(col, bi)) continue;
+						const mlLi = Math.min(col.li, biLi);
+						const mrRi = Math.max(col.ri, biRi);
+						const mb = Math.max(col.b, bi.b);
+						const bridgeT = Math.min(col.b, bi.t);
+						if (minFutureT(mlLi, mrRi) < mb) continue;
+						if (hasOtherCol(col.li, col.ri, bridgeT, mb, c)) continue;
+						if (mlLi < col.li && hasOtherCol(mlLi, col.li, col.t, mb, c)) continue;
+						if (mrRi > col.ri && hasOtherCol(col.ri, mrRi, col.t, mb, c)) continue;
+						const gap = Math.max(0, bi.t - col.b);
+						if (gap < bestGap) {
+							bestGap = gap;
+							best = c;
+						}
+					}
+				}
+				if (best < 0) {
+					best = cols.push({ l: bi.l, t: bi.t, r: bi.r, b: bi.b, li: biLi, ri: biRi, span: sp }) - 1;
+					if (bi.b > bi.t) {
+						const kept: number[] = [];
+						for (let oi = lo; oi < end; oi++) {
+							const c = open[oi]!;
+							if (!(bi.r > cols[c]!.l && bi.l < cols[c]!.r)) kept.push(c);
+						}
+						kept.splice(lowerBound(kept.length, (k) => cols[kept[k]!]!.l < bi.l), 0, best);
+						open.splice(lo, end - lo, ...kept);
+					} else if (lo === end) {
+						open.splice(lo, 0, best);
+					}
+				} else {
+					const col = cols[best]!;
+					const widened = bi.l < col.l || bi.r > col.r;
+					col.l = Math.min(col.l, bi.l);
+					col.t = Math.min(col.t, bi.t);
+					col.r = Math.max(col.r, bi.r);
+					col.b = Math.max(col.b, bi.b);
+					col.li = Math.min(col.li, biLi);
+					col.ri = Math.max(col.ri, biRi);
+					if (bi.b > bi.t || widened) {
+						let wEnd = end;
+						while (wEnd < open.length && cols[open[wEnd]!]!.l < col.r) wEnd++;
+						let wStart = lo;
+						while (wStart > 0 && cols[open[wStart - 1]!]!.r > col.l) wStart--;
+						const kept: number[] = [];
+						for (let oi = wStart; oi < wEnd; oi++) {
+							const c = open[oi]!;
+							if (c === best || !(col.r > cols[c]!.l && col.l < cols[c]!.r)) kept.push(c);
+						}
+						kept.sort((a, b) => cols[a]!.l - cols[b]!.l);
+						open.splice(wStart, wEnd - wStart, ...kept);
+					}
+				}
+				const finalCol = cols[best]!;
+				if (finalCol.t < curT) {
+					assigned.insert(finalCol.li, finalCol.ri, finalCol.b, best);
+				} else {
+					curTTree.insert(finalCol.li, finalCol.ri, finalCol.b, best);
+					if (sameTMark[best] !== sameTGen) {
+						sameTMark[best] = sameTGen;
+						sameTCols.push(best);
+					}
+				}
+				blockCol[i] = best;
+			}
+
+			// Emit columns in block order (matching previous reading-order numbering) and assign rows.
+			const colOf = new Map<number, number>();
+			for (let i = 0; i < n; i++) {
+				const group = blockCol[i]!;
+				let c = colOf.get(group);
+				if (c === undefined) {
+					const g = cols[group]!;
+					c = this.columns.push({ l: g.l, t: g.t, r: g.r, b: g.b, margin: false }) - 1;
+					colOf.set(group, c);
+				}
+				for (const id of blocks[i]!) rows[id]!.column = c;
+			}
 		}
 		for (let i = 0; i < rows.length; i++) {
 			const r = rows[i]!;

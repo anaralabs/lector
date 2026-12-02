@@ -492,3 +492,286 @@ test("rects: row-by-row wide-gutter table cells meet halfway per column without 
 		assert.equal(col[1]!.y + col[1]!.h, 123);
 	}
 });
+
+/** Helper to place text lines at explicit (x, y) positions (6pt/char, 10pt tall). */
+const placed = (items: { text: string; x: number; y: number }[], pageHeight = 800) => {
+	const codes: number[] = [];
+	const boxes: number[] = [];
+	for (const [n, item] of items.entries()) {
+		if (n) {
+			codes.push(13, 10);
+			boxes.push(0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		[...item.text].forEach((ch, i) => {
+			codes.push(ch.codePointAt(0)!);
+			boxes.push(...(ch === " " ? [0, 0, 0, 0] : [item.x + i * 6, item.y, item.x + (i + 1) * 6, item.y + 10]));
+		});
+	}
+	return new PageText(Uint32Array.from(codes), Float32Array.from(boxes), pageHeight);
+};
+
+test("columns: single-column heading and centered short block stay in one column (not side-by-side)", () => {
+	const t = placed([
+		{ text: "First full-width body paragraph line across the entire page column.", x: 70, y: 100 },
+		{ text: "Second line of the first full-width body paragraph right below it.", x: 70, y: 114 },
+		{ text: "5 Discussion", x: 70, y: 160 },
+		{ text: "Third full-width body paragraph line continuing after the heading.", x: 70, y: 190 },
+		{ text: "Fourth line of the body paragraph continuing to the right margin.", x: 70, y: 204 },
+		{ text: "Centered note", x: 260, y: 260 },
+	]);
+	const L = t.layout();
+	const bodyCols = L.columns.filter((c) => !c.margin);
+	assert.equal(bodyCols.length, 1, "vertically separated narrow blocks do not shatter a single column");
+	assert.equal(L.columnAt(at(t, "5 Discussion")), L.columnAt(at(t, "First full-width")));
+});
+
+test("columns: full-width title and bottom caption stay disjoint across two columns so flowHit enters body", () => {
+	const t = placed([
+		{ text: "A Full Width Paper Title Spanning Both Columns Across The Top Of The Page", x: 60, y: 80 },
+		{ text: "Left column line one starts here", x: 60, y: 140 },
+		{ text: "Left column line two goes down", x: 60, y: 154 },
+		{ text: "Left column line three finishes", x: 60, y: 168 },
+		{ text: "Right column line one starts here", x: 320, y: 140 },
+		{ text: "Right column line two goes down", x: 320, y: 154 },
+		{ text: "Right column line three finishes", x: 320, y: 168 },
+		{ text: "Figure 1: Full width caption spanning both columns cleanly below the body.", x: 60, y: 240 },
+	]);
+	const L = t.layout();
+	const titleCol = L.columnAt(at(t, "Full Width Paper"));
+	const leftCol = L.columnAt(at(t, "Left column line one"));
+	const rightCol = L.columnAt(at(t, "Right column line one"));
+	const capCol = L.columnAt(at(t, "Figure 1"));
+	assert.equal(new Set([titleCol, leftCol, rightCol, capCol]).size, 4, "title, left, right, and bottom caption are 4 distinct columns");
+	// Title column must not enclose the left/right columns vertically.
+	assert.ok(L.columns[titleCol]!.b < L.columns[leftCol]!.t);
+	// Dragging from the title down onto the left column must enter the left column.
+	const hit = t.flowHit(100, 158, titleCol);
+	assert.equal(L.columnAt(hit), leftCol);
+});
+
+test("columns: a spanning title does not merge with a narrower left column that contains a side-by-side pair", () => {
+	const t = placed([
+		{ text: "Wide Paper Title Spanning Across Both Left And Right Columns On Page One", x: 60, y: 80 },
+		{ text: "Left column body paragraph above", x: 60, y: 140 },
+		{ text: "Item A", x: 60, y: 180 },
+		{ text: "42", x: 240, y: 180 },
+		{ text: "Left column body paragraph below", x: 60, y: 220 },
+		{ text: "Right column body paragraph one", x: 320, y: 140 },
+		{ text: "Right column body paragraph two", x: 320, y: 180 },
+		{ text: "Right column body paragraph three", x: 320, y: 220 },
+	]);
+	const L = t.layout();
+	const titleCol = L.columnAt(at(t, "Wide Paper Title"));
+	const leftTopCol = L.columnAt(at(t, "Left column body paragraph above"));
+	const rightCol = L.columnAt(at(t, "Right column body paragraph one"));
+	assert.notEqual(titleCol, leftTopCol, "full-width title stays separate from left column");
+	assert.notEqual(leftTopCol, rightCol);
+	assert.ok(L.columns[titleCol]!.b < L.columns[rightCol]!.t, "title column does not swallow the right column");
+});
+
+test("columns: adversarial O(n log n) layouts stay under 50ms without depth-cap collapse", () => {
+	// Binary-tree gap progression forces cut() to produce distinct leaf blocks instead of stopping at depth 64.
+	const singleItems: { text: string; x: number; y: number }[] = [];
+	let y = 20;
+	for (let i = 0; i < 2048; i++) {
+		singleItems.push({ text: "row text", x: 50, y });
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 22 + (31 - tz) * 4;
+	}
+	const tSingle = placed(singleItems, y + 100);
+
+	// Alternating span + 2-col with binary-tree gaps so cut() emits ~1500 blocks rather than saturating depth 64.
+	const altItems: { text: string; x: number; y: number }[] = [];
+	y = 20;
+	for (let i = 0; i < 512; i++) {
+		altItems.push({ text: "Full width spanning row across both columns here", x: 50, y });
+		y += 22;
+		altItems.push({ text: "Left col row", x: 50, y });
+		altItems.push({ text: "Right col row", x: 240, y });
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 24 + (31 - tz) * 4;
+	}
+	const tAlt = placed(altItems, y + 100);
+
+	// Direct box helper for tall-sidebar, ragged-straddling, and active-compaction adversarial layouts.
+	const boxesText = (rects: [number, number, number, number][], pageHeight: number) => {
+		const codes = new Uint32Array(rects.length * 4);
+		const boxes = new Float32Array(rects.length * 16);
+		for (let i = 0; i < rects.length; i++) {
+			const [l, t, r, b] = rects[i]!;
+			const m = (l + r) * 0.5;
+			codes[i * 4] = 0x61;
+			codes[i * 4 + 1] = 0x62;
+			codes[i * 4 + 2] = 13;
+			codes[i * 4 + 3] = 10;
+			boxes[i * 16] = l;
+			boxes[i * 16 + 1] = t;
+			boxes[i * 16 + 2] = m;
+			boxes[i * 16 + 3] = b;
+			boxes[i * 16 + 4] = m;
+			boxes[i * 16 + 5] = t;
+			boxes[i * 16 + 6] = r;
+			boxes[i * 16 + 7] = b;
+		}
+		return new PageText(codes, boxes, pageHeight);
+	};
+
+	// 1) Tall sidebar alongside 2048 balanced blocks (would trigger O(n^2) in linear blockedY).
+	const sidebarRects: [number, number, number, number][] = [];
+	y = 100;
+	for (let i = 0; i < 2048; i++) {
+		sidebarRects.push([50, y, 200, y + 8]);
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 20 + (31 - tz) * 4;
+	}
+	sidebarRects.unshift([500, 100, 500 + y, y]);
+	const tSidebar = boxesText(sidebarRects, y + 200);
+
+	// 2) Ragged side-by-side pairs + narrow non-spanning centered blocks (would trigger O(n^2) in straddling rescan).
+	const raggedRects: [number, number, number, number][] = [];
+	y = 100;
+	for (let i = 0; i < 768; i++) {
+		raggedRects.push([0, y, 100 + i * 0.001, y + 8], [120, y, 220, y + 8]);
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 20 + (31 - tz) * 4;
+	}
+	for (let i = 0; i < 768; i++) {
+		raggedRects.push([99, y, 121, y + 8]);
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 20 + (31 - tz) * 4;
+	}
+	const tRagged = boxesText(raggedRects, y + 200);
+
+	// 3) 1024 tall columns + 1024 stacked short blocks (would trigger O(n^2) in active compaction/splice).
+	const activeRects: [number, number, number, number][] = [];
+	y = 100;
+	for (let i = 0; i < 1024; i++) {
+		activeRects.push([50, y, 100, y + 8]);
+		const tz = Math.clz32((i + 1) & -(i + 1));
+		y += 20 + (31 - tz) * 4;
+	}
+	for (let i = 0; i < 1024; i++) activeRects.push([200 + i * 20, 100, 210 + i * 20, 108], [200 + i * 20, y - 8, 210 + i * 20, y]);
+	const tActive = boxesText(activeRects, y + 200);
+
+	// Warm up JIT on small slices, then measure each layout's CPU time independently (avoids parallel test-worker wall-clock noise).
+	placed(singleItems.slice(0, 16), 500).layout();
+	boxesText(sidebarRects.slice(0, 16), 1000).layout();
+	boxesText(raggedRects.slice(0, 32), 1000).layout();
+	const measure = (pt: PageText) => {
+		const cpu0 = process.cpuUsage();
+		const L = pt.layout();
+		const d = process.cpuUsage(cpu0);
+		return { L, ms: (d.user + d.system) / 1000 };
+	};
+	const rSingle = measure(tSingle);
+	const rAlt = measure(tAlt);
+	const rSidebar = measure(tSidebar);
+	const rRagged = measure(tRagged);
+	const rActive = measure(tActive);
+
+	assert.equal(rSingle.L.columns.filter((c) => !c.margin).length, 1);
+	assert.ok(rAlt.L.columns.length >= 1000, `expected >= 1000 alternating columns, got ${rAlt.L.columns.length}`);
+	assert.equal(rSidebar.L.columns.filter((c) => !c.margin).length, 2);
+	assert.equal(rRagged.L.columns.filter((c) => !c.margin).length, 3);
+	assert.ok(rSingle.ms < 50, `balanced 2048-block single-col took ${rSingle.ms.toFixed(1)}ms (>= 50ms)`);
+	assert.ok(rAlt.ms < 50, `alternating span+2col took ${rAlt.ms.toFixed(1)}ms (>= 50ms)`);
+	assert.ok(rSidebar.ms < 50, `tall-sidebar 2048-block took ${rSidebar.ms.toFixed(1)}ms (>= 50ms)`);
+	assert.ok(rRagged.ms < 50, `ragged-straddling took ${rRagged.ms.toFixed(1)}ms (>= 50ms)`);
+	assert.ok(rActive.ms < 50, `tall-columns + short-blocks took ${rActive.ms.toFixed(1)}ms (>= 50ms)`);
+});
+
+test("columns: widening merge stays blocked by L-shaped column regardless of total column count (> 64 parity)", () => {
+	const make = (extraCols: number) => {
+		const rects: [number, number, number, number][] = [
+			[100, 300, 145, 310], // k1 (top of L-shaped column)
+			[155, 330, 210, 340], // m1 (right column top)
+			[100, 360, 120, 370], // k2 (bottom of L-shaped column, narrower so gap exists at x=[120..145])
+			[135, 390, 210, 400], // m2 (widens left into L-shaped column's bounding box [100..145, 300..370])
+		];
+		for (let i = 0; i < extraCols; i++) rects.push([1000 + i * 30, 300, 1020 + i * 30, 310]);
+		const codes = new Uint32Array(rects.length * 3);
+		const boxes = new Float32Array(rects.length * 12);
+		for (let i = 0; i < rects.length; i++) {
+			const [l, t, r, b] = rects[i]!;
+			codes[i * 3] = 0x61;
+			codes[i * 3 + 1] = 13;
+			codes[i * 3 + 2] = 10;
+			boxes[i * 12] = l;
+			boxes[i * 12 + 1] = t;
+			boxes[i * 12 + 2] = r;
+			boxes[i * 12 + 3] = b;
+		}
+		return new PageText(codes, boxes, 2000).layout();
+	};
+	const L0 = make(0);
+	const L65 = make(65);
+	assert.equal(L0.columnAt(0), L0.columnAt(6), "k1 and k2 form the L-shaped column (0 extra)");
+	assert.notEqual(L0.columnAt(3), L0.columnAt(9), "m1 and m2 stay separate instead of overlapping L-shaped column (0 extra)");
+	assert.equal(L65.columnAt(0), L65.columnAt(6), "k1 and k2 form the L-shaped column (65 extra)");
+	assert.notEqual(L65.columnAt(3), L65.columnAt(9), "m1 and m2 stay separate identically past 64 columns");
+});
+
+test("columns: zero-height block merging and widening seals overlapped open neighbor cleanly", () => {
+	// Right open col R [180..230, 120..130] ends above left open col L [100..150, 200..210].
+	// Zero-height block Z [100..195, 240..240] merges into L (widening strip [150..195, 200..240] clears R),
+	// and must seal R so block B [180..230, 280..290] below Z does not merge back into R.
+	const rects: [number, number, number, number][] = [
+		[180, 120, 230, 130], // R
+		[100, 200, 150, 210], // L
+		[100, 240, 195, 240], // Z (zero-height widening merge into L)
+		[180, 280, 230, 290], // B (below Z, same X as R)
+	];
+	const codes = new Uint32Array(rects.length * 4);
+	const boxes = new Float32Array(rects.length * 16);
+	for (let i = 0; i < rects.length; i++) {
+		const [l, t, r, b] = rects[i]!;
+		const m = (l + r) * 0.5;
+		codes[i * 4] = 0x61;
+		codes[i * 4 + 1] = 0x62;
+		codes[i * 4 + 2] = 13;
+		codes[i * 4 + 3] = 10;
+		boxes[i * 16] = l;
+		boxes[i * 16 + 1] = t;
+		boxes[i * 16 + 2] = m;
+		boxes[i * 16 + 3] = b;
+		boxes[i * 16 + 4] = m;
+		boxes[i * 16 + 5] = t;
+		boxes[i * 16 + 6] = r;
+		boxes[i * 16 + 7] = b;
+	}
+	const L = new PageText(codes, boxes, 800).layout();
+	assert.equal(L.columnAt(4), L.columnAt(8), "zero-height block merges into L");
+	assert.notEqual(L.columnAt(0), L.columnAt(12), "sealed right column R does not merge with block B below Z");
+});
+
+test("columns: zero-height degenerate blocks do not falsely trigger side-by-side spanning splits", () => {
+	// Body blocks (outside 8% margins): block 0 ([50..250, 110..120]) and block 1 ([50..120, 130..140]) sit above
+	// a positive-height block ([50..120, 160..170]) alongside a zero-height block ([180..250, 165..165]).
+	const codes = Uint32Array.from([0x61, 0x62, 0x0d, 0x0a, 0x63, 0x64, 0x0d, 0x0a, 0x65, 0x66, 0x0d, 0x0a, 0x67, 0x68]);
+	const boxes = Float32Array.from([
+		50, 110, 150, 120, 150, 110, 250, 120, 0, 0, 0, 0, 0, 0, 0, 0,
+		50, 130, 85, 140, 85, 130, 120, 140, 0, 0, 0, 0, 0, 0, 0, 0,
+		50, 160, 85, 170, 85, 160, 120, 170, 0, 0, 0, 0, 0, 0, 0, 0,
+		180, 165, 215, 165, 215, 165, 250, 165,
+	]);
+	const t = new PageText(codes, boxes, 400);
+	const L = t.layout();
+	// Zero-height block at y=165 has zero vertical overlap with [160,170], so block 0 stays non-spanning and merges with block 1.
+	assert.equal(L.columnAt(0), L.columnAt(4), "top block and narrow block directly below merge without false span split");
+});
+
+test("columns: zero-width gutter blocks do not suppress side-by-side span detection", () => {
+	// Title [50..250, 110..120], left1 [50..120, 140..150], left2 [50..120, 170..180], zero-width gutter [150..150, 170..180], right [180..250, 170..180].
+	const codes = Uint32Array.from([0x61, 0x62, 0x0d, 0x0a, 0x63, 0x64, 0x0d, 0x0a, 0x65, 0x66, 0x0d, 0x0a, 0x67, 0x0d, 0x0a, 0x68, 0x69]);
+	const boxes = Float32Array.from([
+		50, 110, 150, 120, 150, 110, 250, 120, 0, 0, 0, 0, 0, 0, 0, 0,
+		50, 140, 85, 150, 85, 140, 120, 150, 0, 0, 0, 0, 0, 0, 0, 0,
+		50, 170, 85, 180, 85, 170, 120, 180, 0, 0, 0, 0, 0, 0, 0, 0,
+		150, 170, 150, 180, 0, 0, 0, 0, 0, 0, 0, 0,
+		180, 170, 215, 180, 215, 170, 250, 180,
+	]);
+	const t = new PageText(codes, boxes, 400);
+	const L = t.layout();
+	assert.notEqual(L.columnAt(0), L.columnAt(4), "title stays spanning and does not merge into left column");
+	assert.equal(L.columnAt(4), L.columnAt(8), "left1 and left2 stay in the same left column");
+});
