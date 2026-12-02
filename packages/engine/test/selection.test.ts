@@ -775,3 +775,140 @@ test("columns: zero-width gutter blocks do not suppress side-by-side span detect
 	assert.notEqual(L.columnAt(0), L.columnAt(4), "title stays spanning and does not merge into left column");
 	assert.equal(L.columnAt(4), L.columnAt(8), "left1 and left2 stay in the same left column");
 });
+
+test("margins: isolated outer-15% LaTeX page folios are excluded from body and edgeSentence", () => {
+	// Standard US Letter (792pt) with body ending at y=660 and centered page number "7" at y=710 (89.6% — outside 8% band).
+	const t = placed(
+		[
+			{ text: "First body sentence at the top of the page.", x: 72, y: 120 },
+			{ text: "Second body line continuing the paragraph.", x: 72, y: 134 },
+			{ text: "Final body sentence continues cleanly to the next page", x: 72, y: 650 },
+			{ text: "7", x: 300, y: 710 },
+		],
+		792,
+	);
+	const L = t.layout();
+	const last = L.edgeSentence("last");
+	assert.ok(last);
+	assert.equal(t.text(last.start, last.end).trim(), "Final body sentence continues cleanly to the next page");
+	assert.equal(L.columns[L.columnAt(at(t, "7"))]!.margin, true);
+
+	// Also detects top folios (e.g. journal page 119 at 10.4%), Roman folios ("iv"), and dash-wrapped / "Page N of M".
+	for (const folio of ["119", "iv", "— 12 —", "Page 3 of 10"]) {
+		const tTop = placed(
+			[
+				{ text: folio, x: 480, y: 80 },
+				{ text: "Opening sentence of the body section.", x: 72, y: 150 },
+				{ text: "Second body line of the section.", x: 72, y: 164 },
+				{ text: "Third body line of the section.", x: 72, y: 178 },
+			],
+			792,
+		);
+		const LTop = tTop.layout();
+		const first = LTop.edgeSentence("first");
+		assert.ok(first);
+		assert.equal(tTop.text(first.start, first.end).trim(), "Opening sentence of the body section.", `folio ${folio} must be margin`);
+	}
+});
+
+test("margins: outer-15% folio detector rejects plot Y-axis ticks, oversized chapter numbers, zero, and body captions", () => {
+	// 1) Plot Y-axis tick stack ("100" above "–80" at x=60) EVEN with closer right-column text at y=105: must NOT mark "100" as margin.
+	const tTicks = placed(
+		[
+			{ text: "100", x: 60, y: 80 },
+			{ text: "Right column prose closer vertically than the next tick.", x: 320, y: 105 },
+			{ text: "–80", x: 60, y: 130 },
+			{ text: "Body paragraph text below the figure.", x: 72, y: 240 },
+		],
+		792,
+	);
+	const LTicks = tTicks.layout();
+	assert.equal(LTicks.columns[LTicks.columnAt(at(tTicks, "100"))]!.margin, false, "Y-axis tick label stays in body despite closer right-column prose");
+
+	// A real folio sitting above a short non-numeric label ("§1" / "A1") is NOT blocked by NUM_TICK.
+	const tSec = placed(
+		[
+			{ text: "7", x: 72, y: 80 },
+			{ text: "§1", x: 72, y: 130 },
+			{ text: "Body line one.", x: 72, y: 150 },
+			{ text: "Body line two.", x: 72, y: 164 },
+		],
+		792,
+	);
+	assert.equal(tSec.layout().columns[tSec.layout().columnAt(0)]!.margin, true, "folio above non-numeric label §1 is still marked as margin");
+
+	// 2) Oversized display chapter number ("10" at 25pt height vs 10pt body): must NOT mark as margin.
+	const chCodes: number[] = [];
+	const chBoxes: number[] = [];
+	const pushLine = (text: string, x: number, y: number, h: number) => {
+		if (chCodes.length) {
+			chCodes.push(13, 10);
+			chBoxes.push(0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		[...text].forEach((ch, i) => {
+			chCodes.push(ch.codePointAt(0)!);
+			chBoxes.push(...(ch === " " ? [0, 0, 0, 0] : [x + i * (h * 0.6), y, x + (i + 1) * (h * 0.6), y + h]));
+		});
+	};
+	pushLine("10", 72, 80, 25);
+	pushLine("Chapter Title Line", 72, 140, 18);
+	pushLine("Body text line one in the chapter.", 72, 200, 10);
+	pushLine("Body text line two in the chapter.", 72, 214, 10);
+	pushLine("Body text line three in the chapter.", 72, 228, 10);
+	const tChap = new PageText(Uint32Array.from(chCodes), Float32Array.from(chBoxes), 792);
+	const LChap = tChap.layout();
+	assert.equal(LChap.columns[LChap.columnAt(0)]!.margin, false, "oversized chapter number stays in body");
+
+	// 3) Uppercase labels ("X", "V", "I", "IV"), asymmetric/negative numbers ("-10", "1-"), scientific tags ("p53", "P1"), "0", and captions stay body.
+	for (const label of ["X", "V", "I", "IV", "-10", "–5", "1-", "p53", "P1", "0", "Authors listed alphabetically."]) {
+		const tLbl = placed(
+			[
+				{ text: label, x: 72, y: 80 },
+				{ text: "Body line one.", x: 72, y: 150 },
+				{ text: "Body line two.", x: 72, y: 164 },
+				{ text: "Body line three.", x: 72, y: 178 },
+			],
+			792,
+		);
+		const LLbl = tLbl.layout();
+		assert.equal(LLbl.columns[LLbl.columnAt(0)]!.margin, false, `label ${JSON.stringify(label)} must stay in body`);
+	}
+
+	// 4) Non-finite pageHeight (Infinity) and all-rows-in-band pages must not misclassify body rows as margins.
+	const tInf = placed(
+		[
+			{ text: "1", x: 300, y: 350 },
+			{ text: "Body line one.", x: 72, y: 374 },
+			{ text: "Body line two.", x: 72, y: 386 },
+			{ text: "Body line three.", x: 72, y: 398 },
+		],
+		Infinity,
+	);
+	assert.equal(tInf.layout().columns[tInf.layout().columnAt(0)]!.margin, false, "Infinity pageHeight ignores folio band");
+	const tAllInBand = placed(
+		[
+			{ text: "Line A", x: 72, y: 10 },
+			{ text: "Line B", x: 72, y: 22 },
+			{ text: "Line C", x: 72, y: 50 },
+			{ text: "Line D", x: 72, y: 62 },
+		],
+		1000,
+	);
+	assert.equal(tAllInBand.layout().columns.filter((c) => c.margin).length, 0, "all-in-band page marks nothing as margin");
+});
+
+test("margins: adversarial 4096 rows popping out of the outer 8% band stay stack-safe and under 50ms CPU", () => {
+	const items: { text: string; x: number; y: number }[] = [];
+	// Constant x=50 prevents buildRows().joins() from merging adjacent lines, producing 4099 distinct rows.
+	for (let i = 0; i < 4096; i++) items.push({ text: "m", x: 50, y: 10 + (i % 50) * 1.1 });
+	// Body starts at y=75 (within gap=8 of the band's inner edge at 73.9), forcing every row in cand to pop into rest.
+	items.push({ text: "Body one.", x: 50, y: 75 }, { text: "Body two.", x: 50, y: 87 }, { text: "Body three.", x: 50, y: 99 });
+	const t = placed(items, 1000);
+	placed(items.slice(0, 16), 1000).layout();
+	const cpu0 = process.cpuUsage();
+	const L = t.layout();
+	const d = process.cpuUsage(cpu0);
+	const cpuMs = (d.user + d.system) / 1000;
+	assert.ok(L.columns.length > 0);
+	assert.ok(cpuMs < 50, `markMargins adversarial 4096-row pop took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
+});
