@@ -131,7 +131,7 @@ export async function loadPdfium(options: LoadPdfiumOptions = {}): Promise<Pdfiu
 					let codes: Uint32Array;
 					let boxes: Float32Array;
 					try {
-						({ codes, boxes } = readCharBoxes(P, heap, handle, pageTransform(P, heap, handle, size.w, size.h).xf));
+						({ codes, boxes } = readCharBoxes(P, heap, handle, pageTransform(P, heap, handle, size.w, size.h).xf, size));
 					} finally {
 						P.FPDF_ClosePage(handle);
 					}

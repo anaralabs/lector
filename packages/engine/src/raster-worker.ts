@@ -432,7 +432,7 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	const t0 = performance.now();
 	op = "FPDFText_LoadPage";
 	const xf = transformFor(msg.page, page);
-	const { codes, boxes } = readCharBoxes(P, heap, page, xf);
+	const { codes, boxes } = readCharBoxes(P, heap, page, xf, sizeOf(msg.page));
 	const links = readLinks(page, msg.page, xf);
 	// Only decode/classify page images when dark mode needs photo boxes; callers in light mode or offscreen search
 	// pass `images: false` to avoid decoding scanned page bitmaps into the WASM heap.
