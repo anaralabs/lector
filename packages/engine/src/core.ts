@@ -863,7 +863,11 @@ export class ViewerCore {
 		if (resetActivity) this.lastPoolActivityAt = Math.max(this.lastPoolActivityAt, performance.now());
 		this.recycleTimer = setTimeout(() => {
 			this.recycleTimer = null;
-			if (this.disposed || !this.painted || this.pool.pending > 0 || this.animating) return;
+			if (this.disposed || !this.painted || this.pool.pending > 0) return;
+			if (this.animating) {
+				this.scheduleRecycle(ViewerCore.RECYCLE_IDLE_MS, false);
+				return;
+			}
 			const idleFor = performance.now() - Math.max(this.lastPoolActivityAt, this.lastMoveAt, this.lastZoomChange);
 			if (idleFor < ViewerCore.RECYCLE_IDLE_MS - 1) {
 				this.scheduleRecycle(Math.ceil(ViewerCore.RECYCLE_IDLE_MS - idleFor), false);

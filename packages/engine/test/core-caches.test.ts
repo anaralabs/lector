@@ -1421,6 +1421,7 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 		}
 		const internal = core as unknown as {
 			painted: boolean;
+			animating: boolean;
 			flight: unknown;
 			sharpWait: unknown;
 			lastRecycleAt: number;
@@ -1584,6 +1585,23 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 		assert.equal(restartCount(), 1, "recycles bloated sole visible holder after a full 3000ms true idle window");
 	} finally {
 		idleCase.core.dispose();
+	}
+
+	// 4. Idle timer firing while animating (e.g. momentum fling over cached pages) reschedules instead of dropping.
+	const animCase = runCase(384);
+	try {
+		const restartCount = () => animCase.events.filter((e) => e.type === "raster-worker" && e.action === "restart").length;
+		animCase.internal.painted = true;
+		const t0 = fakeNow;
+		animCase.seedBoth(0, 260, 11, 40);
+		animCase.internal.animating = true;
+		advanceTo(t0 + 3_000);
+		assert.equal(restartCount(), 0, "must not recycle while animating");
+		animCase.internal.animating = false;
+		advanceTo(t0 + 6_000);
+		assert.equal(restartCount(), 1, "rescheduled idle timer recycles once animation settles with no new tile jobs");
+	} finally {
+		animCase.core.dispose();
 		performance.now = origNow;
 		globalThis.setTimeout = origSetTimeout;
 		globalThis.clearTimeout = origClearTimeout;
