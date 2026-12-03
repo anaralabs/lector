@@ -82,6 +82,8 @@ export interface Compositor {
 	/** limit drawing to these device-pixel rects (2D: fallbacks only where the target scale has holes); null lifts it */
 	clipRects?(rects: { x: number; y: number; w: number; h: number }[] | null): void;
 	drawTexture(tex: unknown, x: number, y: number, w: number, h: number, gamma: number): void;
+	/** composite already-uploaded light-mode page tiles into a top-down RGBA buffer without re-rasterising */
+	readTextures?(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null;
 	drawRect(x: number, y: number, w: number, h: number, color: readonly [number, number, number, number], blend?: Blend): void;
 	drawCircle(cx: number, cy: number, r: number, color: readonly [number, number, number, number]): void;
 }
@@ -428,6 +430,61 @@ export class GLCompositor implements Compositor {
 		gl.uniform4f(this.tex.rect, x, y, w, h);
 		gl.bindTexture(gl.TEXTURE_2D, tex as WebGLTexture);
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+	}
+
+	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null {
+		const gl = this.gl;
+		if (this.lost || !this.res || gl.isContextLost() || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || tiles.length === 0) return null;
+		const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+		if (typeof maxTex === "number" && maxTex > 0 && (w > maxTex || h > maxTex)) return null;
+		const maxView = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
+		if (maxView && maxView.length >= 2 && maxView[0]! > 0 && maxView[1]! > 0 && (w > maxView[0]! || h > maxView[1]!)) return null;
+		const target = gl.createTexture();
+		const fb = gl.createFramebuffer();
+		if (!target || !fb) {
+			if (target) gl.deleteTexture(target);
+			if (fb) gl.deleteFramebuffer(fb);
+			return null;
+		}
+		try {
+			gl.bindTexture(gl.TEXTURE_2D, target);
+			gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+			gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+			if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null;
+
+			gl.disable(gl.SCISSOR_TEST);
+			gl.disable(gl.BLEND);
+			gl.viewport(0, 0, w, h);
+			gl.clearColor(1, 1, 1, 1);
+			gl.clear(gl.COLOR_BUFFER_BIT);
+			gl.bindVertexArray(this.res.vao);
+			gl.useProgram(this.tex.prog);
+			gl.uniform2f(this.tex.view, w, h);
+			gl.uniform4f(this.tex.uv, 0, 1, 1, 0);
+			gl.uniform1f(this.tex.gamma, 1);
+			gl.uniform1f(this.tex.dark, 0);
+
+			for (const tile of tiles) {
+				gl.uniform4f(this.tex.rect, tile.x, h - tile.y - tile.h, tile.w, tile.h);
+				gl.bindTexture(gl.TEXTURE_2D, tile.tex as WebGLTexture);
+				gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+			}
+
+			const out = new Uint8Array(w * h * 4);
+			gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+			if (gl.isContextLost()) return null;
+			return out.buffer;
+		} catch {
+			return null;
+		} finally {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+			gl.bindTexture(gl.TEXTURE_2D, null);
+			gl.deleteFramebuffer(fb);
+			gl.deleteTexture(target);
+			gl.viewport(0, 0, this.w, this.h);
+			this.resetState();
+		}
 	}
 
 	drawRect(x: number, y: number, w: number, h: number, color: readonly [number, number, number, number], blend: Blend = "none") {

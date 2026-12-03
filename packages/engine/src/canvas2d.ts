@@ -215,6 +215,37 @@ export class Canvas2DCompositor implements Compositor {
 		ctx.drawImage(src, (cx0 - x) * kx, (cy0 - y) * ky, (cx1 - cx0) * kx, (cy1 - cy0) * ky, cx0, cy0, cx1 - cx0, cy1 - cy0);
 	}
 
+	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null {
+		if (this.lost || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || tiles.length === 0) return null;
+		if (typeof OffscreenCanvas === "undefined" && typeof document === "undefined") return null;
+		let out: Canvas | null = null;
+		try {
+			out = surface(w, h);
+			const ctx = context2d(out);
+			if (!ctx) return null;
+			ctx.globalCompositeOperation = "source-over";
+			ctx.fillStyle = "#ffffff";
+			ctx.fillRect(0, 0, w, h);
+			ctx.imageSmoothingEnabled = true;
+			ctx.imageSmoothingQuality = "high";
+			for (const tile of tiles) {
+				const b = tile.tex as Bitmap;
+				ctx.drawImage(b.src, tile.x, tile.y, tile.w, tile.h);
+			}
+			const { data } = ctx.getImageData(0, 0, w, h);
+			return data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+				? data.buffer
+				: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+		} catch {
+			return null;
+		} finally {
+			if (out) {
+				out.width = 0;
+				out.height = 0;
+			}
+		}
+	}
+
 	drawRect(x: number, y: number, w: number, h: number, color: readonly [number, number, number, number], blend: Blend = "none") {
 		const ctx = this.ctx;
 		ctx.globalCompositeOperation = OP[blend];
