@@ -898,8 +898,8 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 								overlapX(other.box, spanBox) >= 0.25 * Math.min(ow, spanW)
 							);
 						});
-					if (blockedByStrongCap) continue;
 					hasVertical = true;
+					if (blockedByStrongCap) continue;
 					candidates.push({ cap, region, side, ...hit });
 				}
 			}
@@ -1092,24 +1092,26 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		});
 	};
 
-	// Process strong captions before weak captions (in-text "Figure 1 shows..." lines),
-	// and within each tier run two passes:
-	//   Pass 1: claim each caption's primary region + same-row siblings within its span.
-	//   Pass 2: expand vertically to near-neighbour and stacked sub-panels (cannot steal another caption's primary).
+	// Pass 1 (strong captions first, then unplaced-label weak captions such as bare IEEE "TABLE I"):
+	// claim each caption's primary region + same-row siblings within its span so Pass 2 vertical growth
+	// cannot swallow a weak-captioned table or figure into an adjacent strong figure.
+	const primaries: {
+		cap: Caption;
+		side: "above" | "below" | "side";
+		box: Box;
+		region: Region;
+		merged: Region[];
+		span: Box;
+	}[] = [];
+	const placedLabels = new Set<string>();
 	for (const strongTier of [true, false]) {
-		const primaries: {
-			cap: Caption;
-			side: "above" | "below" | "side";
-			box: Box;
-			region: Region;
-			merged: Region[];
-			span: Box;
-		}[] = [];
 		for (const best of pairs) {
 			if (best.cap.strong !== strongTier) continue;
+			if (!strongTier && placedLabels.has(best.cap.label.toLowerCase())) continue;
 			if (placed.has(best.cap) || claimed.has(best.region)) continue;
 			const cap = best.cap;
 			placed.add(cap);
+			placedLabels.add(cap.label.toLowerCase());
 			claimed.add(best.region);
 			let box = best.box;
 			const merged = [best.region];
@@ -1157,77 +1159,78 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 				span,
 			});
 		}
+	}
 
-		for (const primary of primaries) {
-			const { cap, merged, span } = primary;
-			let box = primary.box;
-			let grew = primary.side !== "side";
-			while (grew) {
-				grew = false;
-				for (const region of regions) {
-					if (claimed.has(region) || area(region.box) < 0.002 * pageArea)
-						continue;
-					if (
-						region.paths === region.rules &&
-						region.imageArea === 0 &&
-						!cap.table
-					)
-						continue;
-					if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
-						continue;
-					const onSide =
-						primary.side === "above"
-							? region.box[3] <= cap.box[1] + 4
-							: region.box[1] >= cap.box[3] - 4;
-					if (!onSide) continue;
-					const sameRow =
-						overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
-					const nearNeighbour = !cap.table && hits(grow(box, 24, 24), region.box);
-					const gapTop = Math.min(box[3], region.box[3]);
-					const gapBot = Math.max(box[1], region.box[1]);
-					const vGap = gapBot - gapTop;
-					const mergedBox = union(box, region.box);
-					if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
-					let stackedPanel = false;
-					if (!sameRow && !nearNeighbour && !cap.table && vGap > 0 && vGap <= 95) {
-						const rw = region.box[2] - region.box[0];
-						const rh = region.box[3] - region.box[1];
-						const bw = box[2] - box[0];
-						const isBanner =
-							rh < 0.1 * h && (region.box[3] < 0.12 * h || region.box[1] > 0.9 * h);
-						const hasVisualContent =
-							region.imageArea > 0 || region.paths - region.rules >= 3;
-						const colOverlap = overlapX(region.box, box);
-						const colAligned = colOverlap >= 0.25 * Math.min(rw, bw);
-						if (!isBanner && hasVisualContent && colAligned) {
-							ensureGapIndices();
-							if (!isGapBlockedByProseOrHeading(gapTop, gapBot, mergedBox)) {
-								const tightBlankStack =
-									vGap <= 48 &&
-									colOverlap >= 0.6 * Math.min(rw, bw) &&
-									Math.min(rw, bw) >= 0.4 * Math.max(rw, bw);
-								if (tightBlankStack || hasAnyGapLine(gapTop, gapBot, mergedBox)) {
-									stackedPanel = true;
-								}
+	// Pass 2: expand each primary vertically to near-neighbour and stacked sub-panels.
+	for (const primary of primaries) {
+		const { cap, merged, span } = primary;
+		let box = primary.box;
+		let grew = primary.side !== "side";
+		while (grew) {
+			grew = false;
+			for (const region of regions) {
+				if (claimed.has(region) || area(region.box) < 0.002 * pageArea)
+					continue;
+				if (
+					region.paths === region.rules &&
+					region.imageArea === 0 &&
+					!cap.table
+				)
+					continue;
+				if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
+					continue;
+				const onSide =
+					primary.side === "above"
+						? region.box[3] <= cap.box[1] + 4
+						: region.box[1] >= cap.box[3] - 4;
+				if (!onSide) continue;
+				const sameRow =
+					overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
+				const nearNeighbour = !cap.table && hits(grow(box, 24, 24), region.box);
+				const gapTop = Math.min(box[3], region.box[3]);
+				const gapBot = Math.max(box[1], region.box[1]);
+				const vGap = gapBot - gapTop;
+				const mergedBox = union(box, region.box);
+				if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
+				let stackedPanel = false;
+				if (!sameRow && !nearNeighbour && !cap.table && vGap > 0 && vGap <= 95) {
+					const rw = region.box[2] - region.box[0];
+					const rh = region.box[3] - region.box[1];
+					const bw = box[2] - box[0];
+					const isBanner =
+						rh < 0.1 * h && (region.box[3] < 0.12 * h || region.box[1] > 0.9 * h);
+					const hasVisualContent =
+						region.imageArea > 0 || region.paths - region.rules >= 3;
+					const colOverlap = overlapX(region.box, box);
+					const colAligned = colOverlap >= 0.25 * Math.min(rw, bw);
+					if (!isBanner && hasVisualContent && colAligned) {
+						ensureGapIndices();
+						if (!isGapBlockedByProseOrHeading(gapTop, gapBot, mergedBox)) {
+							const tightBlankStack =
+								vGap <= 48 &&
+								colOverlap >= 0.6 * Math.min(rw, bw) &&
+								Math.min(rw, bw) >= 0.4 * Math.max(rw, bw);
+							if (tightBlankStack || hasAnyGapLine(gapTop, gapBot, mergedBox)) {
+								stackedPanel = true;
 							}
 						}
 					}
-					if (!(sameRow || nearNeighbour || stackedPanel)) continue;
-					claimed.add(region);
-					merged.push(region);
-					box = mergedBox;
-					grew = true;
 				}
+				if (!(sameRow || nearNeighbour || stackedPanel)) continue;
+				claimed.add(region);
+				merged.push(region);
+				box = mergedBox;
+				grew = true;
 			}
-			const imageArea = merged.reduce((sum, r) => sum + r.imageArea, 0);
-			figures.push({
-				box,
-				kind: cap.table ? "table" : "vector",
-				caption: cap,
-				image: imageArea >= 0.5 * area(box),
-				region: primary.region,
-			});
 		}
+		const imageArea = merged.reduce((sum, r) => sum + r.imageArea, 0);
+		figures.push({
+			box,
+			kind: cap.table ? "table" : "vector",
+			caption: cap,
+			image: imageArea >= 0.5 * area(box),
+			region: primary.region,
+		});
 	}
 
 	// Borderless tables for remaining unmatched strong table captions.

@@ -1025,4 +1025,54 @@ test("multi-panel figures merge stacked sub-panel rows across axis labels and su
 	const cpu = process.cpuUsage(cpu0);
 	const gapElapsed = (cpu.user + cpu.system) / 1000;
 	assert.ok(gapElapsed < 50, `50 distinct regions x 16k lines must stay under 50ms CPU, took ${gapElapsed.toFixed(1)}ms`);
+
+	// Weak IEEE "TABLE I" above an image/shaded table must NOT be swallowed by strong "Fig. 3." 30pt below it.
+	const ieeeTableAboveFig = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[60, 120, 290, 220], // table T
+			[60, 250, 290, 380], // figure F (30pt below T)
+		],
+		paths: [],
+		lines: [
+			line("TABLE I", 145, 102, 55, 10),
+			line("Fig. 3. Accuracy across ablations.", 60, 390, 230, 10),
+		],
+	});
+	assert.equal(ieeeTableAboveFig.length, 2, `weak TABLE I and Fig. 3 must remain separate, got ${ieeeTableAboveFig.length}`);
+	assert.ok(
+		ieeeTableAboveFig.some((f) => f.label === "TABLE I" && f.rect.y <= 125 && f.rect.h <= 115),
+		`TABLE I must keep its own table box, got ${JSON.stringify(ieeeTableAboveFig.map((f) => ({ label: f.label, rect: f.rect })))}`,
+	);
+	assert.ok(
+		ieeeTableAboveFig.some((f) => f.label === "Fig. 3" && f.rect.y >= 245),
+		`Fig. 3 must not swallow TABLE I, got ${JSON.stringify(ieeeTableAboveFig.map((f) => ({ label: f.label, rect: f.rect })))}`,
+	);
+
+	// Two-column page: left Table 1 caption whose vertical candidate is blocked by strong Figure 1 caption
+	// must NOT fall back to side-pairing and steal right-column Figure 2's image.
+	const blockedVerticalNoSideSteal = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[50, 100, 285, 220], // left col Figure 1 image
+			[303, 180, 540, 320], // right col Figure 2 image (18pt beside Table 1 caption)
+		],
+		paths: [],
+		lines: [
+			line("Figure 1: Left column plot.", 50, 228, 235, 10),
+			line("Table 1: Borderless left column summary.", 50, 250, 235, 10),
+			line("Model Acc F1", 55, 270, 180, 9),
+			line("Base 82.1 80.4", 55, 284, 180, 9),
+			line("Ours 91.3 90.8", 55, 298, 180, 9),
+			line("Figure 2: Right column diagram.", 303, 354, 235, 10),
+		],
+	});
+	const rightFig = blockedVerticalNoSideSteal.find((f) => f.label === "Figure 2");
+	const leftTab = blockedVerticalNoSideSteal.find((f) => f.label === "Table 1");
+	assert.ok(rightFig && rightFig.rect.x >= 295, `Figure 2 must keep its right-column image, got ${JSON.stringify(rightFig?.rect)}`);
+	assert.ok(leftTab && leftTab.rect.x < 100, `Table 1 must stay in left column, got ${JSON.stringify(leftTab?.rect)}`);
 });
