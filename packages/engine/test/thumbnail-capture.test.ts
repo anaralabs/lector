@@ -115,8 +115,15 @@ type InternalCore = {
 	gl: {
 		kind: "webgl2" | "canvas2d";
 		lost: boolean;
-		readTextures: (tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number) => ArrayBuffer | null;
+		readTextures: (
+			tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[],
+			w: number,
+			h: number,
+			clear?: readonly [number, number, number],
+		) => ArrayBuffer | null;
 	};
+	cam: { x: number; y: number; zoom: number };
+	layout: { x: number; y: number; w: number; h: number }[];
 	tiles: Map<string, { key: string; page: number; scale: number; x: number; y: number; w: number; h: number; tex: unknown; arrived: boolean; lastUsed: number; lastWanted: number }>;
 	tilesByPage: Map<number, Set<unknown>>;
 	tileKey: (page: number, scale: number, x: number, y: number) => string;
@@ -298,5 +305,178 @@ test("PDFium thumbnail fallback caches recent renders, invalidates on edit, and 
 	port.reply({ t: "tile", id: editedReq.id, buf: tilePayload(600, 800, 0x99), w: 600, h: 800, ms: 1, heap: 0 });
 	const r4Edited = (await p4Edited) as { buf: ArrayBuffer };
 	assert.equal(new Uint8Array(r4Edited.buf)[0], 0x99);
+	core.dispose();
+});
+
+test("viewport-snapshot smart hybrid uses full page at fit-width, and switches to viewport composite on mid-page split or zoom", async () => {
+	const { core, port, ask } = makeCore({ pageCount: 4 });
+	const internal = core as unknown as InternalCore;
+
+	const calls: { count: number; w: number; h: number; clear?: readonly [number, number, number] }[] = [];
+	internal.gl.readTextures = (tiles, w, h, clear) => {
+		calls.push({ count: tiles.length, w, h, clear });
+		return tilePayload(w, h, 0x2a);
+	};
+
+	// Populate base (scale 1) tiles for pages 0 and 1.
+	for (const p of [0, 1]) {
+		const k = internal.tileKey(p, 1, 0, 0);
+		const t = { key: k, page: p, scale: 1, x: 0, y: 0, w: 600, h: 800, tex: fakeTex(k), arrived: false, lastUsed: 1, lastWanted: 1 };
+		internal.tiles.set(k, t);
+		internal.tilesByPage.set(p, new Set([t]));
+	}
+
+	// 1. Fit-page view on page 0 (whole page visible) -> smart mode returns full "page" snapshot.
+	internal.cam.zoom = 0.75;
+	internal.cam.x = internal.layout[0]!.x;
+	internal.cam.y = internal.layout[0]!.y;
+	port.sent.length = 0;
+	calls.length = 0;
+	const fullRes = (await ask(401, { type: "viewport-snapshot", maxWidth: 600, mode: "smart" })) as {
+		mode: "viewport" | "page";
+		pages: number[];
+		w: number;
+		h: number;
+	};
+	assert.equal(fullRes.mode, "page");
+	assert.deepEqual(fullRes.pages, [0]);
+	assert.equal(fullRes.w, 600);
+	assert.equal(fullRes.h, 800);
+	assert.equal(port.sent.filter((m) => m.t === "tile").length, 0);
+
+	// 2. Mid-page scroll straddling bottom of page 0 and top of page 1 -> smart mode composites BOTH pages as "viewport".
+	internal.cam.zoom = 1;
+	internal.cam.x = internal.layout[0]!.x;
+	internal.cam.y = internal.layout[0]!.y + 500; // bottom 300pt of page 0 + gap + top ~284pt of page 1
+	port.sent.length = 0;
+	calls.length = 0;
+	const splitRes = (await ask(402, { type: "viewport-snapshot", maxWidth: 1024, mode: "smart" })) as {
+		mode: "viewport" | "page";
+		pages: number[];
+		w: number;
+		h: number;
+	};
+	assert.equal(splitRes.mode, "viewport");
+	assert.deepEqual(splitRes.pages, [0, 1]);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]!.count, 2, "must composite tiles from both straddled pages");
+	assert.deepEqual(calls[0]!.clear, [0.94, 0.94, 0.95], "multi-page split uses subtle gap clear color");
+	assert.equal(splitRes.w, 1024, "crops wasted horizontal margins so 100% width goes to PDF pages");
+	assert.equal(port.sent.filter((m) => m.t === "tile").length, 0);
+
+	// 3. Zoomed in 2.5x onto a region of page 0 -> smart mode returns cropped "viewport" snapshot.
+	internal.cam.zoom = 2.5;
+	internal.cam.x = internal.layout[0]!.x + 120;
+	internal.cam.y = internal.layout[0]!.y + 200;
+	calls.length = 0;
+	const zoomRes = (await ask(403, { type: "viewport-snapshot", maxWidth: 1024, mode: "smart" })) as {
+		mode: "viewport" | "page";
+		pages: number[];
+		w: number;
+		h: number;
+	};
+	assert.equal(zoomRes.mode, "viewport");
+	assert.deepEqual(zoomRes.pages, [0]);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]!.clear, undefined, "single zoomed page keeps white paper clear");
+
+	// 4. Invalid maxWidth returns null without dispatching work.
+	assert.equal(await ask(404, { type: "viewport-snapshot", maxWidth: 0, mode: "smart" }), null);
+	assert.equal(await ask(405, { type: "viewport-snapshot", maxWidth: Number.NaN, mode: "viewport" }), null);
+	core.dispose();
+});
+
+test("viewport-snapshot smart mode in Canvas2D dark mode falls back to PDFium full page while pure viewport mode returns null", async () => {
+	const { core, port, ask } = makeCore({ pageCount: 3, dark: true });
+	const internal = core as unknown as InternalCore;
+	internal.cam.zoom = 1;
+	internal.cam.x = internal.layout[0]!.x;
+	internal.cam.y = internal.layout[0]!.y + 500;
+
+	let readCalls = 0;
+	internal.gl.readTextures = (_tiles, w, h) => {
+		readCalls++;
+		return tilePayload(w, h, 0x11);
+	};
+
+	// Populate complete base tiles for BOTH visible pages 0 and 1 so only the dark Canvas2D guard blocks readTextures.
+	for (const p of [0, 1]) {
+		const k = internal.tileKey(p, 1, 0, 0);
+		const t = { key: k, page: p, scale: 1, x: 0, y: 0, w: 600, h: 800, tex: fakeTex(k), arrived: false, lastUsed: 1, lastWanted: 1 };
+		internal.tiles.set(k, t);
+		internal.tilesByPage.set(p, new Set([t]));
+	}
+
+	// Pure viewport mode cannot read light-mode pixels from dark-baked Canvas2D tiles -> returns null without calling readTextures.
+	assert.equal(await ask(410, { type: "viewport-snapshot", maxWidth: 600, mode: "viewport" }), null);
+	assert.equal(readCalls, 0);
+
+	// Smart mode falls back cleanly to PDFium for the primary visible page.
+	port.sent.length = 0;
+	const pending = ask(411, { type: "viewport-snapshot", maxWidth: 600, mode: "smart" });
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(readCalls, 0);
+	const req = port.sent.find((m) => m.t === "tile" && m.page === 0);
+	assert.ok(req && req.t === "tile");
+	port.reply({ t: "tile", id: req.id, buf: tilePayload(req.w, req.h, 0x88), w: req.w, h: req.h, ms: 1, heap: 0 });
+	const res = (await pending) as { mode: "viewport" | "page"; pages: number[]; buf: ArrayBuffer };
+	assert.equal(res.mode, "page");
+	assert.deepEqual(res.pages, [0]);
+	assert.equal(new Uint8Array(res.buf)[0], 0x88);
+	core.dispose();
+});
+
+test("viewport-snapshot rejects partial sharp tile grids without a covering base tile and ignores stale baked keys", async () => {
+	const { core, ask } = makeCore({ pageCount: 2 });
+	const internal = core as unknown as InternalCore;
+	internal.cam.zoom = 2;
+	internal.cam.x = internal.layout[0]!.x;
+	internal.cam.y = internal.layout[0]!.y;
+
+	let readCalls = 0;
+	let lastDrawn: readonly { tex: unknown }[] = [];
+	internal.gl.readTextures = (tiles, w, h) => {
+		readCalls++;
+		lastDrawn = tiles;
+		return tilePayload(w, h, 0x51);
+	};
+
+	// At zoom 2 on 800x600 viewport, visible page-0 rect is [0..400] x [0..300] pt -> at scale 2, [0..800] x [0..600] px -> 2x2 tiles.
+	// Upload only 3 of the 4 visible sharp tiles and NO base tile: must return null instead of compositing a hole.
+	const s = 2;
+	const pageSet = new Set<unknown>();
+	internal.tilesByPage.set(0, pageSet);
+	for (const [x, y, tw, th] of [
+		[0, 0, 512, 512],
+		[512, 0, 512, 512],
+		[0, 512, 512, 512],
+	] as const) {
+		const k = internal.tileKey(0, s, x, y);
+		const t = { key: k, page: 0, scale: s, x, y, w: tw, h: th, tex: fakeTex(k), arrived: false, lastUsed: 1, lastWanted: 1 };
+		internal.tiles.set(k, t);
+		pageSet.add(t);
+	}
+	// Also inject a stale dark-baked base tile key that does not match tileKey() -> must be ignored.
+	const staleBase = { key: "0:1:0:0@1.2|0,0,0|1,1,1", page: 0, scale: 1, x: 0, y: 0, w: 600, h: 800, tex: fakeTex("stale"), arrived: false, lastUsed: 1, lastWanted: 1 };
+	pageSet.add(staleBase);
+
+	assert.equal(await ask(420, { type: "viewport-snapshot", maxWidth: 1024, mode: "viewport" }), null);
+	assert.equal(readCalls, 0, "incomplete sharp grid with only stale base tile must not composite holes");
+
+	// Adding the 4th visible sharp tile completes coverage -> succeeds without needing a base tile.
+	const k4 = internal.tileKey(0, s, 512, 512);
+	const t4 = { key: k4, page: 0, scale: s, x: 512, y: 512, w: 512, h: 512, tex: fakeTex(k4), arrived: false, lastUsed: 1, lastWanted: 1 };
+	internal.tiles.set(k4, t4);
+	pageSet.add(t4);
+
+	const res = (await ask(421, { type: "viewport-snapshot", maxWidth: 1024, mode: "viewport" })) as { mode: "viewport"; w: number; h: number };
+	assert.equal(res.mode, "viewport");
+	assert.equal(readCalls, 1);
+	assert.equal(lastDrawn.length, 4, "stale baked base tile must be excluded from drawn tiles");
+	assert.ok(!lastDrawn.some((t) => t.tex === staleBase.tex), "stale baked texture must never be passed to readTextures");
+
+	// Huge maxWidth is clamped safely to <= 4096.
+	const clamped = (await ask(422, { type: "viewport-snapshot", maxWidth: Number.MAX_VALUE, mode: "viewport" })) as { w: number; h: number };
+	assert.ok(clamped.w <= 4096 && clamped.h <= 6144);
 	core.dispose();
 });

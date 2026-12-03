@@ -215,7 +215,7 @@ export class Canvas2DCompositor implements Compositor {
 		ctx.drawImage(src, (cx0 - x) * kx, (cy0 - y) * ky, (cx1 - cx0) * kx, (cy1 - cy0) * ky, cx0, cy0, cx1 - cx0, cy1 - cy0);
 	}
 
-	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null {
+	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number, clear: readonly [number, number, number] = [1, 1, 1]): ArrayBuffer | null {
 		if (this.lost || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || tiles.length === 0) return null;
 		if (typeof OffscreenCanvas === "undefined" && typeof document === "undefined") return null;
 		let out: Canvas | null = null;
@@ -224,7 +224,7 @@ export class Canvas2DCompositor implements Compositor {
 			const ctx = context2d(out);
 			if (!ctx) return null;
 			ctx.globalCompositeOperation = "source-over";
-			ctx.fillStyle = "#ffffff";
+			ctx.fillStyle = `rgb(${byte(clear[0])},${byte(clear[1])},${byte(clear[2])})`;
 			ctx.fillRect(0, 0, w, h);
 			ctx.imageSmoothingEnabled = true;
 			ctx.imageSmoothingQuality = "high";

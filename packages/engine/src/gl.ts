@@ -83,7 +83,7 @@ export interface Compositor {
 	clipRects?(rects: { x: number; y: number; w: number; h: number }[] | null): void;
 	drawTexture(tex: unknown, x: number, y: number, w: number, h: number, gamma: number): void;
 	/** composite already-uploaded light-mode page tiles into a top-down RGBA buffer without re-rasterising */
-	readTextures?(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null;
+	readTextures?(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number, clear?: readonly [number, number, number]): ArrayBuffer | null;
 	drawRect(x: number, y: number, w: number, h: number, color: readonly [number, number, number, number], blend?: Blend): void;
 	drawCircle(cx: number, cy: number, r: number, color: readonly [number, number, number, number]): void;
 }
@@ -432,7 +432,7 @@ export class GLCompositor implements Compositor {
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 	}
 
-	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number): ArrayBuffer | null {
+	readTextures(tiles: readonly { tex: unknown; x: number; y: number; w: number; h: number }[], w: number, h: number, clear: readonly [number, number, number] = [1, 1, 1]): ArrayBuffer | null {
 		const gl = this.gl;
 		if (this.lost || !this.res || gl.isContextLost() || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || tiles.length === 0) return null;
 		const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
@@ -456,7 +456,7 @@ export class GLCompositor implements Compositor {
 			gl.disable(gl.SCISSOR_TEST);
 			gl.disable(gl.BLEND);
 			gl.viewport(0, 0, w, h);
-			gl.clearColor(1, 1, 1, 1);
+			gl.clearColor(clear[0], clear[1], clear[2], 1);
 			gl.clear(gl.COLOR_BUFFER_BIT);
 			gl.bindVertexArray(this.res.vao);
 			gl.useProgram(this.tex.prog);
