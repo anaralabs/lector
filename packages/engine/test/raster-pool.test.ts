@@ -1034,3 +1034,107 @@ test("cold-page probe holds sibling tiles and text in RAM/Range mode without sta
 	hPool.pump();
 	assert.equal(helperPort.sent.some((m) => m.t === "cancel"), true, "unwanted eager helper tile must be cancelled when replaced by a new urgent tile");
 });
+
+test("content edits cancel touched in-flight tiles, isolate dryRun, route past retired lane 0, and replay on worker restart", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	let restarted: number[] = [];
+	pool.onRestart = (idx) => restarted.push(idx);
+	const info = { pageCount: 4, encrypted: false, hasForm: false };
+	ports[0]!.reply({ t: "opened", pageCount: 4, sizes: [[0, 612, 792]], info, heap: 16 << 20, wasmBytes: 16 << 20, cacheBytes: 0 });
+	ports[1]!.reply({ t: "opened", pageCount: 4, sizes: [[0, 612, 792]], info, heap: 16 << 20, wasmBytes: 16 << 20, cacheBytes: 0 });
+
+	// Start in-flight tiles on page 0 (lane 0) and page 2 (lane 1).
+	pool.request("p0", 1, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p2", 2, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+
+	// 1. dryRun runs ONLY on reporter (lane 0), never broadcasts to lane 1, and cancels zero tiles.
+	let dryResult: unknown = null;
+	pool.edit({ t: "edit", ops: [{ kind: "replace-text", page: 0, match: "a", replace: "b" }], options: { dryRun: true } }, (r) => (dryResult = r));
+	const dryMsg = ports[0]!.sent.find((m) => m.t === "edit") as Extract<ToRaster, { t: "edit" }>;
+	assert.ok(dryMsg);
+	assert.equal(ports[1]!.sent.some((m) => m.t === "edit"), false, "dryRun must not broadcast to non-reporter workers");
+	assert.equal(ports[0]!.sent.some((m) => m.t === "cancel"), false, "dryRun must not cancel in-flight renders");
+	ports[0]!.reply({ t: "edited", id: dryMsg.id, outcome: { pages: [0], structure: false, dryRun: true }, pageCount: 4, sizes: [], ms: 1, heap: 16 << 20 });
+	assert.ok(dryResult);
+
+	// 2. Real edit on page 0 broadcasts to both lanes and cancels ONLY page 0's in-flight tile (not page 2).
+	let editRes: unknown = null;
+	pool.edit({ t: "edit", ops: [{ kind: "add-text", page: 0, x: 10, y: 20, text: "hi", size: 12 }] }, (r) => (editRes = r));
+	assert.equal(ports[0]!.sent.some((m) => m.t === "cancel"), true, "touched page 0 tile must be cancelled");
+	assert.equal(ports[1]!.sent.some((m) => m.t === "cancel"), false, "untouched page 2 tile must keep rendering");
+	const editMsgs = ports.map((p) => p.sent.filter((m) => m.t === "edit").at(-1) as Extract<ToRaster, { t: "edit" }>);
+	assert.equal(editMsgs[0]!.report, true);
+	assert.equal(editMsgs[1]!.report, false);
+	ports[0]!.reply({ t: "edited", id: editMsgs[0]!.id, outcome: { pages: [0], structure: false }, pageCount: 4, sizes: [], ms: 2, heap: 16 << 20 });
+	assert.ok(editRes);
+
+	// 3. Failed edit is dropped from replay log so restarted workers don't replay it.
+	let failRes: { error?: string } | null = null;
+	pool.edit({ t: "edit", ops: [{ kind: "replace-text", page: 0, match: "missing", replace: "x" }] }, (r) => (failRes = r));
+	const failMsg = ports[0]!.sent.filter((m) => m.t === "edit").at(-1) as Extract<ToRaster, { t: "edit" }>;
+	ports[0]!.reply({ t: "edited", id: failMsg.id, outcome: null, error: "not found", pageCount: 4, sizes: [], ms: 1, heap: 16 << 20 });
+	assert.equal(failRes?.error, "not found");
+
+	// 4. Register a font, then simulate worker 1 crash + replace: fresh worker receives ONLY committed edit + font in order!
+	let fontDone = false;
+	pool.registerFont("Custom", new Uint8Array([1, 2, 3]), { fallback: true }, () => (fontDone = true));
+	const fontMsg = ports[0]!.sent.find((m) => m.t === "register-font") as Extract<ToRaster, { t: "register-font" }>;
+	ports[0]!.reply({ t: "font-registered", id: fontMsg.id, heap: 16 << 20 });
+	assert.equal(fontDone, true);
+
+	ports[1]!.reply({ t: "error", message: "trap", code: "wasm-trap", phase: "render", recovered: false });
+	assert.deepEqual(restarted, [1]);
+	const fresh = new FakePort();
+	pool.replace(1, fresh as unknown as MessagePort);
+	fresh.reply({ t: "opened", pageCount: 4, sizes: [[0, 612, 792]], info, heap: 16 << 20, wasmBytes: 16 << 20, cacheBytes: 0 });
+	const replayedTypes = fresh.sent.map((m) => m.t);
+	assert.deepEqual(replayedTypes.slice(0, 2), ["edit", "register-font"], "restarted worker replays committed edit and font first, skipping dryRun and failed edit");
+});
+
+test("recycleBloated preserves committed mutations when dryRun/failed edits arrive during recycle, and follower traps restart (N5, N6, N15)", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const restarted: number[] = [];
+	pool.onRestart = (idx) => restarted.push(idx);
+	const info = { pageCount: 2, encrypted: false, hasForm: false };
+	ports[0]!.reply({ t: "opened", pageCount: 2, sizes: [[0, 612, 792]], info, heap: 20 << 20, wasmBytes: 20 << 20, cacheBytes: 0 });
+	ports[1]!.reply({ t: "opened", pageCount: 2, sizes: [[0, 612, 792]], info, heap: 300 << 20, wasmBytes: 300 << 20, cacheBytes: 0 });
+
+	// Commit edit #1 on both workers.
+	pool.edit({ t: "edit", ops: [{ kind: "add-text", page: 0, x: 10, y: 10, text: "E1", size: 12 }] }, () => {});
+	const e1 = ports[0]!.sent.find((m) => m.t === "edit") as Extract<ToRaster, { t: "edit" }>;
+	ports[0]!.reply({ t: "edited", id: e1.id, outcome: { pages: [0], structure: false }, pageCount: 2, sizes: [], ms: 1, heap: 20 << 20 });
+
+	// Start voluntary recycle of bloated lane 1.
+	assert.equal(pool.recycleBloated(256 << 20, new Set([0]), false, 96 << 20), true);
+	assert.deepEqual(restarted, [1]);
+
+	// While lane 1 is recycling, send a failing edit (broadcast -> queued in lane 1 backlog, then dropped from mutations)
+	// and a second committed edit #2.
+	pool.edit({ t: "edit", ops: [{ kind: "replace-text", page: 0, match: "nope", replace: "x" }] }, () => {});
+	const eFail = ports[0]!.sent.filter((m) => m.t === "edit").at(-1) as Extract<ToRaster, { t: "edit" }>;
+	ports[0]!.reply({ t: "edited", id: eFail.id, outcome: null, error: "not found", pageCount: 2, sizes: [], ms: 1, heap: 20 << 20 });
+
+	pool.edit({ t: "edit", ops: [{ kind: "add-text", page: 0, x: 10, y: 30, text: "E2", size: 12 }] }, () => {});
+	const e2 = ports[0]!.sent.filter((m) => m.t === "edit").at(-1) as Extract<ToRaster, { t: "edit" }>;
+	ports[0]!.reply({ t: "edited", id: e2.id, outcome: { pages: [0], structure: false }, pageCount: 2, sizes: [], ms: 1, heap: 20 << 20 });
+
+	// Complete replacement of lane 1: MUST receive E1 (prepended) before E2 (from backlog)!
+	const rec = new FakePort();
+	pool.replace(1, rec as unknown as MessagePort);
+	rec.reply({ t: "opened", pageCount: 2, sizes: [[0, 612, 792]], info, heap: 20 << 20, wasmBytes: 20 << 20, cacheBytes: 0 });
+	const texts = rec.sent
+		.filter((m): m is Extract<ToRaster, { t: "edit" }> => m.t === "edit")
+		.map((m) => (m.ops[0]?.kind === "add-text" ? m.ops[0].text : m.ops[0]?.kind));
+	assert.ok(texts.includes("E1"), `E1 must not be dropped during recycle; got ${JSON.stringify(texts)}`);
+	assert.ok(texts.includes("E2"), `E2 must be replayed on recycled lane; got ${JSON.stringify(texts)}`);
+	assert.ok(texts.indexOf("E1") < texts.indexOf("E2"), "E1 must precede E2");
+
+	// Follower fatal wasm-trap during edit #3 triggers restart instead of being swallowed (N6).
+	pool.edit({ t: "edit", ops: [{ kind: "add-text", page: 0, x: 10, y: 50, text: "E3", size: 12 }] }, () => {});
+	const e3 = ports[0]!.sent.filter((m) => m.t === "edit").at(-1) as Extract<ToRaster, { t: "edit" }>;
+	rec.reply({ t: "error", id: e3.id, message: "oom", code: "wasm-trap", phase: "render", recovered: false, trap: "oom" });
+	assert.deepEqual(restarted, [1, 1], "fatal wasm-trap on follower worker during edit must restart that worker");
+});

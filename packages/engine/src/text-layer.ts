@@ -32,6 +32,7 @@ export class TextLayer {
 	private cache = new Map<number, TextLayerLine[] | Promise<TextLayerLine[]>>();
 	private want: number[] = [];
 	private scheduled = false;
+	private gen = 0;
 	private measure: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
 	private destroyed = false;
 
@@ -73,9 +74,32 @@ export class TextLayer {
 			this.update();
 			return;
 		}
+		this.gen++;
 		for (const el of this.shown.values()) el.remove();
 		this.shown.clear();
 		this.cache.clear();
+		this.update();
+	}
+
+	/** these pages' text changed (an edit): rebuild them */
+	invalidate(pages: number[]) {
+		this.gen++;
+		for (const p of pages) {
+			this.shown.get(p)?.remove();
+			this.shown.delete(p);
+			this.cache.delete(p);
+		}
+		this.want = [];
+		this.update();
+	}
+
+	/** page order or count changed (insert/delete/move pages): rebuild every page */
+	invalidateAll() {
+		this.gen++;
+		for (const el of this.shown.values()) el.remove();
+		this.shown.clear();
+		this.cache.clear();
+		this.want = [];
 		this.update();
 	}
 
@@ -145,6 +169,7 @@ export class TextLayer {
 
 	private async sync() {
 		if (this.destroyed) return;
+		const gen = this.gen;
 		const want = new Set(this.want);
 		for (const [p, el] of this.shown) {
 			if (want.has(p)) continue;
@@ -154,7 +179,7 @@ export class TextLayer {
 		for (const p of this.want) {
 			if (this.shown.has(p)) continue;
 			const lines = await this.lines(p);
-			if (this.destroyed || !this.want.includes(p) || this.shown.has(p)) continue;
+			if (this.destroyed || gen !== this.gen || !this.want.includes(p) || this.shown.has(p)) continue;
 			const el = this.build(p, lines);
 			// Keep DOM order = page order, for reading order.
 			const next = [...this.shown.entries()].filter(([q]) => q > p).sort((a, b) => a[0] - b[0])[0];
@@ -169,6 +194,8 @@ export class TextLayer {
 		const p = this.load(page).catch(() => []);
 		this.cache.set(page, p);
 		p.then((lines) => {
+			// Guard against stale in-flight promises resolving after `invalidate()` or `invalidateAll()`.
+			if (this.cache.get(page) !== p) return;
 			this.cache.delete(page);
 			this.cache.set(page, lines);
 			while (this.cache.size > KEEP_PAGES) this.cache.delete(this.cache.keys().next().value!);

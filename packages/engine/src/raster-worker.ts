@@ -4,9 +4,11 @@
 
 import { hideNoteIcons, noteIconIndices, type PdfAnnotation, readAnnotations } from "./annotations";
 import { BlockCache } from "./blocks";
+import { type EditError, Editor } from "./edit";
+import type { EditOp, EditOptions, RegisterFontOptions } from "./edit-types";
 import { detectFigures, type PageFigure, readFigureLines, readFigureObjects } from "./figures";
 import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form-fill";
-import type { FormOp } from "./forms";
+import type { FormOp, FormWidget } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
 import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
@@ -88,11 +90,17 @@ function loadPage(index: number): number {
 	return page;
 }
 
+/** Maximum edited pages kept pinned in memory for instant inverse undo; beyond this, older pages flush and evict cleanly. */
+const MAX_EDITED_PINNED = 16;
+
 function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
-	const limit = Math.max(0, (maxPages ?? pageCacheLimit(heap().length)) - reserve);
+	const editedPinned = Math.min(editor?.edited.size ?? 0, MAX_EDITED_PINNED);
+	const limit = Math.max(0, (maxPages ?? pageCacheLimit(heap().length)) + editedPinned - reserve);
 	for (const [oldIndex, oldPage] of pages) {
 		if (pages.size <= limit) return;
 		if (oldIndex === keepIndex || pinned.has(oldIndex)) continue;
+		if (editor?.edited.has(oldIndex) && editor.edited.size <= MAX_EDITED_PINNED) continue;
+		if (editor?.edited.has(oldIndex)) editor.evictPage(oldIndex);
 		pages.delete(oldIndex);
 		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
 		P.FPDF_ClosePage(oldPage);
@@ -468,6 +476,7 @@ function extractImages(msg: Extract<ToRaster, { t: "images" }>) {
 function trimWorkerMemory() {
 	for (const [idx, page] of [...pages]) {
 		if (pinned.has(idx)) continue;
+		if (editor?.edited.has(idx)) editor.evictPage(idx);
 		pages.delete(idx);
 		if (form) P.FORM_OnBeforeClosePage(page, form);
 		P.FPDF_ClosePage(page);
@@ -693,17 +702,210 @@ function loadFailureDetail(err: number): LoadFailureDetail {
 	return detail;
 }
 
+function applyWidgetValue(ctx: FormContext, page: number, widget: FormWidget, value: string): void {
+	if (widget.kind === "text") {
+		applyFormOp(ctx, { k: "text", page, index: widget.index, value }, false);
+		return;
+	}
+	if (widget.kind === "combo" || widget.kind === "list") {
+		const opts = widget.options ?? [];
+		let optIdx = opts.indexOf(value);
+		if (optIdx < 0 && /^\d+$/.test(value)) {
+			const n = Number(value);
+			if (n >= 0 && n < opts.length) optIdx = n;
+		}
+		if (optIdx < 0) throw new Error(`option "${value}" not found in field "${widget.name}"`);
+		applyFormOp(ctx, { k: "choose", page, index: widget.index, option: optIdx }, false);
+		return;
+	}
+	if (widget.kind === "checkbox" || widget.kind === "radio") {
+		const wantChecked = value !== "" && value !== "Off" && value !== "false" && value !== "0";
+		const isChecked = widget.value !== "" && widget.value !== "Off";
+		if (wantChecked !== isChecked) {
+			const cx = (widget.rect[0] + widget.rect[2]) * 0.5;
+			const cy = (widget.rect[1] + widget.rect[3]) * 0.5;
+			applyFormOp(ctx, { k: "click", page, x: cx, y: cy, mods: 0 }, false);
+		}
+		return;
+	}
+	throw new Error(`form field "${widget.name}" has unsupported kind "${widget.kind}"`);
+}
+
 function formEdit(m: Extract<ToRaster, { t: "form" }>) {
 	const ctx = formContext();
 	const res = ctx && m.op.page >= 0 && m.op.page < pageCount ? applyFormOp(ctx, m.op, m.report) : { changed: [], reset: false };
 	formLog.push(m.op);
+	editor?.recordExternalForm(m.op);
+	workerMutations.push({ t: "form", op: m.op });
 	if (m.report) send({ t: "form", seq: m.seq, ...res });
 }
 
 function save(id: number) {
+	if (editor) {
+		const edited = editor.save(false);
+		send({ t: "saved", id, buf: edited.buffer as ArrayBuffer }, [edited.buffer as ArrayBuffer]);
+		return;
+	}
 	const ctx = formContext() ?? { P, doc, form: 0, heap, withPage, toPage: (_: number, x: number, y: number): [number, number] => [x, y], toUser: (_: number, x: number, y: number): [number, number] => [x, y] };
 	const bytes = saveDocument(ctx);
 	send({ t: "saved", id, buf: bytes.buffer as ArrayBuffer }, [bytes.buffer as ArrayBuffer]);
+}
+
+// ---------------------------------------------------------------- content editing
+type WorkerMutation =
+	| { t: "form"; op: FormOp }
+	| { t: "register-font"; name: string; data: Uint8Array; options?: RegisterFontOptions }
+	| { t: "edit"; ops: EditOp[]; options?: EditOptions }
+	| { t: "undo" }
+	| { t: "redo" };
+
+let editor: Editor | null = null;
+const workerMutations: WorkerMutation[] = [];
+
+function closePageHandle(page: number) {
+	if (form) P.FORM_OnBeforeClosePage(page, form);
+	P.FPDF_ClosePage(page);
+}
+
+function makeEditor(): Editor {
+	if (!editor) {
+		editor = new Editor({
+			P,
+			doc: () => doc,
+			pageCount: () => (pageCount = P.FPDF_GetPageCount(doc)),
+			pageSize: (i) => sizeOf(i),
+			page: (i) => loadPage(i),
+			toPage: (i, x, y) => transformFor(i)(x, y),
+			toUser: (i, x, y) => inverseFor(i)(x, y),
+			resized: (i) => {
+				delete pageSizes[i];
+				transforms.delete(i);
+				inverses.delete(i);
+				imageBoxes.delete(i);
+				noteIcons.delete(i);
+			},
+			invalidated: (i) => {
+				imageBoxes.delete(i);
+				noteIcons.delete(i);
+			},
+			removed: (i) => {
+				const next = new Map<number, number>();
+				for (const [k, v] of pages) {
+					if (k === i) closePageHandle(v);
+					else next.set(k > i ? k - 1 : k, v);
+				}
+				pages.clear();
+				for (const [k, v] of next) pages.set(k, v);
+				pageSizes.splice(i, 1);
+				transforms.clear();
+				inverses.clear();
+				imageBoxes.clear();
+				noteIcons.clear();
+			},
+			restructured: () => {
+				for (const p of pages.values()) closePageHandle(p);
+				pages.clear();
+				pageSizes.length = 0;
+				transforms.clear();
+				inverses.clear();
+				imageBoxes.clear();
+				noteIcons.clear();
+			},
+			reopen: () => {
+				for (const page of pages.values()) closePageHandle(page);
+				pages.clear();
+				transforms.clear();
+				inverses.clear();
+				imageBoxes.clear();
+				noteIcons.clear();
+				pageSizes.length = 0;
+				if (form) P.PDFiumExt_ExitFormFillEnvironment(form);
+				form = 0;
+				formCtx = null;
+				P.FPDF_CloseDocument(doc);
+				ensureFileAccess();
+				readFailure = null;
+				doc = P.FPDF_LoadCustomDocument(fileAccess, openedPassword ?? "");
+				if (!doc) throw new Error("could not reopen the document to replay edits");
+				initForm();
+				pageCount = P.FPDF_GetPageCount(doc);
+			},
+			replayFormOp: (op) => {
+				const ctx = formContext();
+				if (ctx && op.page >= 0 && op.page < pageCount) applyFormOp(ctx, op, false);
+			},
+			readAnnotations: (i) => readAnnotations({ P, heap, toPage: transformFor(i) }, i, loadPage(i)),
+			readWidgets: (i) => {
+				const ctx = formContext();
+				return ctx ? readWidgets(ctx, i, loadPage(i)) : [];
+			},
+			applyFormField: (i, widget, value) => {
+				const ctx = formContext();
+				if (!ctx) return null;
+				applyWidgetValue(ctx, i, widget, value);
+				return widget.rect;
+			},
+		});
+		// Seed any interactive form ops applied before the Editor was first instantiated (once only).
+		for (const fop of formLog) editor.recordExternalForm(fop);
+	}
+	return editor;
+}
+
+function registerFont(m: Extract<ToRaster, { t: "register-font" }>) {
+	let error: string | undefined;
+	try {
+		makeEditor().registerFont(m.name, m.data, m.options);
+		workerMutations.push({ t: "register-font", name: m.name, data: m.data.slice(), ...(m.options && { options: m.options }) });
+	} catch (err) {
+		if (trapKind(err)) throw err;
+		error = String((err as Error)?.message ?? err);
+	}
+	if (m.report) send({ t: "font-registered", id: m.id, ...(error && { error }), ...heapStats() });
+}
+
+function runEdit(m: Extract<ToRaster, { t: "edit" | "undo" | "redo" }>) {
+	const t0 = performance.now();
+	const ed = makeEditor();
+	let outcome = null;
+	let error: string | undefined;
+	let opIndex: number | undefined;
+	try {
+		outcome = m.t === "edit" ? ed.apply(m.ops, m.options) : m.t === "undo" ? ed.undo() : ed.redo();
+		if (m.t === "edit" && !m.options?.dryRun) {
+			workerMutations.push({ t: "edit", ops: m.ops, ...(m.options && { options: m.options }) });
+		} else if ((m.t === "undo" || m.t === "redo") && outcome) {
+			workerMutations.push({ t: m.t });
+		}
+	} catch (err) {
+		if (trapKind(err)) throw err;
+		error = String((err as Error)?.message ?? err);
+		opIndex = (err as EditError)?.opIndex;
+	}
+	pageCount = P.FPDF_GetPageCount(doc);
+	const sizes: SizeEntry[] = [];
+	if (outcome && !outcome.dryRun && (outcome.structure || outcome.resized)) {
+		for (let i = 0; i < pageCount; i++) {
+			const { w, h } = sizeOf(i);
+			sizes.push([i, w, h]);
+		}
+	}
+	const touchedMeta = m.t === "edit" && !m.options?.dryRun && !error && m.ops.some((o) => o.kind === "set-metadata");
+	const info = touchedMeta ? readInfo(openedPassword) : undefined;
+	if (m.report) {
+		send({
+			t: "edited",
+			id: m.id,
+			outcome,
+			...(error && { error }),
+			...(opIndex !== undefined && { opIndex }),
+			pageCount,
+			sizes,
+			...(info && { info }),
+			ms: performance.now() - t0,
+			...heapStats(),
+		});
+	}
 }
 
 // ---------------------------------------------------------------- byte source
@@ -1063,11 +1265,13 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag });
 }
 
-/** Drops every handle into the trapped instance, starts a fresh PDFium and reopens the document with its form edits. */
+/** Drops every handle into the trapped instance, starts a fresh PDFium and reopens the document with its edits. */
 async function recover(): Promise<boolean> {
 	doc = 0;
 	form = 0;
 	formCtx = null;
+	editor = null;
+	formLog.length = 0;
 	pause = 0;
 	fileAccess = 0;
 	sizeBuf = 0;
@@ -1078,7 +1282,9 @@ async function recover(): Promise<boolean> {
 	pinned.clear();
 	transforms.clear();
 	inverses.clear();
+	imageBoxes.clear();
 	noteIcons.clear();
+	pageSizes.length = 0;
 	try {
 		P = await loadPdfium(wasmUrl, wasmModule);
 		P.PDFiumExt_Init();
@@ -1086,8 +1292,26 @@ async function recover(): Promise<boolean> {
 		doc = P.FPDF_LoadCustomDocument(fileAccess, openedPassword ?? "");
 		if (!doc) return false;
 		initForm();
-		const ctx = formContext();
-		if (ctx) for (const edit of formLog) applyFormOp(ctx, edit, false);
+		pageCount = P.FPDF_GetPageCount(doc);
+		for (const m of workerMutations) {
+			if (m.t === "form") {
+				const ctx = formContext();
+				if (ctx && m.op.page >= 0 && m.op.page < pageCount) applyFormOp(ctx, m.op, false);
+				formLog.push(m.op);
+				(editor as Editor | null)?.recordExternalForm(m.op);
+			} else if (m.t === "register-font") {
+				makeEditor().registerFont(m.name, m.data, m.options);
+			} else if (m.t === "edit") {
+				makeEditor().apply(m.ops, m.options);
+				pageCount = P.FPDF_GetPageCount(doc);
+			} else if (m.t === "undo") {
+				makeEditor().undo();
+				pageCount = P.FPDF_GetPageCount(doc);
+			} else if (m.t === "redo") {
+				makeEditor().redo();
+				pageCount = P.FPDF_GetPageCount(doc);
+			}
+		}
 		return true;
 	} catch (err) {
 		console.error(err);
@@ -1250,6 +1474,11 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 				else if (m.t === "unlock" && P && !doc && fileAccess) await loadDocument(m.password);
 				else if (m.t === "form") formEdit(m);
 				else if (m.t === "save") save(m.id);
+				else if (m.t === "register-font") registerFont(m);
+				else if (m.t === "edit" || m.t === "undo" || m.t === "redo") runEdit(m);
+				else if (m.t === "edit-history") send({ t: "edit-history", id: m.id, history: makeEditor().history() });
+				else if (m.t === "objects") send({ t: "objects", id: m.id, page: m.page, objects: makeEditor().objects(m.page), ...heapStats() });
+				else if (m.t === "inspect") send({ t: "inspect", id: m.id, snapshot: makeEditor().inspectPage(m.page), ...heapStats() });
 			} catch (err) {
 				const kind = trapKind(err);
 				const recovered = kind ? await recover() : true;
@@ -1263,11 +1492,17 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 					console.error(err);
 					if (!kind || recovered) continue;
 				}
-				// A failed edit is not a failed job: the pool would blame whatever job this worker is running.
-				if (m.t === "form" || m.t === "save") {
+				// A failed edit or inspection request is not a failed render job.
+				if (m.t === "form" || m.t === "save" || m.t === "register-font" || m.t === "edit" || m.t === "undo" || m.t === "redo" || m.t === "objects" || m.t === "inspect" || m.t === "edit-history") {
 					console.error(err);
+					const msgText = String((err as Error)?.message ?? err);
 					if (m.t === "form" && m.report) send({ t: "form", seq: m.seq, changed: [], reset: false });
-					else if (m.t === "save") send({ t: "saved", id: m.id, error: String((err as Error)?.message ?? err) });
+					else if (m.t === "save") send({ t: "saved", id: m.id, error: msgText });
+					else if (m.t === "register-font" && m.report) send({ t: "font-registered", id: m.id, error: msgText, ...heapStats() });
+					else if ((m.t === "edit" || m.t === "undo" || m.t === "redo") && m.report)
+						send({ t: "edited", id: m.id, outcome: null, error: msgText, pageCount, sizes: [], ms: 0, ...heapStats() });
+					else if ((m.t === "objects" || m.t === "inspect" || m.t === "edit-history") && (!kind || recovered))
+						send({ t: "error", id: m.id, message: msgText, code: kind ? "wasm-trap" : "unknown", phase: "request", ...(kind && { recovered }) });
 					if (recovered) continue;
 				}
 				const id = m.t !== "save" && "id" in m ? m.id : undefined;

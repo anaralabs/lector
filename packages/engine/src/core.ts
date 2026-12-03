@@ -3,6 +3,7 @@
 // code runs on the main thread or inside a worker with an OffscreenCanvas.
 
 import type { PdfAnnotation } from "./annotations";
+import type { EditHistory, EditOp, EditOptions, EditOutcome, PageObject, PageSnapshot, RegisterFontOptions } from "./edit-types";
 import type { PageFigure } from "./figures";
 import { markColor } from "./colors";
 import { type Box, FormDirt, type FormOp, type FormWidget, widgetAt } from "./forms";
@@ -14,7 +15,7 @@ import type { Compositor, CompositorKind } from "./gl";
 import { anchoredY, buildLayout, estimateSizes } from "./layout";
 import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
-import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
+import { type EagerTileResult, type EditedResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
 import { boundedDistance, extendMatchPage, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
 import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
@@ -232,8 +233,17 @@ export type Request =
 	/** lines of text with their boxes, for the hidden DOM text layer */
 	| { type: "text-layer"; page: number }
 	| { type: "thumbnail"; page: number; width: number }
-	/** the document bytes with the form edits made so far */
-	| { type: "save-document" };
+	/** the document bytes with the form and content edits made so far */
+	| { type: "save-document" }
+	/** register a custom TrueType/OpenType font across all workers for Unicode text editing */
+	| { type: "register-font"; name: string; data: Uint8Array; options?: RegisterFontOptions }
+	/** apply one or more content edits atomically; rejects with reason (and `opIndex`) on error */
+	| { type: "edit"; ops: EditOp[]; options?: EditOptions }
+	| { type: "undo" }
+	| { type: "redo" }
+	| { type: "edit-history" }
+	| { type: "page-objects"; page: number }
+	| { type: "inspect-page"; page: number };
 
 export type Command =
 	| { type: "zoom"; zoom: number; x?: number; y?: number }
@@ -407,7 +417,11 @@ export type CoreEvent =
 	/** an edit changed a field's value (`name` is the field's full name; every widget of it shows `value`) */
 	| { type: "form-change"; name: string; value: string }
 	/** the page shows its edited fields: no bitmap from before the edit is drawn any more */
-	| { type: "form-painted"; page: number };
+	| { type: "form-painted"; page: number }
+	/** a content edit changed these pages (`structure`: pages were added, deleted, or moved; a `layout` event came first) */
+	| { type: "edited"; pages: number[]; structure: boolean; info?: DocumentInfo }
+	/** an edited page is drawn without pre-edit bitmaps; `ms` since the edit was requested */
+	| { type: "edit-painted"; page: number; ms: number };
 
 /** monotonic ms offset by this thread's timeOrigin; only subtract values taken on the same thread */
 export const epochNow = () => performance.timeOrigin + performance.now();
@@ -637,6 +651,14 @@ export class ViewerCore {
 	private settleTimer: ReturnType<typeof setTimeout> | null = null;
 
 	private texts = new Map<number, PageText>();
+	/** per-page content edit revision, part of text/annot/figure/thumb job keys so pre-edit results are dropped */
+	private rev = new Map<number, number>();
+	/** bumped when pages are added, deleted, or reordered so every page-keyed cache restarts */
+	private epoch = 0;
+	/** true once any content edit commits: blocks persistent TileCache creation on edited documents */
+	private hasEdits = false;
+	/** page -> timestamp when its content edit was requested, until drawn without pre-edit bitmaps */
+	private editPaint = new Map<number, number>();
 	/** page ranges currently being loaded for selection, pinned against text LRU eviction */
 	private pinnedTextRanges = new Set<{ gen: number; lo: number; hi: number }>();
 	/** page -> priority of its queued text job */
@@ -963,6 +985,7 @@ export class ViewerCore {
 			res.page < 0 ||
 			res.page >= this.pages.length ||
 			this.estimated[res.page] ||
+			this.hasEdits ||
 			this.dirt.edited(res.page) ||
 			!!res.baked !== (this.gl.kind === "canvas2d") ||
 			(res.bakeTag ?? "") !== this.bakeTag()
@@ -2059,7 +2082,11 @@ export class ViewerCore {
 			case "request":
 				this.answer(cmd.request, cmd.id).then(
 					(result) => this.emit({ type: "response", id: cmd.id, result }),
-					(err) => this.emit({ type: "response", id: cmd.id, result: { error: String(err) } }),
+					(err) => {
+						const opIndex = (err as { opIndex?: number } | null)?.opIndex;
+						const message = err instanceof Error ? err.message : String(err);
+						this.emit({ type: "response", id: cmd.id, result: { error: message, ...(opIndex !== undefined && { opIndex }) } });
+					},
 				);
 				return;
 			case "clear-selection":
@@ -2077,7 +2104,7 @@ export class ViewerCore {
 				void this.selectAll(cmd.scope ?? "auto");
 				return;
 			case "tile-cache": {
-				if (this.cache) return;
+				if (this.cache || this.hasEdits) return;
 				const cache = new TileCache(cmd.key, cmd.budgetMB * 1024 * 1024, this.opts.textureBudgetMB <= 128 ? 2 : 4);
 				this.cache = cache;
 				// tiles planned while it opened go to the cache now; bitmaps queued meanwhile get written
@@ -2172,11 +2199,11 @@ export class ViewerCore {
 	private figures = new Map<number, Promise<PageFigure[]>>();
 	private thumbs = new Map<string, { promise: Promise<{ buf: ArrayBuffer; w: number; h: number } | null>; waiters: number }>();
 
-	private trimSettledCache<T>(map: Map<number, Promise<T>>, prefix: string, limit: number) {
+	private trimSettledCache<T>(map: Map<number, Promise<T>>, keyOf: (page: number) => string, limit: number) {
 		if (map.size <= limit) return;
 		for (const page of map.keys()) {
 			if (map.size <= limit) return;
-			if (this.pool.has(`${prefix}:${page}`)) continue;
+			if (this.pool.has(keyOf(page))) continue;
 			map.delete(page);
 		}
 	}
@@ -2558,7 +2585,7 @@ export class ViewerCore {
 				const h = Math.max(1, Math.round(size.h * scale));
 				// Concurrent requests for one thumbnail share a job (the pool keeps one
 				// callback per key). Callers only read the pixels.
-				const key = `thumb:${req.page}:${w}`;
+				const key = `thumb:${req.page}:${w}:${this.rev.get(req.page) ?? 0}:${this.epoch}`;
 				let entry = this.thumbs.get(key);
 				if (!entry) {
 					const promise = new Promise<{ buf: ArrayBuffer; w: number; h: number } | null>((resolve) => {
@@ -2577,6 +2604,36 @@ export class ViewerCore {
 				// Concurrent callers share one raster job: clone the buffer so transferring one response does not detach another's.
 				return entry.waiters > 1 ? { buf: res.buf.slice(0), w: res.w, h: res.h } : res;
 			}
+			case "register-font":
+				return new Promise<void>((resolve, reject) => {
+					this.pool.registerFont(req.name, req.data, req.options, (res) => {
+						if (this.disposed) return;
+						if (res.t === "font-registered" && !res.error) resolve();
+						else reject(new Error(res.t === "font-registered" ? (res.error ?? "font registration failed") : res.t === "error" ? res.message : "font registration failed"));
+					});
+				});
+			case "edit":
+			case "undo":
+			case "redo":
+				return this.runEdit(req);
+			case "edit-history":
+				return new Promise<EditHistory>((resolve, reject) => {
+					this.pool.editHistory((res) =>
+						res.t === "edit-history" ? resolve(res.history) : reject(new Error(res.t === "error" ? res.message : "no edit history")),
+					);
+				});
+			case "page-objects":
+				return new Promise<PageObject[]>((resolve, reject) => {
+					this.pool.objects(req.page, (res) =>
+						res.t === "objects" ? resolve(res.objects) : reject(new Error(res.t === "error" ? res.message : "no objects")),
+					);
+				});
+			case "inspect-page":
+				return new Promise<PageSnapshot>((resolve, reject) => {
+					this.pool.inspect(req.page, (res) =>
+						res.t === "inspect" ? resolve(res.snapshot) : reject(new Error(res.t === "error" ? res.message : "no snapshot")),
+					);
+				});
 			case "save-document":
 				return new Uint8Array(await this.pool.save());
 			case "annotations": {
@@ -2586,15 +2643,16 @@ export class ViewerCore {
 					this.annotations.delete(req.page);
 					this.annotations.set(req.page, job);
 				} else {
+					const key = this.annotKey(req.page);
 					job = new Promise((resolve) => {
-						this.pool.request(`annots:${req.page}`, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => {
+						this.pool.request(key, 450 + req.page / 1e4, { t: "annots", page: req.page }, (res) => {
 							resolve(res.t === "annots" ? res.items : []);
-							this.trimSettledCache(this.annotations, "annots", 64);
+							this.trimSettledCache(this.annotations, (p) => this.annotKey(p), 64);
 						});
 						this.pool.pump();
 					});
 					this.annotations.set(req.page, job);
-					this.trimSettledCache(this.annotations, "annots", 64);
+					this.trimSettledCache(this.annotations, (p) => this.annotKey(p), 64);
 				}
 				return job;
 			}
@@ -2605,15 +2663,16 @@ export class ViewerCore {
 					this.figures.delete(req.page);
 					this.figures.set(req.page, job);
 				} else {
+					const key = this.figuresKey(req.page);
 					job = new Promise((resolve) => {
-						this.pool.request(`figures:${req.page}`, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => {
+						this.pool.request(key, 460 + req.page / 1e4, { t: "figures", page: req.page }, (res) => {
 							resolve(res.t === "figures" ? res.items : []);
-							this.trimSettledCache(this.figures, "figures", 64);
+							this.trimSettledCache(this.figures, (p) => this.figuresKey(p), 64);
 						});
 						this.pool.pump();
 					});
 					this.figures.set(req.page, job);
-					this.trimSettledCache(this.figures, "figures", 64);
+					this.trimSettledCache(this.figures, (p) => this.figuresKey(p), 64);
 				}
 				return job;
 			}
@@ -2938,7 +2997,9 @@ export class ViewerCore {
 	private requestImages(page: number, priority: number) {
 		if (!this.opts.dark || this.imagesLoaded.has(page) || this.imagesPending.has(page)) return;
 		this.imagesPending.add(page);
-		this.pool.request(`images:${page}`, priority, { t: "images", page }, (res) => {
+		const key = this.imagesKey(page);
+		this.pool.request(key, priority, { t: "images", page }, (res) => {
+			if (key !== this.imagesKey(page)) return;
 			this.imagesPending.delete(page);
 			if (res.t === "error") {
 				// Prevent infinite re-request loops if image extraction fails on this page.
@@ -2973,11 +3034,13 @@ export class ViewerCore {
 		this.textPending.set(page, priority);
 		if (queued !== undefined) {
 			// already requested: only raise its priority (a press is waiting on it)
-			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, () => {});
+			this.pool.request(this.textKey(page), priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, () => {});
 			this.pool.pump();
 			return;
 		}
-		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, (res) => {
+		const key = this.textKey(page);
+		this.pool.request(key, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, (res) => {
+			if (key !== this.textKey(page)) return;
 			this.textPending.delete(page);
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.
@@ -3039,8 +3102,145 @@ export class ViewerCore {
 		return !!(this.tiles.get(this.tileKey(page, s, 0, 0))?.tex || this.tiles.get(this.tileKey(page, s / PREVIEW_DIV, 0, 0))?.tex);
 	}
 
+	private textKey(page: number) {
+		return `text:${page}:${this.rev.get(page) ?? 0}:${this.epoch}`;
+	}
+
+	private imagesKey(page: number) {
+		return `images:${page}:${this.rev.get(page) ?? 0}:${this.epoch}`;
+	}
+
+	private annotKey(page: number) {
+		return `annots:${page}:${this.rev.get(page) ?? 0}:${this.epoch}`;
+	}
+
+	private figuresKey(page: number) {
+		return `figures:${page}:${this.rev.get(page) ?? 0}:${this.epoch}`;
+	}
+
+	// ---------------------------------------------------------------- content edits
+
+	private runEdit(req: Extract<Request, { type: "edit" | "undo" | "redo" }>): Promise<EditOutcome | null> {
+		const asked = performance.now();
+		return new Promise((resolve, reject) => {
+			const done = (res: EditedResult | { t: "error"; message: string }) => {
+				if (this.disposed) return;
+				if (res.t === "error") return reject(new Error(res.message));
+				if (res.error) {
+					const err = new Error(res.error) as Error & { opIndex?: number };
+					if (res.opIndex !== undefined) err.opIndex = res.opIndex;
+					return reject(err);
+				}
+				if (res.outcome && !res.outcome.dryRun) this.applyEdit(res, asked);
+				resolve(res.outcome ? { ...res.outcome, ms: res.ms } : null);
+			};
+			if (req.type === "edit") this.pool.edit({ t: "edit", ops: req.ops, ...(req.options && { options: req.options }) }, done as (res: EditedResult) => void);
+			else this.pool.edit({ t: req.type }, done as (res: EditedResult) => void);
+		});
+	}
+
+	private applyEdit(res: EditedResult, asked: number) {
+		const o = res.outcome!;
+		// Persistent tile cache holds pre-edit base tiles; dispose and block late initialization.
+		this.hasEdits = true;
+		this.cache?.dispose();
+		this.cache = null;
+		// Clear cached interactive form values so `set-form-field` / undo isn't overwritten by stale values.
+		this.fieldValues.clear();
+		if (o.structure) {
+			this.restructure(res.sizes);
+			this.emit({ type: "edited", pages: [], structure: true, ...(res.info && { info: res.info }) });
+			return;
+		}
+		if (o.resized) {
+			for (const [i, w, h] of res.sizes) this.pages[i] = { w, h };
+			for (const page of o.pages) for (const tile of [...(this.tilesByPage.get(page) ?? [])]) this.dropTile(tile);
+			this.relayout();
+			this.clampCamera();
+			this.emit({ type: "layout", pages: this.pages.map((p) => ({ ...p })), layout: this.layout.map((r) => ({ ...r })), complete: true });
+		}
+		for (const page of o.pages) {
+			const r = !o.resized ? (o.regions ? o.regions[page] : o.region) : null;
+			// Pad 2pt past the object bounds so anti-aliased glyph edges re-render cleanly.
+			this.dirt.bump(page, r ? [r[0] - 2, r[1] - 2, r[2] + 2, r[3] + 2] : null);
+			this.settling.add(page);
+			this.editPaint.set(page, asked);
+			this.rev.set(page, (this.rev.get(page) ?? 0) + 1);
+			this.texts.delete(page);
+			this.dropSearchText(page);
+			this.links.delete(page);
+			this.images.delete(page);
+			this.imagesLoaded.delete(page);
+			this.imagesPending.delete(page);
+			this.annotations.delete(page);
+			this.figures.delete(page);
+			this.widgets.delete(page);
+			this.textPending.delete(page);
+			if (this.selRange && this.selRange[0].page <= page && this.selRange[1].page >= page) this.clearSelection();
+			this.requestText(page, 300);
+		}
+		this.emit({ type: "edited", pages: o.pages, structure: false, ...(res.info && { info: res.info }) });
+		this.requestFrame();
+	}
+
+	/** Pages were added, removed, or reordered: restart every page-keyed cache from the workers' new sizes. */
+	private restructure(sizes: SizeEntry[]) {
+		this.epoch++;
+		this.eagerKey = null;
+		this.pool.resetPages();
+		for (const tile of [...this.tiles.values()]) this.dropTile(tile);
+		for (const set of this.tilesByPage.values()) for (const tile of set) if (tile.tex) this.gl.free(tile.tex, tile.w, tile.h);
+		this.tilesByPage.clear();
+		for (const { pixels } of this.arrived) this.release(pixels, true);
+		this.arrived = [];
+		this.texts.clear();
+		this.searchTexts.clear();
+		this.searchTextBytes = 0;
+		this.textPending.clear();
+		// Wake any pending text/size waiters so callers never hang across structural page changes.
+		const pendingTexts = [...this.textWaiters.entries()];
+		this.textWaiters.clear();
+		const pendingSizes = [...this.sizeWaiters.values()];
+		this.sizeWaiters.clear();
+		this.links.clear();
+		this.images.clear();
+		this.imagesLoaded.clear();
+		this.imagesPending.clear();
+		this.annotations.clear();
+		this.figures.clear();
+		this.outline = null;
+		this.rev.clear();
+		this.thumbs.clear();
+		this.widgets.clear();
+		this.fieldValues.clear();
+		this.settling.clear();
+		this.editPaint.clear();
+		this.dirt = new FormDirt();
+		this.cache?.dispose();
+		this.cache = null;
+		if (this.selRange) this.clearSelection();
+		this.pages = sizes.map(([, w, h]) => ({ w, h }));
+		this.estimated = this.pages.map(() => false);
+		this.unknown = 0;
+		for (const list of pendingSizes) for (const fn of list) fn();
+		for (const [page, list] of pendingTexts) {
+			if (page >= 0 && page < this.pages.length) {
+				this.textWaiters.set(page, list);
+				this.requestText(page, 500 + page);
+			} else {
+				this.storeText(page, new PageText(new Uint32Array(0), new Float32Array(0)));
+				for (const fn of list) fn();
+				this.texts.delete(page);
+			}
+		}
+		this.relayout();
+		this.clampCamera();
+		this.emit({ type: "layout", pages: this.pages.map((p) => ({ ...p })), layout: this.layout.map((r) => ({ ...r })), complete: true });
+		this.requestFrame();
+	}
+
 	private tileKey(page: number, scale: number, x: number, y: number) {
-		const key = `${page}:${scale}:${x}:${y}${this.bakeTag()}`;
+		const key = `${page}:${scale}:${x}:${y}${this.bakeTag()}${this.epoch ? `^${this.epoch}` : ""}`;
 		if (!this.dirt.edited(page)) return key;
 		const box: Box | null = scale <= this.baseScale(page) ? null : [x / scale, y / scale, (x + TILE) / scale, (y + TILE) / scale];
 		const v = this.dirt.version(page, box);
@@ -3661,6 +3861,11 @@ export class ViewerCore {
 			if (this.settling.has(p) && stale.size === 0) {
 				this.settling.delete(p);
 				this.emit({ type: "form-painted", page: p });
+				const asked = this.editPaint.get(p);
+				if (asked !== undefined) {
+					this.editPaint.delete(p);
+					this.emit({ type: "edit-painted", page: p, ms: performance.now() - asked });
+				}
 			}
 			// Coarse first, the target scale last so it ends up on top; a pre-edit tile under its replacement.
 			ready.sort((a, b) => (a.scale === target ? 1 : 0) - (b.scale === target ? 1 : 0) || a.scale - b.scale || (stale.has(a) ? 0 : 1) - (stale.has(b) ? 0 : 1));

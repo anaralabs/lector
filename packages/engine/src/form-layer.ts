@@ -55,6 +55,38 @@ export class FormLayer {
 		for (const ws of this.widgets.values()) for (const w of ws) if (w.name === name) w.value = value;
 	}
 
+	/** Drop cached widgets on edited pages so fresh widgets re-populate on next text extract. */
+	invalidate(pages: number[]) {
+		const set = new Set(pages);
+		for (const p of pages) this.widgets.delete(p);
+		if (this.editor && set.has(this.editor.page)) {
+			this.editor.done = true;
+			this.editor.el.remove();
+			this.editor = null;
+		}
+		for (const [id, g] of this.ghosts) {
+			if (!set.has(g.page)) continue;
+			clearTimeout(g.timer);
+			g.el.remove();
+			this.ghosts.delete(id);
+		}
+	}
+
+	/** Drop every cached widget (structural page insert/delete/move). */
+	invalidateAll() {
+		this.widgets.clear();
+		if (this.editor) {
+			this.editor.done = true;
+			this.editor.el.remove();
+			this.editor = null;
+		}
+		for (const g of this.ghosts.values()) {
+			clearTimeout(g.timer);
+			g.el.remove();
+		}
+		this.ghosts.clear();
+	}
+
 	/** The interactive widget under a viewport point (css px), if any. */
 	hit(sx: number, sy: number): FormHit | null {
 		if (!this.widgets.size) return null;

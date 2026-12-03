@@ -2,6 +2,7 @@
 // Coordinates sent to workers are in PDF points with a top-left origin.
 
 import type { PdfAnnotation } from "./annotations";
+import type { EditHistory, EditOp, EditOptions, EditOutcome, PageObject, PageSnapshot, RegisterFontOptions } from "./edit-types";
 import type { PageFigure } from "./figures";
 import type { FormOp, FormWidget } from "./forms";
 import type { TrapKind } from "./wasm-trap";
@@ -118,8 +119,17 @@ export type ToRaster =
 	| { t: "trim" }
 	/** a form edit, sent to every worker in the same order; only `report` workers answer */
 	| { t: "form"; seq: number; op: FormOp; report: boolean }
-	/** the document bytes with their form edits */
-	| { t: "save"; id: number };
+	/** the document bytes with their form and content edits */
+	| { t: "save"; id: number }
+	/** register a custom TrueType/OpenType font across every worker for Unicode text editing */
+	| { t: "register-font"; id: number; name: string; data: Uint8Array; options?: RegisterFontOptions; report: boolean }
+	/** apply an atomic edit transaction (one or more ops) across every worker in identical order */
+	| { t: "edit"; id: number; page: -1; ops: EditOp[]; options?: EditOptions; report: boolean }
+	| { t: "undo"; id: number; page: -1; report: boolean }
+	| { t: "redo"; id: number; page: -1; report: boolean }
+	| { t: "edit-history"; id: number; page: -1 }
+	| { t: "objects"; id: number; page: number }
+	| { t: "inspect"; id: number; page: number };
 
 /** Document metadata (Info dictionary), like pdf.js `getMetadata().info` and lector's `onDocumentLoad`. */
 export interface DocumentInfo {
@@ -243,4 +253,23 @@ export type FromRaster =
 	| { t: "cancelled"; id: number; heap: number; wasmBytes?: number; cacheBytes?: number }
 	/** fields whose value a form edit changed; `reset`: a button that may have changed any field */
 	| { t: "form"; seq: number; changed: { name: string; value: string }[]; reset: boolean }
-	| { t: "saved"; id: number; buf?: ArrayBuffer; error?: string };
+	| { t: "saved"; id: number; buf?: ArrayBuffer; error?: string }
+	| { t: "font-registered"; id: number; error?: string; heap: number; wasmBytes?: number; cacheBytes?: number }
+	/** outcome null: nothing to undo/redo; sizes: every page after a structural or size change */
+	| {
+			t: "edited";
+			id: number;
+			outcome: EditOutcome | null;
+			error?: string;
+			opIndex?: number;
+			pageCount: number;
+			sizes: SizeEntry[];
+			info?: DocumentInfo;
+			ms: number;
+			heap: number;
+			wasmBytes?: number;
+			cacheBytes?: number;
+	  }
+	| { t: "edit-history"; id: number; history: EditHistory }
+	| { t: "objects"; id: number; page: number; objects: PageObject[]; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| { t: "inspect"; id: number; snapshot: PageSnapshot; heap: number; wasmBytes?: number; cacheBytes?: number };

@@ -4,6 +4,7 @@
 // worker expected to finish it soonest: a worker that already has the page
 // loaded skips the parse and image decode, which dominate scanned pages.
 
+import type { EditOp, EditOptions, RegisterFontOptions } from "./edit-types";
 import type { FormOp } from "./forms";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, FromRaster, LoadFailureDetail, OpenTiming, SizeEntry, ToRaster } from "./protocol";
 
@@ -33,6 +34,18 @@ export type TextResult = Extract<FromRaster, { t: "text" }>;
 export type ImagesResult = Extract<FromRaster, { t: "images" }>;
 export type SizesResult = Extract<FromRaster, { t: "sizes" }>;
 export type FormResult = Omit<Extract<FromRaster, { t: "form" }>, "t" | "seq">;
+export type EditedResult = Extract<FromRaster, { t: "edited" }>;
+export type FontRegisteredResult = Extract<FromRaster, { t: "font-registered" }>;
+export type ObjectsResult = Extract<FromRaster, { t: "objects" }>;
+export type InspectResult = Extract<FromRaster, { t: "inspect" }>;
+export type EditHistoryResult = Extract<FromRaster, { t: "edit-history" }>;
+
+type MutationEntry =
+	| { id: number; t: "form"; op: FormOp }
+	| { id: number; t: "register-font"; name: string; data: Uint8Array; options?: RegisterFontOptions }
+	| { id: number; t: "edit"; ops: EditOp[]; options?: EditOptions }
+	| { id: number; t: "undo" }
+	| { id: number; t: "redo" };
 
 type JobMsg = Extract<ToRaster, { t: "tile" } | { t: "text" } | { t: "images" } | { t: "outline" } | { t: "annots" } | { t: "figures" }>;
 type ErrorResult = Extract<FromRaster, { t: "error" }>;
@@ -71,8 +84,10 @@ interface Lane {
 	heap: number;
 	wasmBytes: number;
 	cacheBytes: number;
-	/** form edits made before this worker opened the document, replayed once it has */
+	/** form/edit messages queued before this worker opened the document, replayed once it has */
 	backlog: ToRaster[];
+	/** ids of `this.mutations` already present in `backlog` (prevents recycle count drift on dryRun/failed ops) */
+	backlogMutationIds: Set<number>;
 	/** no longer used (its worker could not start or keep running PDFium) */
 	retired: boolean;
 	/** fresh workers started in this slot after its PDFium could not restart itself */
@@ -96,6 +111,7 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	wasmBytes: 0,
 	cacheBytes: 0,
 	backlog: [],
+	backlogMutationIds: new Set(),
 	retired: false,
 	restarts: from?.restarts ?? 0,
 	lowMemory: from?.lowMemory ?? false,
@@ -199,8 +215,8 @@ export class RasterPool {
 	private reduced = new Set<number>();
 	/** pages whose render expanded a worker's WASM heap significantly: keep zoomed tiles affine to the worker that already holds them */
 	private heavyPages = new Set<number>();
-	/** every form edit, replayed into fresh workers */
-	private formOps: FormOp[] = [];
+	/** unified form, font, and content edit log replayed into fresh/recycled workers in exact causal order */
+	private mutations: MutationEntry[] = [];
 	private didOpen = false;
 	private gaveUp = false;
 	now: () => number = () => performance.now();
@@ -214,6 +230,21 @@ export class RasterPool {
 		lane.port.onmessage = (ev: MessageEvent<FromRaster>) => this.receive(lane, index, ev.data);
 	}
 
+	private replayMessage(m: MutationEntry, report = false): ToRaster {
+		switch (m.t) {
+			case "form":
+				return { t: "form", seq: 0, op: m.op, report: false };
+			case "register-font":
+				return { t: "register-font", id: report ? m.id : 0, name: m.name, data: m.data, ...(m.options && { options: m.options }), report };
+			case "edit":
+				return { t: "edit", id: report ? m.id : 0, page: -1, ops: m.ops, ...(m.options && { options: m.options }), report };
+			case "undo":
+				return { t: "undo", id: report ? m.id : 0, page: -1, report };
+			case "redo":
+				return { t: "redo", id: report ? m.id : 0, page: -1, report };
+		}
+	}
+
 	/** The fresh worker for slot `index` that `onRestart` asked for. */
 	replace(index: number, port: MessagePort) {
 		const old = this.lanes[index];
@@ -223,19 +254,28 @@ export class RasterPool {
 		}
 		const lane = newLane(port, old);
 		if (old.recycling) {
-			// Voluntary memory recycle: detach() cleared old.backlog, so every form/save queued since then
-			// sits in old.backlog in arrival order. Prepend only the earlier formOps that preceded detach().
-			const queuedForms = old.backlog.filter((m) => m.t === "form").length;
-			const baseOps = this.formOps.slice(0, Math.max(0, this.formOps.length - queuedForms));
-			lane.backlog = [
-				...baseOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false })),
-				...old.backlog,
-			];
+			// Voluntary memory recycle: detach() cleared old.backlog/backlogMutationIds, so any committed
+			// mutation queued since then is recorded in old.backlogMutationIds. Prepend only earlier mutations.
+			const baseMutations = this.mutations.filter((m) => !old.backlogMutationIds.has(m.id));
+			lane.backlog = [...baseMutations.map((m) => this.replayMessage(m)), ...old.backlog];
+			for (const m of baseMutations) lane.backlogMutationIds.add(m.id);
+			for (const id of old.backlogMutationIds) lane.backlogMutationIds.add(id);
 			for (const w of this.formWaiters.values()) if (w.lane === old) w.lane = lane;
 			for (const w of this.saveWaiters.values()) if (w.lane === old) w.lane = lane;
+			for (const w of this.replyWaiters.values()) if (w.lane === old) w.lane = lane;
 		} else {
+			// Crash restart: migrate in-flight broadcast mutation waiters to the replacement lane so
+			// committed edits replayed onto all workers still report back instead of rejecting prematurely.
+			const migrated = new Set<number>();
+			for (const w of this.replyWaiters.values()) {
+				if (w.lane === old && w.mutationId !== undefined) {
+					w.lane = lane;
+					migrated.add(w.mutationId);
+				}
+			}
 			this.dropWaiters(old);
-			lane.backlog = this.formOps.map((op): ToRaster => ({ t: "form", seq: 0, op, report: false }));
+			lane.backlog = this.mutations.map((m) => this.replayMessage(m, migrated.has(m.id)));
+			for (const m of this.mutations) lane.backlogMutationIds.add(m.id);
 		}
 		this.lanes[index] = lane;
 		this.listen(lane, index);
@@ -349,6 +389,27 @@ export class RasterPool {
 	private formSeq = 0;
 	private formWaiters = new Map<number, { lane: Lane; resolve: (res: FormResult) => void }>();
 	private saveWaiters = new Map<number, { lane: Lane; settle: (res: Extract<FromRaster, { t: "saved" }>) => void }>();
+	private replyWaiters = new Map<number, { lane: Lane; mutationId?: number; settle: (res: FromRaster) => void }>();
+
+	private pickReporter(): Lane | undefined {
+		return this.lanes.find((l) => l.ready && !l.retired) ?? this.lanes[this.primary()];
+	}
+
+	private dropMutation(id: number) {
+		const idx = this.mutations.findIndex((m) => m.id === id);
+		if (idx >= 0) this.mutations.splice(idx, 1);
+	}
+
+	/** Cancels in-flight tile renders on pages touched by an incoming edit so edits never stall behind obsolete renders. */
+	private cancelTouchedTiles(pages: ReadonlySet<number> | "all") {
+		for (const lane of this.lanes) {
+			if (!lane.ready || lane.retired || !lane.busy || lane.cancelling) continue;
+			if (lane.busy.msg.t !== "tile") continue;
+			if (pages !== "all" && !pages.has(lane.busy.page)) continue;
+			lane.cancelling = true;
+			lane.port.postMessage({ t: "cancel", id: lane.busy.msg.id } satisfies ToRaster);
+		}
+	}
 
 	/**
 	 * Applies a form edit in every worker, in order with their jobs: a job sent
@@ -356,23 +417,146 @@ export class RasterPool {
 	 */
 	form(op: FormOp): Promise<FormResult> {
 		const seq = ++this.formSeq;
-		this.formOps.push(op);
-		const reporter = this.lanes.find((l) => l.ready && !l.retired) ?? this.lanes[this.primary()];
+		const id = this.nextId++;
+		this.mutations.push({ id, t: "form", op });
+		const reporter = this.pickReporter();
 		if (!reporter) return Promise.resolve({ changed: [], reset: false });
 		const done = new Promise<FormResult>((resolve) => this.formWaiters.set(seq, { lane: reporter, resolve }));
 		this.lanes.forEach((lane) => {
 			if (lane.retired) return;
 			const msg: ToRaster = { t: "form", seq, op, report: lane === reporter };
 			if (lane.ready) lane.port.postMessage(msg);
-			else lane.backlog.push(msg);
+			else {
+				lane.backlog.push(msg);
+				lane.backlogMutationIds.add(id);
+			}
 		});
 		return done;
 	}
 
-	/** The document bytes with every form edit, from the first worker. */
+	/** Registers a custom TrueType/OpenType font across every worker for Unicode text editing. */
+	registerFont(name: string, data: Uint8Array, options: RegisterFontOptions | undefined, onDone: (res: FromRaster) => void) {
+		const id = this.nextId++;
+		const reporter = this.pickReporter();
+		if (!reporter) {
+			queueMicrotask(() => onDone({ t: "font-registered", id, error: "no raster worker", heap: 0 }));
+			return;
+		}
+		const copy = data.slice();
+		this.mutations.push({ id, t: "register-font", name, data: copy, ...(options && { options }) });
+		this.replyWaiters.set(id, { lane: reporter, mutationId: id, settle: onDone });
+		for (const lane of this.lanes) {
+			if (lane.retired) continue;
+			const msg: ToRaster = { t: "register-font", id, name, data: copy, ...(options && { options }), report: lane === reporter };
+			if (lane.ready) lane.port.postMessage(msg);
+			else {
+				lane.backlog.push(msg);
+				lane.backlogMutationIds.add(id);
+			}
+		}
+	}
+
+	/**
+	 * Applies an atomic edit transaction (or undo/redo) across every worker in identical order.
+	 * `dryRun: true` runs only on the reporter worker and leaves the mutation log untouched.
+	 */
+	edit(
+		msg:
+			| { t: "edit"; ops: EditOp[]; options?: EditOptions }
+			| { t: "undo" }
+			| { t: "redo" },
+		onDone: (res: EditedResult) => void,
+	) {
+		const id = this.nextId++;
+		const reporter = this.pickReporter();
+		if (!reporter) {
+			queueMicrotask(() => onDone({ t: "edited", id, outcome: null, error: "no raster worker", pageCount: 0, sizes: [], ms: 0, heap: 0 }));
+			return;
+		}
+		if (msg.t === "edit" && msg.options?.dryRun) {
+			this.replyWaiters.set(id, { lane: reporter, settle: onDone as (res: FromRaster) => void });
+			const full: ToRaster = { t: "edit", id, page: -1, ops: msg.ops, options: msg.options, report: true };
+			if (reporter.ready) reporter.port.postMessage(full);
+			else reporter.backlog.push(full);
+			return;
+		}
+		// Cancel in-flight tiles on touched pages so edits execute immediately without waiting behind slow renders.
+		if (msg.t === "edit") {
+			let structural = false;
+			const touched = new Set<number>();
+			for (const op of msg.ops) {
+				if (op.kind === "delete-page" || op.kind === "insert-page" || op.kind === "move-pages") structural = true;
+				else if ("page" in op) touched.add(op.page);
+			}
+			if (structural) this.cancelTouchedTiles("all");
+			else if (touched.size > 0) this.cancelTouchedTiles(touched);
+			this.mutations.push({ id, t: "edit", ops: msg.ops, ...(msg.options && { options: msg.options }) });
+		} else {
+			this.cancelTouchedTiles("all");
+			this.mutations.push({ id, t: msg.t });
+		}
+		this.replyWaiters.set(id, { lane: reporter, mutationId: id, settle: onDone as (res: FromRaster) => void });
+		for (const lane of this.lanes) {
+			if (lane.retired) continue;
+			const report = lane === reporter;
+			const full: ToRaster =
+				msg.t === "edit"
+					? { t: "edit", id, page: -1, ops: msg.ops, ...(msg.options && { options: msg.options }), report }
+					: { t: msg.t, id, page: -1, report };
+			if (lane.ready) lane.port.postMessage(full);
+			else {
+				lane.backlog.push(full);
+				lane.backlogMutationIds.add(id);
+			}
+		}
+	}
+
+	/** Clears page-keyed failure, cost, and LRU caches after structural page insert/delete/move. */
+	resetPages() {
+		this.failedPages.clear();
+		this.failedText.clear();
+		this.reduced.clear();
+		this.heavyPages.clear();
+		this.tries.clear();
+		this.costs.clear();
+		for (const lane of this.lanes) lane.pages = [];
+	}
+
+	/** Reads a page's top-level objects from the primary worker (ordered after prior edits). */
+	objects(page: number, onDone: (res: FromRaster) => void) {
+		this.sendQuery({ t: "objects", page }, onDone);
+	}
+
+	/** Reads a full semantic `PageSnapshot` (lines, objects, annotations, widgets) from the primary worker. */
+	inspect(page: number, onDone: (res: FromRaster) => void) {
+		this.sendQuery({ t: "inspect", page }, onDone);
+	}
+
+	/** Reads the current edit history from the primary worker. */
+	editHistory(onDone: (res: FromRaster) => void) {
+		this.sendQuery({ t: "edit-history", page: -1 }, onDone);
+	}
+
+	private sendQuery(
+		msg: { t: "objects"; page: number } | { t: "inspect"; page: number } | { t: "edit-history"; page: -1 },
+		onDone: (res: FromRaster) => void,
+	) {
+		const id = this.nextId++;
+		const reporter = this.pickReporter();
+		if (!reporter) {
+			queueMicrotask(() => onDone({ t: "error", id, message: "no raster worker", code: "worker", phase: "request" }));
+			return;
+		}
+		this.replyWaiters.set(id, { lane: reporter, settle: onDone });
+		const full = { ...msg, id } as ToRaster;
+		if (reporter.ready) reporter.port.postMessage(full);
+		else reporter.backlog.push(full);
+	}
+
+	/** The document bytes with every form and content edit, from the primary worker. */
 	save(): Promise<ArrayBuffer> {
 		const id = this.nextId++;
-		const lane = this.lanes.find((l) => l.ready && !l.retired) ?? this.lanes[this.primary()];
+		const lane = this.pickReporter();
 		if (!lane) return Promise.reject(new Error("no raster worker"));
 		const msg: ToRaster = { t: "save", id };
 		return new Promise((resolve, reject) => {
@@ -407,6 +591,7 @@ export class RasterPool {
 		const hasActiveWaiters = (lane: Lane) => {
 			for (const w of this.formWaiters.values()) if (w.lane === lane) return true;
 			for (const w of this.saveWaiters.values()) if (w.lane === lane) return true;
+			for (const w of this.replyWaiters.values()) if (w.lane === lane) return true;
 			return false;
 		};
 		let target = -1;
@@ -613,16 +798,17 @@ export class RasterPool {
 	}
 
 	/** Stops listening to a worker that is being replaced or retired; what it was asked to report settles empty. */
-	private detach(lane: Lane) {
+	private detach(lane: Lane, keepBroadcastWaiters = false) {
 		lane.port.onmessage = null;
 		lane.port.close();
 		lane.ready = false;
 		lane.pages = [];
 		lane.backlog = [];
+		lane.backlogMutationIds.clear();
 		lane.heap = 0;
 		lane.wasmBytes = 0;
 		lane.cacheBytes = 0;
-		this.dropWaiters(lane);
+		this.dropWaiters(lane, keepBroadcastWaiters);
 	}
 
 	private dropEager(lane: Lane) {
@@ -632,7 +818,7 @@ export class RasterPool {
 		this.onEagerTile({ t: "eager-tile", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, baked: eager.baked, bakeTag: eager.bakeTag, failed: true, ms: 0, heap: 0 });
 	}
 
-	private dropWaiters(lane: Lane) {
+	private dropWaiters(lane: Lane, keepBroadcastWaiters = false) {
 		this.dropEager(lane);
 		for (const [seq, w] of this.formWaiters)
 			if (w.lane === lane) {
@@ -644,6 +830,12 @@ export class RasterPool {
 				this.saveWaiters.delete(id);
 				w.settle({ t: "saved", id, error: "the raster worker restarted" });
 			}
+		for (const [id, w] of this.replyWaiters)
+			if (w.lane === lane) {
+				if (keepBroadcastWaiters && w.mutationId !== undefined) continue;
+				this.replyWaiters.delete(id);
+				w.settle({ t: "error", id, message: "the raster worker restarted", code: "worker", phase: "request" });
+			}
 	}
 
 	private restart(index: number, lowMemory: boolean) {
@@ -652,7 +844,7 @@ export class RasterPool {
 			this.retire(index);
 			return;
 		}
-		this.detach(lane);
+		this.detach(lane, true);
 		lane.restarts++;
 		lane.lowMemory ||= lowMemory;
 		this.onRestart(index, lane.lowMemory);
@@ -795,6 +987,30 @@ export class RasterPool {
 			this.saveWaiters.delete(msg.id);
 			return;
 		}
+		if (
+			msg.t === "edited" ||
+			msg.t === "font-registered" ||
+			msg.t === "objects" ||
+			msg.t === "inspect" ||
+			msg.t === "edit-history" ||
+			(msg.t === "error" && msg.id !== undefined && this.replyWaiters.get(msg.id)?.lane === lane && !(msg.code === "wasm-trap" && !msg.recovered))
+		) {
+			if ("heap" in msg) {
+				lane.heap = msg.heap;
+				if ("wasmBytes" in msg && msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+				if ("cacheBytes" in msg && msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+			}
+			const waiter = this.replyWaiters.get(msg.id!);
+			if (!waiter || waiter.lane !== lane) return;
+			this.replyWaiters.delete(msg.id!);
+			if (waiter.mutationId !== undefined) {
+				if ((msg.t === "edited" && (msg.error || !msg.outcome)) || (msg.t === "font-registered" && msg.error) || msg.t === "error") {
+					this.dropMutation(waiter.mutationId);
+				}
+			}
+			waiter.settle(msg);
+			return;
+		}
 		if (msg.t === "opened") {
 			lane.ready = true;
 			lane.opened = msg;
@@ -802,6 +1018,7 @@ export class RasterPool {
 			if (msg.heap !== undefined) lane.heap = msg.heap;
 			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+			lane.backlogMutationIds.clear();
 			for (const m of lane.backlog.splice(0)) lane.port.postMessage(m);
 			this.announce();
 			this.pump();
