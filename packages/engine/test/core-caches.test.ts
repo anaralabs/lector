@@ -1131,9 +1131,11 @@ test("offscreen search skips links/widgets (meta: false), visible visit loads me
 		assert.equal(seenTextReqs.length, pageCount);
 		assert.ok(seenTextReqs.every((r) => r.meta === false && r.ephemeral === true), "offscreen search must pass meta: false and ephemeral: true");
 		const internal = core as unknown as {
+			opts: { dark: boolean };
 			texts: Map<number, unknown>;
 			links: Map<number, unknown[]>;
 			metaLoaded: Set<number>;
+			imagesLoaded: Set<number>;
 			requestText(page: number, priority: number): void;
 		};
 		assert.equal(internal.links.size, 0, "offscreen search must not populate core.links");
@@ -1218,6 +1220,24 @@ test("offscreen search skips links/widgets (meta: false), visible visit loads me
 		assert.equal(internal.texts.get(2), cachedPage2, "failed visible meta reload preserves existing PageText");
 		internal.requestText(2, 5);
 		assert.equal(ports.reduce((s, p) => s + p.sent.length, 0), 0, "subsequent visible frame must not re-request failed page 2");
+
+		// 5. In dark mode, a visible meta reload for a page already cached by search sends images: false
+		// so requestImages(page) does not decode scan bitmaps a second time; uncached pages still bundle images: true.
+		internal.opts.dark = true;
+		assert.equal(internal.texts.has(4), true, "page 4 is cached from warm search");
+		assert.equal(internal.metaLoaded.has(4), false);
+		assert.equal(internal.imagesLoaded.has(4), false);
+		assert.equal(internal.texts.has(5), false, "page 5 is not in texts");
+		internal.requestText(4, 20);
+		internal.requestText(5, 20);
+		const sentDark = ports.flatMap((p) => p.sent.filter((m) => m.t === "text"));
+		const req4 = sentDark.find((m) => m.page === 4);
+		const req5 = sentDark.find((m) => m.page === 5);
+		assert.ok(req4, "visible dark-mode meta reload dispatched for cached page 4");
+		assert.equal(req4.images, false, "meta-only reload on searched page must send images: false to avoid duplicate decode");
+		assert.notEqual(req4.meta, false, "meta-only reload must still request links/widgets");
+		assert.ok(req5, "visible dark-mode initial text load dispatched for uncached page 5");
+		assert.equal(req5.images, true, "uncached page still bundles images: true with initial dark-mode text load");
 	} finally {
 		core.dispose();
 	}

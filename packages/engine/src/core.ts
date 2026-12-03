@@ -3014,7 +3014,7 @@ export class ViewerCore {
 			this.texts.set(page, hit);
 			if (!wantMeta) return;
 		}
-		const wantImages = this.opts.dark && priority < 100 && !this.imagesLoaded.has(page);
+		const wantImages = this.opts.dark && priority < 100 && !this.imagesLoaded.has(page) && !this.texts.has(page);
 		const ephemeral = priority >= 100;
 		const queued = this.textPending.get(page);
 		if (queued !== undefined && queued <= priority) return;
