@@ -365,3 +365,130 @@ test("lines: a sideways line that starts with a ligature stays one line", () => 
 		[["final", "ttb"]],
 	);
 });
+
+test("lines: wide horizontal gutters split LTR columns/cells without bridging selection rects or I-beam hit area", () => {
+	const left = "Left column";
+	const right = "Right column";
+	const full = `${left} ${right}`;
+	const codes = Uint32Array.from([...full], (c) => c.codePointAt(0)!);
+	const boxes = new Float32Array(codes.length * 4);
+	// Left segment at x=50..116 (h=10), generated space (zero box), right segment at x=220..292 (gap=104pt > 3*10pt).
+	[...left].forEach((ch, i) => {
+		if (ch !== " ") boxes.set([50 + i * 6, 100, 56 + i * 6, 110], i * 4);
+	});
+	[...right].forEach((ch, i) => {
+		const idx = left.length + 1 + i;
+		if (ch !== " ") boxes.set([220 + i * 6, 100, 226 + i * 6, 110], idx * 4);
+	});
+	const t = new PageText(codes, boxes);
+	assert.equal(t.lines.length, 2, "wide horizontal gutter splits into two separate lines");
+	assert.deepEqual(
+		t.lines.map((l) => t.text(l.start, l.end).trim()),
+		[left, right],
+	);
+	const rects = t.rects(0, codes.length);
+	assert.equal(rects.length, 2, "selection rects stay disjoint across the blank gutter");
+	assert.ok(rects[0]!.x + rects[0]!.w <= 116.5 && rects[1]!.x >= 219.5);
+	assert.equal(t.isOverText(168, 105), false, "blank gutter is not reported as over text");
+	assert.equal(t.isOverText(80, 105), true);
+	assert.equal(t.isOverText(250, 105), true);
+	assert.equal(t.layerLines().length, 2, "text layer emits two separate spans");
+});
+
+test("lines: moderate justified spaces, tiny punctuation, and embedded RTL runs stay on one LTR line", () => {
+	// 1. Justified gap of 24pt on 10pt text (2.4x <= 3x) stays one line.
+	const just = "wide space";
+	const jCodes = Uint32Array.from([...just], (c) => c.codePointAt(0)!);
+	const jBoxes = new Float32Array(jCodes.length * 4);
+	[...just].forEach((ch, i) => {
+		if (ch === " ") return;
+		const x = i < 4 ? 50 + i * 6 : 98 + (i - 5) * 6; // 98 - 74 = 24pt
+		jBoxes.set([x, 100, x + 6, 110], i * 4);
+	});
+	assert.equal(new PageText(jCodes, jBoxes).lines.length, 1);
+
+	// 2. Spaced leader dots (h=2pt, gap=10pt <= 3 * max(6, 2)) stay one line.
+	const dots = "...";
+	const dCodes = Uint32Array.from([...dots], (c) => c.codePointAt(0)!);
+	const dBoxes = Float32Array.from([50, 108, 52, 110, 62, 108, 64, 110, 74, 108, 76, 110]);
+	assert.equal(new PageText(dCodes, dBoxes).lines.length, 1);
+
+	// 3. Embedded RTL word inside an LTR line whose first logical glyph sits > 3*h to the right stays one line.
+	const bidi = "Hi שלוםעולם ok";
+	const bCodes = Uint32Array.from([...bidi], (c) => c.codePointAt(0)!);
+	const bBoxes = new Float32Array(bCodes.length * 4);
+	// "Hi" at x=50..62, Hebrew word spans x=70..118 (logical index 3 starts at x=112, gap=50pt > 30pt), "ok" at x=124..136.
+	bBoxes.set([50, 100, 56, 110], 0);
+	bBoxes.set([56, 100, 62, 110], 4);
+	for (let k = 0; k < 8; k++) {
+		const x = 112 - k * 6;
+		bBoxes.set([x, 100, x + 6, 110], (3 + k) * 4);
+	}
+	bBoxes.set([124, 100, 130, 110], 12 * 4);
+	bBoxes.set([130, 100, 136, 110], 13 * 4);
+	assert.equal(new PageText(bCodes, bBoxes).lines.length, 1);
+});
+
+test("lines: adversarial micro-fuzz of 30k scattered glyphs across wide gaps finishes under 50ms", () => {
+	const n = 30_000;
+	const codes = new Uint32Array(n);
+	const boxes = new Float32Array(n * 4);
+	for (let i = 0; i < n; i++) {
+		codes[i] = 0x61 + (i % 26);
+		const col = i % 3;
+		const row = Math.floor(i / 3);
+		const x = 40 + col * 180;
+		const y = 40 + (row % 80) * 12;
+		boxes.set([x, y, x + 6, y + 10], i * 4);
+	}
+	// Warm up JIT on a small slice first, then measure CPU time.
+	new PageText(codes.subarray(0, 100), boxes.subarray(0, 400));
+	const cpu0 = process.cpuUsage();
+	const t = new PageText(codes, boxes);
+	const cpu = process.cpuUsage(cpu0);
+	const cpuMs = (cpu.user + cpu.system) / 1000;
+	assert.equal(t.lines.length, n);
+	assert.ok(cpuMs < 50, `buildLines took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
+});
+
+test("rects: row-by-row wide-gutter table cells meet halfway per column without gaps or overlap stripes", () => {
+	// Three rows drawn row-by-row with a wide column gutter: [A1, A2, B1, B2, C1, C2].
+	// Row 1 spans y=100..112, Row 2 spans y=110..122 (2pt overlap), Row 3 spans y=124..136 (2pt gap).
+	const rows: [string, string, number, number][] = [
+		["Alpha", "10.2", 100, 112],
+		["Beta!", "20.4", 110, 122],
+		["Gamma", "30.6", 124, 136],
+	];
+	const codes: number[] = [];
+	const boxes: number[] = [];
+	for (const [r, [c1, c2, y0, y1]] of rows.entries()) {
+		if (r > 0) {
+			codes.push(13, 10);
+			boxes.push(0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		for (let i = 0; i < c1.length; i++) {
+			codes.push(c1.codePointAt(i)!);
+			boxes.push(50 + i * 6, y0, 56 + i * 6, y1);
+		}
+		codes.push(32);
+		boxes.push(0, 0, 0, 0);
+		for (let i = 0; i < c2.length; i++) {
+			codes.push(c2.codePointAt(i)!);
+			boxes.push(220 + i * 6, y0, 226 + i * 6, y1);
+		}
+	}
+	const t = new PageText(Uint32Array.from(codes), Float32Array.from(boxes));
+	assert.equal(t.lines.length, 6, "3 rows x 2 wide-gutter columns split into 6 cell lines");
+	const rects = t.rects(0, codes.length);
+	assert.equal(rects.length, 6);
+	const col1 = rects.filter((r) => r.x < 100);
+	const col2 = rects.filter((r) => r.x >= 200);
+	assert.equal(col1.length, 3);
+	assert.equal(col2.length, 3);
+	for (const col of [col1, col2]) {
+		assert.equal(col[0]!.y + col[0]!.h, col[1]!.y, "rows 1 and 2 meet flush at 111");
+		assert.equal(col[0]!.y + col[0]!.h, 111);
+		assert.equal(col[1]!.y + col[1]!.h, col[2]!.y, "rows 2 and 3 meet flush at 123");
+		assert.equal(col[1]!.y + col[1]!.h, 123);
+	}
+});

@@ -175,7 +175,9 @@ export class PageText {
 					// Digits run left to right, so in an RTL line they form a run like Latin.
 					const against = rtlLine ? kind === "ltr" || kind === "num" : kind === "rtl";
 					// RTL lines move left (Latin and digits may step right a little); LTR lines move right.
-					const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2;
+					// Break on wide horizontal jumps (column gutters, table cells, form labels) as well as backward column jumps.
+					const stepH = Math.max(6, lastB - lastT, b - t);
+					const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2 || l > cur.r + stepH * 3;
 					// A run starts beyond the line's far edge, then moves back towards it.
 					const leavesRun = !prev
 						? rtlLine
@@ -402,18 +404,35 @@ export class PageText {
 			}
 			if (l < r) out.push({ x: l, y: t, w: r - l, h: b - t });
 		}
-		// Consecutive lines meet halfway: loose boxes overlap (translucent
-		// fills would double up into stripes) or leave hairline gaps.
+		// Consecutive same-column lines meet halfway: loose boxes overlap (translucent
+		// fills would double up into stripes) or leave hairline gaps. Walk back across
+		// sibling cells on the same row so row-by-row split tables still meet per column.
+		const bottomFixed = new Uint8Array(out.length);
 		for (let i = 1; i < out.length; i++) {
-			const a = out[i - 1]!;
 			const b = out[i]!;
+			const minJ = Math.max(0, i - 32);
+			let bestIdx = -1;
+			let bestGap = Infinity;
+			for (let j = i - 1; j >= minJ; j--) {
+				const a = out[j]!;
+				const aBottom = a.y + a.h;
+				const lineH = Math.min(a.h, b.h);
+				const gap = b.y - aBottom;
+				const sameColumn = b.x < a.x + a.w && a.x < b.x + b.w;
+				if (!sameColumn || b.y <= a.y || aBottom >= b.y + b.h || gap > lineH * 0.6) continue;
+				if (gap < bestGap) {
+					bestGap = gap;
+					bestIdx = j;
+				}
+			}
+			if (bestIdx < 0) continue;
+			const a = out[bestIdx]!;
 			const aBottom = a.y + a.h;
-			const lineH = Math.min(a.h, b.h);
-			const gap = b.y - aBottom;
-			const sameColumn = b.x < a.x + a.w && a.x < b.x + b.w;
-			if (!sameColumn || b.y <= a.y || aBottom >= b.y + b.h || gap > lineH * 0.6) continue;
-			const mid = (aBottom + b.y) / 2;
-			a.h = mid - a.y;
+			const mid = bottomFixed[bestIdx] ? aBottom : (aBottom + b.y) / 2;
+			if (!bottomFixed[bestIdx]) {
+				a.h = mid - a.y;
+				bottomFixed[bestIdx] = 1;
+			}
 			b.h = b.y + b.h - mid;
 			b.y = mid;
 		}
