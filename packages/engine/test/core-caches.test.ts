@@ -1242,3 +1242,81 @@ test("offscreen search skips links/widgets (meta: false), visible visit loads me
 		core.dispose();
 	}
 });
+
+test("zooming quantizes down to half-octave pyramid without oversampling, skips offscreen sharp look-ahead, and visible sharp tiles outrank offscreen base tiles", () => {
+	const { core, events } = makeCore(10, { initialZoom: 1.0, adaptive: false });
+	try {
+		const internal = core as unknown as {
+			vw: number;
+			vh: number;
+			dpr: number;
+			camReady: boolean;
+			cam: { x: number; y: number; zoom: number };
+			lastZoomChange: number;
+			targetScale: number;
+			dirty: boolean;
+			sharpWait: { cause: string; since: number } | null;
+			pool: { queue: Map<string, { page: number; priority: number; msg: { t: string; scale?: number; y?: number } }> };
+			plan(now: number): void;
+			reportSharp(sharp: boolean, settled: boolean, now: number): void;
+		};
+		internal.vw = 800;
+		internal.vh = 600;
+		internal.dpr = 2;
+		internal.camReady = true;
+		internal.cam = { x: -400, y: 0, zoom: 1.075 };
+		// 1. Active zoom to zoom=1.075 at dpr=2 -> S=2.15: must quantize to half-octave floor 2.0 (not 4.0),
+		//    still queue visible sharp tiles at scale=2, and skip offscreen sharp look-ahead tiles (priority >= 30).
+		const now = performance.now();
+		internal.lastZoomChange = now;
+		internal.plan(now + 10);
+		assert.equal(internal.targetScale, 2, `active zoom S=2.15 must quantize to 2.0, not 4.0 (got ${internal.targetScale})`);
+		const zoomingTiles = [...internal.pool.queue.values()].filter((j) => j.msg.t === "tile");
+		assert.ok(zoomingTiles.length > 0, "expected visible/near tiles queued during zoom");
+		assert.ok(
+			zoomingTiles.some((j) => j.page === 0 && j.msg.scale === 2 && j.priority >= 10 && j.priority < 15),
+			"active zoom must still queue visible sharp tiles at quantized scale 2.0",
+		);
+		assert.ok(
+			zoomingTiles.every((j) => j.priority < 30),
+			`active zoom must skip offscreen sharp look-ahead (priority >= 30), got ${JSON.stringify(zoomingTiles.map((j) => `${j.page}@${j.priority.toFixed(1)}`))}`,
+		);
+
+		// 2. After ZOOM_SETTLE_MS (250ms later), targetScale snaps to exact S=2.15, offscreen sharp look-ahead
+		//    resumes (priority >= 30), and visible sharp tiles (page 0, priority ~10) outrank offscreen near base tiles (page 1, priority ~15).
+		internal.plan(now + 250);
+		assert.equal(internal.targetScale, Math.round(2.15 * 4096) / 4096, "settled zoom must render at exact S=2.15");
+		const settledTiles = [...internal.pool.queue.values()].filter((j) => j.msg.t === "tile");
+		assert.ok(settledTiles.some((j) => j.priority >= 30), "offscreen sharp look-ahead must resume after ZOOM_SETTLE_MS");
+		const visibleBottomDocY = 600 / 1.075;
+		const visibleSharp = settledTiles.filter((j) => j.page === 0 && (j.msg.scale ?? 0) > 2 && (j.msg.y ?? 0) / (j.msg.scale ?? 1) < visibleBottomDocY);
+		const offscreenBase = settledTiles.filter((j) => j.page === 1 && (j.msg.scale ?? 0) <= 2);
+		assert.ok(visibleSharp.length > 0, "expected visible sharp tiles queued for page 0");
+		assert.ok(offscreenBase.length > 0, "expected offscreen near base tile queued for page 1");
+		const maxVisibleSharpPrio = Math.max(...visibleSharp.map((j) => j.priority));
+		const minOffscreenBasePrio = Math.min(...offscreenBase.map((j) => j.priority));
+		assert.ok(
+			maxVisibleSharpPrio < minOffscreenBasePrio,
+			`visible sharp tiles (max ${maxVisibleSharpPrio.toFixed(2)}) must outrank offscreen near base tiles (min ${minOffscreenBasePrio.toFixed(2)})`,
+		);
+
+		// 3. Straddling ZOOM_SETTLE_MS: if rAF `now` was still inside ZOOM_SETTLE_MS even when performance.now()
+		//    crossed it (and settleTimer already fired), plan() requests a follow-up frame and reportSharp
+		//    must not emit a premature "sharp" event until the settled rAF frame arrives.
+		const sharpBefore = events.filter((e) => e.type === "sharp").length;
+		const pastZoom = performance.now() - 185;
+		internal.lastZoomChange = pastZoom;
+		internal.sharpWait = { cause: "zoom", since: pastZoom };
+		internal.dirty = false;
+		internal.plan(pastZoom + 175);
+		assert.equal(internal.dirty, true, "straddling rAF after settleTimer fired must schedule a follow-up frame");
+		internal.reportSharp(true, true, pastZoom + 175);
+		assert.equal(events.filter((e) => e.type === "sharp").length, sharpBefore, "straddling rAF frame must not emit premature sharp");
+		assert.ok(internal.sharpWait !== null, "sharpWait must remain armed until settled rAF frame");
+		internal.reportSharp(true, true, pastZoom + 185);
+		assert.equal(events.filter((e) => e.type === "sharp").length, sharpBefore + 1, "settled rAF frame emits sharp");
+		assert.equal(internal.sharpWait, null);
+	} finally {
+		core.dispose();
+	}
+});
