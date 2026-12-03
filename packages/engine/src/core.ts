@@ -3273,7 +3273,7 @@ export class ViewerCore {
 		// While the zoom is moving, quantize down to a half-octave pyramid (sqrt(2) steps) so
 		// tiles are reused across frames without 2x-linear (up to 3.7x-area) VRAM oversampling;
 		// once zoom settles, render at the exact scale.
-		const raw = zooming ? 2 ** (Math.floor(Math.log2(S) * 2 + 0.1) / 2) : S;
+		const raw = zooming ? 2 ** (Math.floor(Math.log2(S) * 2 + 1e-6) / 2) : S;
 		this.targetScale = Math.round(raw * 4096) / 4096;
 		const keep = new Set<string>();
 		this.pinned.clear();

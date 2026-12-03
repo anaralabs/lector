@@ -1266,9 +1266,13 @@ test("zooming quantizes down to half-octave pyramid without oversampling, skips 
 		internal.camReady = true;
 		internal.cam = { x: -400, y: 0, zoom: 1.075 };
 		// 1. Active zoom to zoom=1.075 at dpr=2 -> S=2.15: must quantize to half-octave floor 2.0 (not 4.0),
-		//    still queue visible sharp tiles at scale=2, and skip offscreen sharp look-ahead tiles (priority >= 30).
+		//    and must never oversample below exact half-octave boundaries like S=1.4 (must floor to 1.0, not sqrt(2)).
 		const now = performance.now();
 		internal.lastZoomChange = now;
+		internal.cam = { x: -400, y: 0, zoom: 0.7 }; // S = 1.4 (< sqrt(2) ≈ 1.4142)
+		internal.plan(now + 5);
+		assert.equal(internal.targetScale, 1, `active zoom S=1.4 must floor to 1.0 without oversampling (got ${internal.targetScale})`);
+		internal.cam = { x: -400, y: 0, zoom: 1.075 };
 		internal.plan(now + 10);
 		assert.equal(internal.targetScale, 2, `active zoom S=2.15 must quantize to 2.0, not 4.0 (got ${internal.targetScale})`);
 		const zoomingTiles = [...internal.pool.queue.values()].filter((j) => j.msg.t === "tile");
