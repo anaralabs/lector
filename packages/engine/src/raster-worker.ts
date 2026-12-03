@@ -789,8 +789,8 @@ function fetchBlock(start: number, end: number): Uint8Array {
 		// The server ignored the range and sent everything: read from that from now on.
 		source = { kind: "blob", blob: new Blob([buf]) };
 		blockSize = BLOB_BLOCK;
-		cache?.setMax(BLOB_CACHE_MAX);
-		cache?.clear();
+		early.length = 0;
+		newCache();
 		return new Uint8Array(buf, start, end - start).slice();
 	}
 	throw new Error(`range request ${start}-${end - 1} failed (HTTP ${xhr.status})`);
@@ -831,18 +831,21 @@ function ensureFileAccess() {
 	new Uint32Array(heap().buffer, fileAccess, 1)[0] = fileLen - fileOffset;
 }
 
-const share = (start: number, data: Uint8Array) => {
+const share = (start: number, data: Uint8Array, owned = false) => {
 	if (source?.kind !== "url") return;
-	const copy = data.slice();
-	self.postMessage({ t: "block", start, data: copy }, [copy.buffer]);
+	const buf = owned ? data : data.slice();
+	self.postMessage({ t: "block", start, data: buf }, [buf.buffer]);
 };
 
 const BLOB_CACHE_MAX = 4 * 1024 * 1024;
 const URL_CACHE_MAX = 24 * 1024 * 1024;
 
 function newCache() {
-	const max = source?.kind === "blob" ? BLOB_CACHE_MAX : URL_CACHE_MAX;
-	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { max, onFetched: share, granule: RANGE_GRANULE, maxRun: Math.max(1, RANGE_MAX_RUN / URL_BLOCK) });
+	const isBlob = source?.kind === "blob";
+	const max = isBlob ? BLOB_CACHE_MAX : URL_CACHE_MAX;
+	const granule = isBlob ? BLOB_BLOCK : RANGE_GRANULE;
+	const maxRun = Math.max(1, RANGE_MAX_RUN / (isBlob ? BLOB_BLOCK : URL_BLOCK));
+	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { max, onFetched: isBlob ? undefined : share, granule, maxRun });
 }
 
 /** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
@@ -1351,6 +1354,9 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 		return;
 	}
 	source = msg.source;
+	if (source.kind === "url" && wholeBlob && wholeBlob.size === source.length) {
+		source = { kind: "blob", blob: wholeBlob };
+	}
 	sizeHint = msg.sizes;
 	if (source.kind === "blob") {
 		fileLen = source.blob.size;
@@ -1362,7 +1368,8 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 	// Blocks this worker downloads go to the other workers (through the main thread), so each byte crosses the network once.
 	newCache();
 	rangeRead = source.kind === "url";
-	if (source.kind === "url") for (const [start, data] of [...(source.seeds ?? []), ...early.splice(0)]) cache!.seed(start, data);
+	const earlyBlocks = early.splice(0);
+	if (source.kind === "url") for (const [start, data] of [...(source.seeds ?? []), ...earlyBlocks]) cache!.seed(start, data);
 	await loadDocument(pendingPassword ?? msg.password);
 }
 
@@ -1375,6 +1382,11 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 	// extensions that wrap Worker post their own messages (null, strings) to every worker
 	if (!m || typeof m !== "object") return;
 	if (m.t === "source") {
+		if (!source) {
+			wholeBlob = m.blob;
+			early.length = 0;
+			return;
+		}
 		// A fresh copy of a file whose bytes opened cut off: open from it.
 		if (source?.kind === "blob") {
 			if (!doc && m.blob.size !== fileLen) {
@@ -1383,18 +1395,20 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			}
 			return;
 		}
-		// The full file arrived: no more network round-trips. Shrink block cache to the local-blob cap.
+		// The full file arrived: no more network round-trips. Switch cache to local-blob granules and cap.
 		if (source?.kind !== "url") return;
 		if (m.blob.size === fileLen) {
 			source = { kind: "blob", blob: m.blob };
 			blockSize = BLOB_BLOCK;
-			cache?.setMax(BLOB_CACHE_MAX);
+			early.length = 0;
+			if (cache) newCache();
 		} else if (!doc) wholeBlob = m.blob;
 		return;
 	}
 	if (m.t === "block") {
-		if (!cache) early.push([m.start, m.data]);
-		else if (source?.kind === "url") cache.seed(m.start, m.data);
+		if (!cache) {
+			if (source?.kind !== "blob") early.push([m.start, m.data]);
+		} else if (source?.kind === "url") cache.seed(m.start, m.data);
 		return;
 	}
 	if (m.t === "warmup") {

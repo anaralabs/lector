@@ -1324,3 +1324,72 @@ test("zooming quantizes down to half-octave pyramid without oversampling, skips 
 		core.dispose();
 	}
 });
+
+test("trimTexts and shedHiddenMemory evict offscreen dark-mode image boxes and clear imagesLoaded", () => {
+	const { core, port } = makeCore(40, { textureBudgetMB: 64, dark: true });
+	try {
+		core.handle({ type: "resize", w: 800, h: 600, dpr: 1 });
+		const internal = core as unknown as {
+			texts: Map<number, PageText>;
+			images: Map<number, Float32Array>;
+			imagesLoaded: Set<number>;
+			imagesPending: Set<number>;
+			layout: { y: number; h: number }[];
+			storeText: (page: number, text: PageText) => void;
+			shedHiddenMemory: () => void;
+			plan: (now: number) => void;
+			cam: { x: number; y: number; zoom: number };
+		};
+		// Move viewport to page 30 so early pages are offscreen and unpinned.
+		internal.cam.y = internal.layout[30]!.y;
+		// Each PageText is 100k chars => 400 KiB codes + 1.6 MiB boxes = 2.0 MiB (real byteSize, never NaN).
+		// 12 MiB textBudgetBytes (textureBudgetMB <= 128): storing 10 pages (20 MiB) trims oldest to <= 9.6 MiB (~4 pages).
+		for (let p = 0; p < 10; p++) {
+			const codes = new Uint32Array(100_000).fill(120);
+			const text = new PageText(codes, new Float32Array(codes.length * 4), 792);
+			assert.ok(Number.isFinite(text.byteSize()) && text.byteSize() >= 1_900_000, "PageText.byteSize() must be finite ~2 MiB");
+			internal.images.set(p, new Float32Array([0, 0, 100, 100]));
+			internal.imagesLoaded.add(p);
+			internal.storeText(p, text);
+		}
+		assert.equal(internal.texts.has(0), false, "oldest unpinned page 0 text evicted by byte budget");
+		assert.equal(internal.images.has(0), false, "page 0 image boxes evicted alongside text");
+		assert.equal(internal.imagesLoaded.has(0), false, "page 0 imagesLoaded cleared for revisit re-extraction");
+		assert.equal(internal.texts.has(9), true, "most recent unpinned page 9 survives within 80% budget floor");
+		assert.equal(internal.images.has(9), true, "surviving page 9 keeps its image boxes");
+
+		// Keep page 30 visible and seed an offscreen page 20 with both text and image boxes.
+		internal.texts.set(20, new PageText(new Uint32Array(10).fill(65), new Float32Array(40), 792));
+		internal.images.set(30, new Float32Array([10, 10, 50, 50]));
+		internal.imagesLoaded.add(30);
+		internal.images.set(20, new Float32Array([10, 10, 50, 50]));
+		internal.imagesLoaded.add(20);
+		internal.shedHiddenMemory();
+		assert.equal(internal.images.has(30), true, "visible page image boxes kept across hide");
+		assert.equal(internal.images.has(20), false, "offscreen page image boxes evicted on hide");
+		assert.equal(internal.imagesLoaded.has(20), false, "offscreen page imagesLoaded cleared on hide");
+
+		// Revisiting page 20 in dark mode (with texts still cached) must re-request image boxes once settled.
+		internal.cam.y = internal.layout[20]!.y;
+		internal.plan(performance.now() + 500);
+		assert.equal(internal.imagesPending.has(20), true, "revisiting dark-mode page 20 queues images re-extraction");
+		// Drain any prior/higher-priority tile/text jobs on the single fake lane until the queued images job dispatches.
+		let dispatchedImages = false;
+		for (let i = 0; i < 32 && !dispatchedImages; i++) {
+			const m = port.sent.shift();
+			if (!m) break;
+			if (m.t === "images" && m.page === 20) {
+				dispatchedImages = true;
+				break;
+			}
+			if (m.t === "tile") {
+				port.reply({ t: "cancelled", id: m.id, heap: 0 });
+			} else if (m.t === "text") {
+				port.reply({ t: "text", id: m.id, page: m.page, codes: new Uint32Array(0), boxes: new Float32Array(0), links: [], images: new Float32Array(0), scans: 0, size: { w: 612, h: 792 }, widgets: [], ms: 1, heap: 0 });
+			}
+		}
+		assert.equal(dispatchedImages, true, "revisiting dark-mode page 20 after shedHiddenMemory dispatches images re-extraction");
+	} finally {
+		core.dispose();
+	}
+});

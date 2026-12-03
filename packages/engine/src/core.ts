@@ -839,6 +839,12 @@ export class ViewerCore {
 		for (const [page, text] of this.texts) {
 			if (!visible.has(page)) text.trimDerived();
 		}
+		for (const p of [...this.images.keys()]) {
+			if (!visible.has(p)) {
+				this.images.delete(p);
+				this.imagesLoaded.delete(p);
+			}
+		}
 		this.searchTexts.clear();
 		this.searchTextBytes = 0;
 		this.pool.trim();
@@ -2981,6 +2987,8 @@ export class ViewerCore {
 			this.texts.delete(p);
 			this.links.delete(p);
 			this.metaLoaded.delete(p);
+			this.images.delete(p);
+			this.imagesLoaded.delete(p);
 			total -= t.byteSize();
 		}
 	}
