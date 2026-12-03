@@ -99,6 +99,24 @@ const quantile = (xs: number[], q: number) => {
 };
 const xOverlap = (a: Box, b: Box) => Math.min(a.r, b.r) - Math.max(a.l, b.l);
 
+// Standalone page-number folio: Arabic 1..9999 (bare or symmetrically dash-wrapped), "Page N" / "p. N" / "N of M" / "N / M", or strictly lowercase Roman i..xxxix.
+const FOLIO =
+	/^(?:[-–—―]\s*[1-9]\d{0,3}\s*[-–—―]|[1-9]\d{0,3}|(?:[Pp][Aa][Gg][Ee]\s+|[Pp]\.\s*|[Pp]\s+)[1-9]\d{0,3}(?:\s*(?:[Oo][Ff]|\/)\s*[1-9]\d{0,3})?|[1-9]\d{0,3}\s*(?:[Oo][Ff]|\/)\s*[1-9]\d{0,3}|(?:x{1,3}(?:ix|iv|v?i{0,3})|ix|iv|v?i{1,3}|v))$/;
+// Numeric axis-tick or table-column value (including ASCII minus, Unicode minus, and en-dash) to avoid misclassifying Y-axis ticks as page folios.
+const NUM_TICK = /^[-+−–]?\d+(?:[.,]\d+)?%?$/;
+
+/** Extract trimmed text for a short row (folding fullwidth ASCII digits/letters for folio checks); null if > 32 chars. */
+function shortRowText(codes: Uint32Array, start: number, end: number): string | null {
+	if (end - start > 32) return null;
+	let out = "";
+	for (let i = start; i < end; i++) {
+		const c = codes[i]!;
+		if (c === 0 || c === 0x0a || c === 0x0d || c === 0x200b || c === 0xfeff) continue;
+		out += String.fromCodePoint(c >= 0xff01 && c <= 0xff5e ? c - 0xfee0 : c);
+	}
+	return out.trim();
+}
+
 export class PageLayout {
 	readonly columns: Column[] = [];
 	private rows: Row[] = [];
@@ -161,29 +179,105 @@ export class PageLayout {
 		return R.rtl ? L.r <= R.l + 0.5 * H && R.l - L.r <= H : L.l >= R.r - 0.5 * H && L.l - R.r <= H;
 	}
 
-	/** Running headers/footers: a few rows in the page's outer 8%, set apart by a gap. */
+	/** Running headers/footers: a few rows in the page's outer 8% (or an isolated page folio in the outer 15%), set apart by a gap. */
 	private markMargins(pageHeight?: number) {
 		const rows = this.rows.filter((r) => !r.ttb);
 		if (rows.length < 4) return;
-		const top = pageHeight ? 0 : Math.min(...rows.map((r) => r.t));
-		const bottom = pageHeight ?? Math.max(...rows.map((r) => r.b));
+		let minT = Infinity;
+		let maxB = -Infinity;
+		for (const r of rows) {
+			if (r.t < minT) minT = r.t;
+			if (r.b > maxB) maxB = r.b;
+		}
+		const hasHeight = Number.isFinite(pageHeight) && pageHeight! > 0;
+		const top = hasHeight ? 0 : minT;
+		const bottom = hasHeight ? pageHeight! : maxB;
 		const band = (bottom - top) * 0.08;
 		const gap = this.unit * 0.8;
-		const pick = (inBand: (r: Row) => boolean, depth: (r: Row) => number, toward: 1 | -1) => {
-			const cand = rows.filter(inBand);
-			const rest = rows.filter((r) => !inBand(r));
-			cand.sort((a, b) => depth(a) - depth(b));
-			while (cand.length) {
-				const inner = toward === 1 ? Math.max(...cand.map((r) => r.b)) : Math.min(...cand.map((r) => r.t));
-				const body = toward === 1 ? Math.min(...rest.map((r) => r.t)) : Math.max(...rest.map((r) => r.b));
-				if (toward * (body - inner) >= gap) break;
-				rest.push(cand.pop()!);
+		const pick = (inBand: (r: Row) => boolean, depth: (r: Row) => number, toward: 1 | -1): boolean => {
+			const cand: Row[] = [];
+			let restCount = 0;
+			let restEdge = toward === 1 ? Infinity : -Infinity;
+			for (const r of rows) {
+				if (inBand(r)) {
+					cand.push(r);
+				} else {
+					restCount++;
+					if (toward === 1 ? r.t < restEdge : r.b > restEdge) restEdge = toward === 1 ? r.t : r.b;
+				}
 			}
-			const bands = new Set(cand.map((r) => Math.round(r.t / this.unit)));
-			if (cand.length && bands.size <= 3 && rest.length >= 2) for (const r of cand) r.margin = true;
+			if (cand.length === 0 || restCount === 0) return false;
+			cand.sort((a, b) => depth(a) - depth(b));
+			const prefixInner = new Float64Array(cand.length);
+			let acc = toward === 1 ? -Infinity : Infinity;
+			for (let i = 0; i < cand.length; i++) {
+				const v = toward === 1 ? cand[i]!.b : cand[i]!.t;
+				if (toward === 1 ? v > acc : v < acc) acc = v;
+				prefixInner[i] = acc;
+			}
+			let len = cand.length;
+			while (len > 0) {
+				const inner = prefixInner[len - 1]!;
+				if (toward * (restEdge - inner) >= gap) break;
+				const popped = cand[--len]!;
+				restCount++;
+				if (toward === 1 ? popped.t < restEdge : popped.b > restEdge) restEdge = toward === 1 ? popped.t : popped.b;
+			}
+			if (len === 0 || restCount < 2) return false;
+			const bands = new Set<number>();
+			for (let i = 0; i < len; i++) bands.add(Math.round(cand[i]!.t / this.unit));
+			if (bands.size > 3) return false;
+			for (let i = 0; i < len; i++) cand[i]!.margin = true;
+			return true;
 		};
-		pick((r) => (r.t + r.b) / 2 < top + band, (r) => r.b - top, 1);
-		pick((r) => (r.t + r.b) / 2 > bottom - band, (r) => bottom - r.t, -1);
+		const topMarked = pick((r) => (r.t + r.b) / 2 < top + band, (r) => r.b - top, 1);
+		const botMarked = pick((r) => (r.t + r.b) / 2 > bottom - band, (r) => bottom - r.t, -1);
+
+		// Standard academic layouts (e.g. LaTeX article) place centered page folios at 8–15% from the page edge.
+		// When the outer 8% had no margin on that side, mark a lone outermost folio row separated by >= 1.2 * unit.
+		if (hasHeight) {
+			const h = pageHeight!;
+			const folioBand = h * 0.15;
+			const folioGap = this.unit * 1.2;
+			const pickFolio = (toward: 1 | -1) => {
+				let extreme: Row | null = null;
+				let count = 0;
+				for (const r of rows) {
+					if (r.margin) continue;
+					count++;
+					if (!extreme || (toward === 1 ? r.t < extreme.t : r.b > extreme.b)) extreme = r;
+				}
+				if (!extreme || count < 3) return;
+				// Real folios are body-sized or smaller (never display chapter numbers) and sit inside the outer 15%.
+				if (extreme.h > this.unit * 1.35) return;
+				const midY = (extreme.t + extreme.b) / 2;
+				if (toward === 1 ? midY >= folioBand : midY <= h - folioBand) return;
+				const txt = shortRowText(this.codes, extreme.start, extreme.end);
+				if (!txt || !FOLIO.test(txt)) return;
+				// Reject if any other row overlaps vertically or sits closer than folioGap, and find the nearest X-overlapping row.
+				let minXSep = Infinity;
+				for (const r of rows) {
+					if (r === extreme || r.margin) continue;
+					const sep = toward === 1 ? r.t - extreme.b : extreme.t - r.b;
+					if (sep < folioGap) return;
+					if (xOverlap(extreme, r) > 0 && sep < minXSep) minXSep = sep;
+				}
+				// Guard against top/bottom Y-axis tick stacks (e.g. "100" above "80" at the same X) even when another column sits closer vertically.
+				if (Number.isFinite(minXSep)) {
+					for (const r of rows) {
+						if (r === extreme || r.margin || xOverlap(extreme, r) <= 0 || r.r - r.l > this.unit * 5) continue;
+						const sep = toward === 1 ? r.t - extreme.b : extreme.t - r.b;
+						if (sep <= minXSep + this.unit) {
+							const nTxt = shortRowText(this.codes, r.start, r.end);
+							if (nTxt && NUM_TICK.test(nTxt)) return;
+						}
+					}
+				}
+				extreme.margin = true;
+			};
+			if (!topMarked) pickFolio(1);
+			if (!botMarked) pickFolio(-1);
+		}
 	}
 
 	/** XY-cut blocks stacked over each other form a column; a block spanning two side-by-side ones is its own. */
