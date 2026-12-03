@@ -1159,18 +1159,78 @@ export async function pagePathResources(
 		return null;
 	};
 
-	const collectResources = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null) => {
-		if (depth > 2) return;
+	interface ResourceNode {
+		fontRef?: number;
+		fontText: string | null;
+		xoRefs: number[];
+		imageMasks: number[];
+		children: ResourceNode[];
+	}
+
+	const fetchResourceTree = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null): Promise<ResourceNode | null> => {
+		if (depth > 2) return null;
 		const resSpec = extractTopLevelKey(dictText, "Resources") ?? fallbackRes;
 		const resText = await resolveDict(resSpec);
-		if (!resText) return;
+		if (!resText) return null;
 		const resFields = scanTopLevelDict(resText, RES_KEYS);
 		const xoSpec = resFields.get("XObject") ?? null;
 		const fontSpec = resFields.get("Font") ?? null;
 		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
-		if (fontSpec?.ref !== undefined) addFontStream(fontSpec.ref);
-		if (fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
-			const fontEntries = scanTopLevelDict(fontText);
+		const xoRefs: number[] = [];
+		const seenLocal = new Set<number>();
+		if (xoText) {
+			for (const m of stripStrings(xoText).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+				const id = Number(m[1]);
+				if (seenLocal.has(id)) continue;
+				seenLocal.add(id);
+				xoRefs.push(id);
+				if (xoRefs.length >= MAX_XOBJECT_REFS) break;
+			}
+		}
+		const imageMasks: number[] = [];
+		let children: ResourceNode[] = [];
+		if (depth < 2 && xoRefs.length > 0 && !(depth === 1 && xoRefs.length > MAX_FORM_PROBES_NESTED)) {
+			const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
+			const toProbe: [number, number][] = [];
+			for (let i = 0; i < xoRefs.length && toProbe.length < probeLimit; i++) {
+				const id = xoRefs[i]!;
+				const off = xref.offsets.get(id);
+				if (off !== undefined) toProbe.push([id, off]);
+			}
+			if (toProbe.length > 0) {
+				const headers = await headerReader(toProbe);
+				const nestedForms: string[] = [];
+				for (let i = 0; i < toProbe.length; i++) {
+					const raw = headers[i];
+					if (!raw) continue;
+					const text = objectText(raw, toProbe[i]![0]);
+					if (!text) continue;
+					const head = extractDict(text);
+					if (!head) continue;
+					const cleanHead = stripStrings(head.dict);
+					if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
+						nestedForms.push(head.dict);
+					} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
+						for (const maskKey of ["SMask", "Mask"] as const) {
+							const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
+							if (maskRef !== undefined) imageMasks.push(maskRef);
+						}
+					}
+				}
+				if (nestedForms.length > 0) {
+					const resolved = await Promise.all(nestedForms.map((dict) => fetchResourceTree(dict, depth + 1, null)));
+					children = resolved.filter((n): n is ResourceNode => n !== null);
+				}
+			}
+		}
+		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontText, xoRefs, imageMasks, children };
+	};
+
+	const applyResourceTree = (node: ResourceNode | null) => {
+		if (!node) return;
+		if (node.fontRef !== undefined) addFontStream(node.fontRef);
+		if (node.fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
+			const fontEntries = scanTopLevelDict(node.fontText);
 			for (const entry of fontEntries.values()) {
 				if (visitedFont.size + inlineFontDicts.length >= MAX_FONT_REFS) break;
 				if (entry.ref !== undefined) {
@@ -1183,59 +1243,25 @@ export async function pagePathResources(
 				}
 			}
 		}
-		if (!xoText || visitedXObj.size >= MAX_XOBJECT_REFS) return;
-		const cleanXo = stripStrings(xoText);
-		const newRefs: number[] = [];
-		for (const m of cleanXo.matchAll(/(\d+)\s+\d+\s+R\b/g)) {
-			const id = Number(m[1]);
-			if (visitedXObj.has(id)) continue;
-			visitedXObj.add(id);
-			newRefs.push(id);
-			const sp = spanOf(id);
-			if (sp) xobjSpans.push(sp);
-			if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
-		}
-		if (depth >= 2 || newRefs.length === 0) return;
-		// Probe headers in parallel to discover nested /Subtype /Form XObjects (e.g. embedded LaTeX figures)
-		// and image /SMask / /Mask streams without extra round trips.
-		if (depth === 1 && newRefs.length > MAX_FORM_PROBES_NESTED) return;
-		const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
-		const toProbe: [number, number][] = [];
-		for (let i = 0; i < newRefs.length && toProbe.length < probeLimit; i++) {
-			const id = newRefs[i]!;
-			const off = xref.offsets.get(id);
-			if (off !== undefined) toProbe.push([id, off]);
-		}
-		if (toProbe.length === 0) return;
-		const headers = await headerReader(toProbe);
-		const nestedForms: string[] = [];
-		for (let i = 0; i < toProbe.length; i++) {
-			const raw = headers[i];
-			if (!raw) continue;
-			const text = objectText(raw, toProbe[i]![0]);
-			if (!text) continue;
-			const head = extractDict(text);
-			if (!head) continue;
-			const cleanHead = stripStrings(head.dict);
-			if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
-				nestedForms.push(head.dict);
-			} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
-				for (const maskKey of ["SMask", "Mask"] as const) {
-					const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
-					if (maskRef !== undefined && !visitedXObj.has(maskRef) && visitedXObj.size < MAX_XOBJECT_REFS) {
-						visitedXObj.add(maskRef);
-						const sp = spanOf(maskRef);
-						if (sp) xobjSpans.push(sp);
-					}
-				}
+		if (visitedXObj.size < MAX_XOBJECT_REFS) {
+			for (const id of node.xoRefs) {
+				if (visitedXObj.has(id)) continue;
+				visitedXObj.add(id);
+				const sp = spanOf(id);
+				if (sp) xobjSpans.push(sp);
+				if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
+			}
+			for (const maskRef of node.imageMasks) {
+				if (visitedXObj.has(maskRef) || visitedXObj.size >= MAX_XOBJECT_REFS) continue;
+				visitedXObj.add(maskRef);
+				const sp = spanOf(maskRef);
+				if (sp) xobjSpans.push(sp);
 			}
 		}
-		if (nestedForms.length > 0) {
-			await Promise.all(nestedForms.map((dict) => collectResources(dict, depth + 1, null)));
-		}
+		for (const child of node.children) applyResourceTree(child);
 	};
 
-	await collectResources(pageText, 0, walked.inheritedResources);
+	applyResourceTree(await fetchResourceTree(pageText, 0, walked.inheritedResources));
 
 	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
 	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.

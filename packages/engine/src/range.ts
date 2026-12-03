@@ -215,3 +215,48 @@ export function raceResourcePlan(s: {
 	}
 	return "stop-stream";
 }
+
+/**
+ * Groups sorted missing granule starts into parallel HTTP Range runs, bridging
+ * tiny non-pending gaps (<= `maxGap`, cumulative <= `maxTotalGap`) without ever
+ * letting a bridged run exceed `maxRun`.
+ */
+export function planMissingRuns(
+	sorted: number[],
+	length: number,
+	isPending: (granule: number) => boolean,
+	maxGap = 2 * RANGE_GRANULE,
+	maxTotalGap = 512 * 1024,
+	maxRun = RANGE_MAX_RUN,
+): [number, number][] {
+	const runs: [number, number][] = [];
+	let totalGap = 0;
+	let lastBridged = false;
+	for (const s of sorted) {
+		const e = Math.min(length, s + RANGE_GRANULE);
+		const last = runs[runs.length - 1];
+		if (last && last[1] === s && (!lastBridged || e - last[0] <= maxRun)) {
+			last[1] = e;
+			continue;
+		}
+		const gap = last ? s - last[1] : Infinity;
+		let merge = !!last && gap <= maxGap && totalGap + gap <= maxTotalGap && e - last[0] <= maxRun;
+		if (merge) {
+			for (let g = last![1]; g < s; g += RANGE_GRANULE) {
+				if (isPending(g)) {
+					merge = false;
+					break;
+				}
+			}
+		}
+		if (merge) {
+			last![1] = e;
+			totalGap += gap;
+			lastBridged = true;
+		} else {
+			runs.push([s, e]);
+			lastBridged = false;
+		}
+	}
+	return runs;
+}

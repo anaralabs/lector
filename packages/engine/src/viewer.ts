@@ -29,7 +29,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, abandonWholeSearch, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, HEAD_BYTES, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -567,34 +567,7 @@ class SeedBlocks {
 			}
 		}
 		const sorted = [...missing].sort((a, b) => a - b);
-		const runs: [number, number][] = [];
-		const maxGap = 2 * RANGE_GRANULE;
-		const maxTotalGap = 512 * 1024;
-		let totalGap = 0;
-		for (const s of sorted) {
-			const e = Math.min(this.length, s + RANGE_GRANULE);
-			const last = runs[runs.length - 1];
-			if (last && last[1] === s) {
-				last[1] = e;
-				continue;
-			}
-			const gap = last ? s - last[1] : Infinity;
-			let merge = !!last && gap <= maxGap && totalGap + gap <= maxTotalGap && e - last[0] <= RANGE_MAX_RUN;
-			if (merge) {
-				for (let g = last![1]; g < s; g += RANGE_GRANULE) {
-					if (this.pending.has(g)) {
-						merge = false;
-						break;
-					}
-				}
-			}
-			if (merge) {
-				last![1] = e;
-				totalGap += gap;
-			} else {
-				runs.push([s, e]);
-			}
-		}
+		const runs = planMissingRuns(sorted, this.length, (g) => this.pending.has(g));
 		return { runs, inFlight };
 	}
 
