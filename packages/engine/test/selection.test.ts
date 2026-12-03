@@ -450,3 +450,45 @@ test("lines: adversarial micro-fuzz of 30k scattered glyphs across wide gaps fin
 	assert.equal(t.lines.length, n);
 	assert.ok(cpuMs < 50, `buildLines took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
 });
+
+test("rects: row-by-row wide-gutter table cells meet halfway per column without gaps or overlap stripes", () => {
+	// Three rows drawn row-by-row with a wide column gutter: [A1, A2, B1, B2, C1, C2].
+	// Row 1 spans y=100..112, Row 2 spans y=110..122 (2pt overlap), Row 3 spans y=124..136 (2pt gap).
+	const rows: [string, string, number, number][] = [
+		["Alpha", "10.2", 100, 112],
+		["Beta!", "20.4", 110, 122],
+		["Gamma", "30.6", 124, 136],
+	];
+	const codes: number[] = [];
+	const boxes: number[] = [];
+	for (const [r, [c1, c2, y0, y1]] of rows.entries()) {
+		if (r > 0) {
+			codes.push(13, 10);
+			boxes.push(0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		for (let i = 0; i < c1.length; i++) {
+			codes.push(c1.codePointAt(i)!);
+			boxes.push(50 + i * 6, y0, 56 + i * 6, y1);
+		}
+		codes.push(32);
+		boxes.push(0, 0, 0, 0);
+		for (let i = 0; i < c2.length; i++) {
+			codes.push(c2.codePointAt(i)!);
+			boxes.push(220 + i * 6, y0, 226 + i * 6, y1);
+		}
+	}
+	const t = new PageText(Uint32Array.from(codes), Float32Array.from(boxes));
+	assert.equal(t.lines.length, 6, "3 rows x 2 wide-gutter columns split into 6 cell lines");
+	const rects = t.rects(0, codes.length);
+	assert.equal(rects.length, 6);
+	const col1 = rects.filter((r) => r.x < 100);
+	const col2 = rects.filter((r) => r.x >= 200);
+	assert.equal(col1.length, 3);
+	assert.equal(col2.length, 3);
+	for (const col of [col1, col2]) {
+		assert.equal(col[0]!.y + col[0]!.h, col[1]!.y, "rows 1 and 2 meet flush at 111");
+		assert.equal(col[0]!.y + col[0]!.h, 111);
+		assert.equal(col[1]!.y + col[1]!.h, col[2]!.y, "rows 2 and 3 meet flush at 123");
+		assert.equal(col[1]!.y + col[1]!.h, 123);
+	}
+});
