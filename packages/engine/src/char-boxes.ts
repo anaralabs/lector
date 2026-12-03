@@ -66,8 +66,261 @@ export function loadTextPage(P: Pdfium, page: number): number {
 	return tp;
 }
 
-/** Unicode code and loose box (l, t, r, b; zero for generated chars) of every char on a loaded page. */
-export function readCharBoxes(P: Pdfium, heap: () => Uint8Array, page: number, xf: Xf): { codes: Uint32Array; boxes: Float32Array } {
+/** Tall math operators, radicals, and extensible delimiter pieces whose legitimate height can exceed 3x their width. */
+function isTallMathOperator(code: number): boolean {
+	return (
+		code === 0x220f || // ∏
+		code === 0x2210 || // ∐
+		code === 0x2211 || // ∑
+		code === 0x221a || // √
+		(code >= 0x222b && code <= 0x2233) || // ∫ ∬ ∭ ∮ ∯ ∰ ∱ ∲ ∳
+		(code >= 0x2308 && code <= 0x23b3) // ⌈ ⌉ ⌊ ⌋ ⎧ ⎨ ⎩ ⎪ ...
+	);
+}
+
+function isBracketOrPipe(code: number): boolean {
+	return code === 0x28 || code === 0x29 || code === 0x5b || code === 0x5d || code === 0x7b || code === 0x7c || code === 0x7d;
+}
+
+/**
+ * Cleans up PDFium loose char boxes for selection & line layout:
+ * 1. Drops glyphs clipped completely outside `[0, pageSize.w] x [0, pageSize.h]`
+ *    (hidden overflow text from adjacent pages whose centers lie outside the page).
+ * 2. Clamps pathologically tall loose boxes from math/symbol fonts with oversized
+ *    `/FontBBox` ascents/descents (e.g. Cambria Math, TeX `cmex10`) while preserving
+ *    genuine display headings (checked via wide same-height neighbors) and tall math
+ *    delimiters/integrals.
+ * 3. Clamps surviving visible char edges into `[0, pageSize.w] x [0, pageSize.h]`.
+ */
+export function sanitizeCharBoxes(
+	codes: Uint32Array,
+	boxes: Float32Array,
+	pageSize?: { w: number; h: number },
+): { codes: Uint32Array; boxes: Float32Array } {
+	const n = codes.length;
+	if (n === 0) return { codes, boxes };
+
+	// Estimate typical body glyph height (fast sampled median, ignoring tiny punctuation and giant outliers).
+	const heights: number[] = [];
+	const stride = Math.max(1, Math.floor(n / 512));
+	for (let i = 0; i < n; i += stride) {
+		const off = i * 4;
+		const l = boxes[off]!;
+		const t = boxes[off + 1]!;
+		const r = boxes[off + 2]!;
+		const b = boxes[off + 3]!;
+		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) continue;
+		if (!(r > l || b > t)) continue;
+		const h = b - t;
+		const w = r - l;
+		if (h >= 4 && h <= 48 && w > 0 && h <= w * 3.5) heights.push(h);
+	}
+	heights.sort((a, b) => a - b);
+	const medH = heights.length > 0 ? heights[heights.length >> 1]! : 12;
+	const minBloatedH = Math.max(22, medH * 2.2);
+
+	const hasValidPageSize = Boolean(
+		pageSize && Number.isFinite(pageSize.w) && Number.isFinite(pageSize.h) && pageSize.w > 0 && pageSize.h > 0,
+	);
+
+	// 1. Clamp bloated loose char boxes before page-bounds culling so off-page math glyphs
+	// whose bloated loose box bled onto the page don't masquerade as on-page glyphs.
+	// Defer writes until after the loop so neighbor checks always see original unclamped boxes.
+	const pendingClamps: number[] = [];
+	const nonFiniteOffsets: number[] = [];
+	let prevHadBox = false;
+	let prevL = 0;
+	let prevT = 0;
+	let prevR = 0;
+	let prevB = 0;
+	let prevClampT = Number.NaN;
+	let prevClampB = Number.NaN;
+
+	for (let i = 0; i < n; i++) {
+		const off = i * 4;
+		const l = boxes[off]!;
+		const t = boxes[off + 1]!;
+		const r = boxes[off + 2]!;
+		const b = boxes[off + 3]!;
+		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) {
+			nonFiniteOffsets.push(off);
+			prevHadBox = false;
+			continue;
+		}
+		const hasBox = r > l || b > t;
+		if (!hasBox) {
+			prevHadBox = false;
+			continue;
+		}
+		// Keep identical-box multi-unit glyphs (UTF-16 surrogate pairs, ligatures) synchronized.
+		if (prevHadBox && l === prevL && t === prevT && r === prevR && b === prevB) {
+			if (!Number.isNaN(prevClampT)) pendingClamps.push(off, prevClampT, prevClampB);
+			continue;
+		}
+		prevHadBox = true;
+		prevL = l;
+		prevT = t;
+		prevR = r;
+		prevB = b;
+		prevClampT = Number.NaN;
+		prevClampB = Number.NaN;
+
+		const lw = r - l;
+		const lh = b - t;
+		const code = codes[i]!;
+		const bracket = isBracketOrPipe(code);
+		if (lh <= minBloatedH || lw <= 0 || lh <= lw * (bracket ? 4.5 : 3.0)) continue;
+		if (isTallMathOperator(code)) continue;
+
+		// Preserve narrow letters in large horizontal or vertical display headings (e.g. 36pt "I"
+		// next to wide 36pt "n" or stacked in a 36pt vertical CJK title): scan up to 6 distinct
+		// boxed neighbors each way (capped at 24 raw indices to keep O(n) worst-case runtime).
+		const midX = (l + r) * 0.5;
+		const midY = (t + b) * 0.5;
+		let hasWideHeadingNeighbor = false;
+		for (let dir = -1; dir <= 1 && !hasWideHeadingNeighbor; dir += 2) {
+			let distinct = 0;
+			let lastJL = l;
+			let lastJT = t;
+			let lastJR = r;
+			let lastJB = b;
+			for (let step = 1; step <= 24 && distinct < 6; step++) {
+				const j = i + dir * step;
+				if (j < 0 || j >= n) break;
+				const jc = codes[j]!;
+				if (jc === 0x0a || jc === 0x0d) break;
+				const jOff = j * 4;
+				const jl = boxes[jOff]!;
+				const jt = boxes[jOff + 1]!;
+				const jr = boxes[jOff + 2]!;
+				const jb = boxes[jOff + 3]!;
+				if (!Number.isFinite(jl) || !Number.isFinite(jt) || !Number.isFinite(jr) || !Number.isFinite(jb)) continue;
+				if (!(jr > jl || jb > jt)) continue;
+				if (jl === lastJL && jt === lastJT && jr === lastJR && jb === lastJB) continue;
+				lastJL = jl;
+				lastJT = jt;
+				lastJR = jr;
+				lastJB = jb;
+				distinct++;
+
+				const jw = jr - jl;
+				const jh = jb - jt;
+				if (jw <= 0 || jh < lh * 0.85 || jh > jw * 2.2) continue;
+				const jMidY = (jt + jb) * 0.5;
+				const sameHorizBand = Math.abs(jMidY - midY) <= lh * 0.4;
+				const sameVertCol =
+					Math.abs((jl + jr) * 0.5 - midX) <= Math.max(lw, jw) * 0.5 && Math.abs(jMidY - midY) <= lh * 2.5;
+				if (sameHorizBand || sameVertCol) {
+					hasWideHeadingNeighbor = true;
+					break;
+				}
+			}
+		}
+		if (hasWideHeadingNeighbor) continue;
+
+		const targetH = Math.min(lh, Math.max(medH * (bracket ? 2.0 : 1.35), lw * (bracket ? 2.5 : 1.8)));
+		const half = targetH * 0.5;
+		const newT = midY - half;
+		const newB = midY + half;
+		prevClampT = newT;
+		prevClampB = newB;
+		pendingClamps.push(off, newT, newB);
+	}
+
+	for (let k = 0; k < pendingClamps.length; k += 3) {
+		const off = pendingClamps[k]!;
+		boxes[off + 1] = pendingClamps[k + 1]!;
+		boxes[off + 3] = pendingClamps[k + 2]!;
+	}
+
+	if (!hasValidPageSize) {
+		for (let k = 0; k < nonFiniteOffsets.length; k++) {
+			const off = nonFiniteOffsets[k]!;
+			boxes[off] = 0;
+			boxes[off + 1] = 0;
+			boxes[off + 2] = 0;
+			boxes[off + 3] = 0;
+		}
+		return { codes, boxes };
+	}
+
+	// 2. Cull glyphs whose centers lie completely outside the visible page (or have non-finite
+	// boxes) and clamp visible edges.
+	const pw = pageSize!.w;
+	const ph = pageSize!.h;
+	const pad = 2;
+	let dropped = 0;
+	const keep = new Uint8Array(n);
+	let lastDropped = false;
+	for (let i = 0; i < n; i++) {
+		const off = i * 4;
+		const l = boxes[off]!;
+		const t = boxes[off + 1]!;
+		const r = boxes[off + 2]!;
+		const b = boxes[off + 3]!;
+		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) {
+			dropped++;
+			lastDropped = true;
+			continue;
+		}
+		const hasBox = r > l || b > t;
+		if (!hasBox) {
+			const c = codes[i]!;
+			// Drop generated spaces/tabs belonging to a culled off-page run; keep real newlines.
+			if (c === 0x0a || c === 0x0d) {
+				lastDropped = false;
+				keep[i] = 1;
+				continue;
+			}
+			if (lastDropped) {
+				dropped++;
+				continue;
+			}
+			keep[i] = 1;
+			continue;
+		}
+		const cx = (l + r) * 0.5;
+		const cy = (t + b) * 0.5;
+		if (cx < -pad || cx > pw + pad || cy < -pad || cy > ph + pad || r <= 0 || l >= pw || b <= 0 || t >= ph) {
+			dropped++;
+			lastDropped = true;
+			continue;
+		}
+		lastDropped = false;
+		keep[i] = 1;
+		boxes[off] = l < 0 ? 0 : l > pw ? pw : l;
+		boxes[off + 1] = t < 0 ? 0 : t > ph ? ph : t;
+		boxes[off + 2] = r < 0 ? 0 : r > pw ? pw : r;
+		boxes[off + 3] = b < 0 ? 0 : b > ph ? ph : b;
+	}
+
+	if (dropped === 0) return { codes, boxes };
+	const outN = n - dropped;
+	const outCodes = new Uint32Array(outN);
+	const outBoxes = new Float32Array(outN * 4);
+	let w = 0;
+	for (let i = 0; i < n; i++) {
+		if (!keep[i]) continue;
+		outCodes[w] = codes[i]!;
+		const src = i * 4;
+		const dst = w * 4;
+		outBoxes[dst] = boxes[src]!;
+		outBoxes[dst + 1] = boxes[src + 1]!;
+		outBoxes[dst + 2] = boxes[src + 2]!;
+		outBoxes[dst + 3] = boxes[src + 3]!;
+		w++;
+	}
+	return { codes: outCodes, boxes: outBoxes };
+}
+
+/** Unicode code and sanitized loose box (l, t, r, b; zero for generated chars) of every visible char on a loaded page. */
+export function readCharBoxes(
+	P: Pdfium,
+	heap: () => Uint8Array,
+	page: number,
+	xf: Xf,
+	pageSize?: { w: number; h: number },
+): { codes: Uint32Array; boxes: Float32Array } {
 	const tp = loadTextPage(P, page);
 	const n = Math.max(0, P.FPDFText_CountChars(tp));
 	const codes = new Uint32Array(n);
@@ -121,5 +374,5 @@ export function readCharBoxes(P: Pdfium, heap: () => Uint8Array, page: number, x
 	}
 	P.pdfium.wasmExports.free(rect);
 	P.FPDFText_ClosePage(tp);
-	return { codes, boxes };
+	return sanitizeCharBoxes(codes, boxes, pageSize);
 }
