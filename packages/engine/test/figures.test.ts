@@ -1076,3 +1076,99 @@ test("multi-panel figures merge stacked sub-panel rows across axis labels and su
 	assert.ok(rightFig && rightFig.rect.x >= 295, `Figure 2 must keep its right-column image, got ${JSON.stringify(rightFig?.rect)}`);
 	assert.ok(leftTab && leftTab.rect.x < 100, `Table 1 must stay in left column, got ${JSON.stringify(leftTab?.rect)}`);
 });
+
+test("uncaptioned full-page vector frames (>= 85% page area) and post-absorb oversized boxes are dropped without hiding captioned or off-page-bleeding figures", () => {
+	// 1) Clustered multi-path cover/slide background covering 90.3% of the page (each individual tile < 85%) must be dropped.
+	const tiles: Box[] = [];
+	for (let r = 0; r < 4; r++) {
+		for (let c = 0; c < 3; c++) {
+			tiles.push([15 + c * 194, 20 + r * 188, 15 + (c + 1) * 194, 20 + (r + 1) * 188]);
+		}
+	}
+	const cover = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [],
+		paths: tiles,
+		lines: [line("Annual Report 2024", 120, 120, 260, 24)],
+	});
+	assert.equal(cover.length, 0, "clustered full-page uncaptioned vector background is dropped");
+
+	// 2a) Uncaptioned image just under 70% whose absorbText expansion pushes it past SCAN_AREA_FRACTION (70%) is dropped.
+	const scanExpanded = detectFigures({
+		page: 0,
+		w: 600,
+		h: 800,
+		images: [[40, 50, 560, 680]], // 520 x 630 = 327,600 (68.25% < 70%)
+		paths: [],
+		lines: [
+			line("10", 280, 684, 30, 12), // ring 1 -> y1=696
+			line("Axis", 280, 700, 40, 12), // ring 2 -> y1=712, area = 520 x 662 = 344,240 (71.7% >= 70%)
+		],
+	});
+	assert.equal(scanExpanded.length, 0, "uncaptioned image expanded past 70% by absorbText is dropped");
+
+	// 2b) Uncaptioned vector cluster just under 85% whose horizontal absorbText expansion pushes it past MAX_AREA_FRACTION (85%) is dropped.
+	const vecHPaths: Box[] = Array.from({ length: 8 }, (_, k): Box => [
+		30,
+		40 + k * 90,
+		580,
+		130 + k * 90,
+	]); // union [30, 40, 580, 760] = 550 x 720 = 396,000 (82.5% < 85%)
+	const vecHExpanded = detectFigures({
+		page: 0,
+		w: 600,
+		h: 800,
+		images: [],
+		paths: vecHPaths,
+		lines: [
+			line("y1", 16, 400, 12, 10), // ring 1 -> x0=16
+			line("L", 2, 400, 10, 10), // ring 2 -> x0=2, width=578 -> 578 x 720 = 416,160 (86.7% >= 85%)
+		],
+	});
+	assert.equal(vecHExpanded.length, 0, "uncaptioned vector region expanded past 85% by absorbText is dropped");
+
+	// 3a) Off-page bleed (vector): raw union is 1420x400 = 568,000 (118.3% >= 85%), clipped visible area is 420x400 = 168,000 (35.0%) -> kept!
+	const bleedPaths: Box[] = Array.from({ length: 8 }, (_, k): Box => [
+		-1000 + k * 2,
+		150 + k * 50,
+		420,
+		200 + k * 50,
+	]);
+	const bleed = detectFigures({
+		page: 0,
+		w: 600,
+		h: 800,
+		images: [],
+		paths: bleedPaths,
+		lines: [],
+	});
+	assert.equal(bleed.length, 1, "visible 35% vector figure with 118% raw off-page bleed is preserved");
+
+	// 3b) Off-page bleed (image): raw image is 760x480 = 364,800 (76.0% >= 70%, < 85%), clipped visible area is 360x480 = 172,800 (36.0%) -> kept!
+	const bleedImg = detectFigures({
+		page: 0,
+		w: 600,
+		h: 800,
+		images: [[-400, 150, 360, 630]],
+		paths: [],
+		lines: [],
+	});
+	assert.equal(bleedImg.length, 1, "visible 36% image with 76% raw off-page bleed is preserved");
+
+	// 4) Full-page captioned figure (>= 85% page area) stays preserved!
+	const fullCap = detectFigures({
+		page: 0,
+		w: 600,
+		h: 800,
+		images: [
+			[20, 20, 580, 380],
+			[20, 382, 580, 750],
+		],
+		paths: [],
+		lines: [line("Figure 1: Full-page multi-panel architecture overview.", 20, 760, 480, 12)],
+	});
+	assert.equal(fullCap.length, 1, "full-page captioned figure is preserved");
+	assert.equal(fullCap[0]!.label, "Figure 1");
+});

@@ -1249,6 +1249,13 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		}
 	}
 
+	const clipToPage = (b: Box): Box => [
+		Math.max(0, b[0]),
+		Math.max(0, b[1]),
+		Math.min(w, b[2]),
+		Math.min(h, b[3]),
+	];
+
 	for (const region of regions) {
 		if (claimed.has(region)) continue;
 		const b = region.box;
@@ -1262,8 +1269,10 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 			continue;
 		// Journal banners and footer logos
 		if (bh < 0.1 * h && (b[3] < 0.15 * h || b[1] > 0.9 * h)) continue;
+		const clippedArea = area(clipToPage(b));
+		if (clippedArea >= MAX_AREA_FRACTION * pageArea) continue;
 		const image = region.imageArea >= 0.5 * area(b);
-		if (image && area(b) >= SCAN_AREA_FRACTION * pageArea) continue;
+		if (image && clippedArea >= SCAN_AREA_FRACTION * pageArea) continue;
 		if (!image && region.paths - region.rules < MIN_UNCAPTIONED_PATHS) continue;
 		if (underText(b)) continue;
 		figures.push({ box: b, kind: "vector", image, region });
@@ -1271,14 +1280,17 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 
 	const out: PageFigure[] = [];
 	for (const f of figures) {
-		let box = absorbText(f.box, input.lines, captionLines, h, f.caption?.box);
-		box = [
-			Math.max(0, box[0]),
-			Math.max(0, box[1]),
-			Math.min(w, box[2]),
-			Math.min(h, box[3]),
-		];
+		let box = clipToPage(
+			absorbText(f.box, input.lines, captionLines, h, f.caption?.box),
+		);
 		if (box[2] - box[0] < 8 || box[3] - box[1] < 8) continue;
+		const boxArea = area(box);
+		if (
+			!f.caption &&
+			(boxArea >= MAX_AREA_FRACTION * pageArea ||
+				(f.image && boxArea >= SCAN_AREA_FRACTION * pageArea))
+		)
+			continue;
 		const kind: FigureKind =
 			f.kind === "table" ? "table" : f.image ? "image" : "vector";
 		out.push({
