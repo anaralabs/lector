@@ -1132,7 +1132,14 @@ test("onMemoryCheck fires before pump() so a bloated offscreen lane is recycled 
 	const beforeFailIdles = idles;
 	doomed2.reply({ t: "error", message: "worker load failed", code: "wasm", phase: "engine-load" });
 	assert.equal(idles, beforeFailIdles + 1, "loadFailed retiring a restarting lane triggers onIdle when pending === 0");
-	// Now allowIdleVisible=true can recycle a sole visible-page holder when truly idle (fresh1 grew +40 MiB to 160 MiB).
-	assert.equal(pool.recycleBloated(200 * MB, new Set([3]), false, 96 * MB, true), true, "after failed recycle retires, truly-idle allowIdleVisible=true recycles bloated visible-page holder");
+	// Put page 11 exclusively on one lane (while the other holds page 3) so both ready lanes are sole holders of visible pages [3, 11]:
+	// allowIdleVisible=false must refuse, and allowIdleVisible=true must recycle the heavier bloated one when truly idle.
+	pool.request("p11-sole", 10, { t: "tile", page: 11, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	const p11Lane = [fresh0, fresh1].find((p) => p.busy?.page === 11)!;
+	// 200 MiB >= WASM_CACHE_HARD_BYTES (192 MiB) shrinks p11Lane's LRU to [11] only, making [11] and [3] strictly disjoint sole holders.
+	p11Lane.reply({ t: "tile", id: p11Lane.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 5, heap: 200 * MB, wasmBytes: 200 * MB, cacheBytes: 0 });
+	assert.equal(pool.recycleBloated(200 * MB, new Set([3, 11]), false, 96 * MB, false), false, "sole visible-page holders must not recycle when allowIdleVisible=false");
+	assert.equal(pool.recycleBloated(200 * MB, new Set([3, 11]), false, 96 * MB, true), true, "after failed recycle retires, truly-idle allowIdleVisible=true recycles sole visible-page holder");
 	assert.equal(restarts.length, 4);
 });
