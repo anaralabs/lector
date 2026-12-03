@@ -11,6 +11,19 @@ const INK_MASK_ALPHA_MIN = 32;
 const INK_MASK_VISIBLE_MAX_FRACTION = 0.45;
 const INK_MASK_DARK_MIN_FRACTION = 0.55;
 const INK_MASK_SATURATED_MAX_FRACTION = 0.2;
+const CLEARTYPE_OPAQUE_MAX_FRACTION = 0.25;
+const CLEARTYPE_VISIBLE_MAX_FRACTION = 0.62;
+const CLEARTYPE_H5_SAT_MAX_FRACTION = 0.1;
+const CLEARTYPE_H5_SAT_COLLAPSE_RATIO = 0.35;
+const CLEARTYPE_MEAN_DELTA_MAX = 16;
+const CLEARTYPE_MEAN_LUMA_MAX = 155;
+const CLEARTYPE_H5_DARK_LUMA_MAX = 165;
+const CLEARTYPE_H5_DARK_MIN_FRACTION = 0.7;
+const MONO_STRIP_CHROMA_MAX_DELTA = 24;
+const MONO_STRIP_WHITE_MIN_FRACTION = 0.55;
+const MONO_STRIP_DARK_MIN_FRACTION = 0.03;
+const MONO_STRIP_BIMODAL_MIN_FRACTION = 0.72;
+const MONO_STRIP_BORDER_WHITE_MIN_FRACTION = 0.5;
 const VIVID_CHROMA_MIN_DELTA = 48;
 const SAMPLE_PX = 64;
 const INK_MAX = 100;
@@ -141,7 +154,8 @@ export function classifyScanImage(b: BitmapView): ImageToneKind {
 		if (
 			ink >= 1 &&
 			((pwFrac >= DIAGRAM_WHITE_MIN_FRACTION && bwFrac >= DIAGRAM_BORDER_WHITE_MIN_FRACTION && satFrac <= DIAGRAM_SATURATED_MAX_FRACTION) ||
-				(satFrac === 0 && pwFrac >= DIAGRAM_MONO_WHITE_MIN_FRACTION && bwFrac >= DIAGRAM_MONO_BORDER_WHITE_MIN_FRACTION))
+				(satFrac === 0 && pwFrac >= DIAGRAM_MONO_WHITE_MIN_FRACTION && bwFrac >= DIAGRAM_MONO_BORDER_WHITE_MIN_FRACTION) ||
+				(satFrac === 0 && isOpaqueMonoBimodal(b, ix, iy, w, h)))
 		) {
 			return "diagram";
 		}
@@ -150,18 +164,152 @@ export function classifyScanImage(b: BitmapView): ImageToneKind {
 		}
 		return "photo";
 	}
-	if (
-		alpha &&
-		bpp === 4 &&
-		pxTotal > 0 &&
-		pxVisible > 0 &&
-		pxVisible / pxTotal <= INK_MASK_VISIBLE_MAX_FRACTION &&
-		pxDarkVisible / pxVisible >= INK_MASK_DARK_MIN_FRACTION &&
-		pxSatVisible / pxVisible <= INK_MASK_SATURATED_MAX_FRACTION
-	) {
-		return "ink-mask";
+	if (alpha && bpp === 4 && pxTotal > 0 && pxVisible > 0) {
+		const satRatio = pxSatVisible / pxVisible;
+		if (
+			pxVisible / pxTotal <= INK_MASK_VISIBLE_MAX_FRACTION &&
+			pxDarkVisible / pxVisible >= INK_MASK_DARK_MIN_FRACTION &&
+			satRatio <= INK_MASK_SATURATED_MAX_FRACTION
+		) {
+			return "ink-mask";
+		}
+		if (satRatio >= INK_MASK_SATURATED_MAX_FRACTION && isClearTypeInkMask(b, ix, iy, w, h)) {
+			return "ink-mask";
+		}
 	}
 	return "photo";
+}
+
+/**
+ * Fallback for opaque strictly-achromatic white-background text/equation strips and B&W schematics
+ * whose thin strokes get smeared by the 64px block grid above. Samples up to ~128x128 pixels directly
+ * and requires pixel-level achromaticity plus a crisp bimodal white + dark-ink distribution.
+ */
+function isOpaqueMonoBimodal(b: BitmapView, ix: number, iy: number, w: number, h: number): boolean {
+	const { data, offset, stride, bpp, alpha } = b;
+	const stepX = Math.max(1, Math.floor(w / 128));
+	const stepY = Math.max(1, Math.floor(h / 128));
+	const lastX = Math.floor((w - 1) / stepX) * stepX;
+	const lastY = Math.floor((h - 1) / stepY) * stepY;
+	let total = 0;
+	let white = 0;
+	let dark = 0;
+	let borderTotal = 0;
+	let borderWhite = 0;
+	for (let y = 0; y < h; y += stepY) {
+		const row = offset + (iy + y) * stride;
+		const onRowBorder = y === 0 || y === lastY;
+		for (let x = 0; x < w; x += stepX) {
+			const o = row + (ix + x) * bpp;
+			if (alpha && bpp === 4 && data[o + 3]! < 250) continue;
+			const r = bpp === 1 ? data[o]! : data[o + 2]!;
+			const g = bpp === 1 ? r : data[o + 1]!;
+			const bl = bpp === 1 ? r : data[o]!;
+			const max = r > g ? (r > bl ? r : bl) : g > bl ? g : bl;
+			const min = r < g ? (r < bl ? r : bl) : g < bl ? g : bl;
+			if (max - min > MONO_STRIP_CHROMA_MAX_DELTA) return false;
+			total++;
+			const isWhite = min > 215;
+			if (isWhite) white++;
+			else if (max < INK_MAX) dark++;
+			if (onRowBorder || x === 0 || x === lastX) {
+				borderTotal++;
+				if (isWhite) borderWhite++;
+			}
+		}
+	}
+	if (!total || !borderTotal) return false;
+	const whiteFrac = white / total;
+	const darkFrac = dark / total;
+	return (
+		whiteFrac >= MONO_STRIP_WHITE_MIN_FRACTION &&
+		darkFrac >= MONO_STRIP_DARK_MIN_FRACTION &&
+		whiteFrac + darkFrac >= MONO_STRIP_BIMODAL_MIN_FRACTION &&
+		borderWhite / borderTotal >= MONO_STRIP_BORDER_WHITE_MIN_FRACTION
+	);
+}
+
+/**
+ * Fallback for transparent ClearType subpixel-antialiased RGB + /SMask equation/text bitmaps.
+ * Windows ClearType puts vivid orange/cyan 1px fringes on opposing sides of thin black strokes
+ * that fail raw pixel saturation, but cancel locally under a 5px horizontal alpha-weighted box filter
+ * (unlike multi-pixel two-color logos whose saturation stays high after 5px horizontal smoothing).
+ */
+function isClearTypeInkMask(b: BitmapView, ix: number, iy: number, w: number, h: number): boolean {
+	const { data, offset, stride, width } = b;
+	const stepX = Math.max(1, Math.floor(w / 256));
+	const stepY = Math.max(1, Math.floor(h / 64));
+	let total = 0;
+	let opq = 0;
+	let vis = 0;
+	let rawSat = 0;
+	let h5Sat = 0;
+	let h5Dark = 0;
+	let sumR = 0;
+	let sumG = 0;
+	let sumB = 0;
+	let sumA = 0;
+	for (let y = 0; y < h; y += stepY) {
+		const row = offset + (iy + y) * stride;
+		for (let x = 0; x < w; x += stepX) {
+			const cx = ix + x;
+			const o = row + cx * 4;
+			const al = data[o + 3]!;
+			total++;
+			if (al >= 250) opq++;
+			if (al < INK_MASK_ALPHA_MIN) continue;
+			vis++;
+			const r = data[o + 2]!;
+			const g = data[o + 1]!;
+			const bl = data[o]!;
+			const max = r > g ? (r > bl ? r : bl) : g > bl ? g : bl;
+			const min = r < g ? (r < bl ? r : bl) : g < bl ? g : bl;
+			if (max > 60 && max - min > VIVID_CHROMA_MIN_DELTA && (max - min) * 20 > max * 7) rawSat++;
+			sumR += r * al;
+			sumG += g * al;
+			sumB += bl * al;
+			sumA += al;
+			const kMin = cx > 2 ? cx - 2 : 0;
+			const kMax = cx + 2 < width ? cx + 2 : width - 1;
+			let wR = 0;
+			let wG = 0;
+			let wB = 0;
+			let wA = 0;
+			for (let kx = kMin; kx <= kMax; kx++) {
+				const ko = row + kx * 4;
+				const ka = data[ko + 3]!;
+				if (ka < INK_MASK_ALPHA_MIN) continue;
+				wR += data[ko + 2]! * ka;
+				wG += data[ko + 1]! * ka;
+				wB += data[ko]! * ka;
+				wA += ka;
+			}
+			const sr = wR / wA;
+			const sg = wG / wA;
+			const sb = wB / wA;
+			const sMax = sr > sg ? (sr > sb ? sr : sb) : sg > sb ? sg : sb;
+			const sMin = sr < sg ? (sr < sb ? sr : sb) : sg < sb ? sg : sb;
+			if (sMax > 60 && sMax - sMin > VIVID_CHROMA_MIN_DELTA && (sMax - sMin) * 20 > sMax * 7) h5Sat++;
+			if (0.299 * sr + 0.587 * sg + 0.114 * sb < CLEARTYPE_H5_DARK_LUMA_MAX) h5Dark++;
+		}
+	}
+	if (!total || !vis || !sumA) return false;
+	if (opq / total > CLEARTYPE_OPAQUE_MAX_FRACTION || vis / total > CLEARTYPE_VISIBLE_MAX_FRACTION) return false;
+	const rawSatFrac = rawSat / vis;
+	const h5SatFrac = h5Sat / vis;
+	if (
+		rawSatFrac < INK_MASK_SATURATED_MAX_FRACTION ||
+		h5SatFrac > CLEARTYPE_H5_SAT_MAX_FRACTION ||
+		h5SatFrac > rawSatFrac * CLEARTYPE_H5_SAT_COLLAPSE_RATIO
+	) {
+		return false;
+	}
+	const mr = sumR / sumA;
+	const mg = sumG / sumA;
+	const mb = sumB / sumA;
+	const meanDelta = Math.max(mr, mg, mb) - Math.min(mr, mg, mb);
+	const meanLuma = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+	return meanDelta <= CLEARTYPE_MEAN_DELTA_MAX && meanLuma <= CLEARTYPE_MEAN_LUMA_MAX && h5Dark / vis >= CLEARTYPE_H5_DARK_MIN_FRACTION;
 }
 
 /**
@@ -471,7 +619,8 @@ export function mayBeStencilMask(b: BitmapView): boolean {
 }
 
 function inset(n: number) {
-	if (n < 24) return Math.min(1, Math.floor((n - 1) / 4));
+	if (n < 16) return Math.min(1, Math.floor((n - 1) / 4));
+	if (n < 48) return Math.min(2, Math.floor((n - 1) / 8));
 	return Math.min(
 		Math.floor((n - 1) / 2),
 		Math.max(EDGE_MIN_PX, Math.ceil(n * EDGE_FRACTION)),
