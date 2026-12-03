@@ -22,6 +22,7 @@ const CLEARTYPE_H5_DARK_MIN_FRACTION = 0.7;
 const MONO_STRIP_CHROMA_MAX_DELTA = 24;
 const MONO_STRIP_WHITE_MIN_FRACTION = 0.55;
 const MONO_STRIP_DARK_MIN_FRACTION = 0.03;
+const MONO_STRIP_FOREGROUND_DARK_MIN_FRACTION = 0.2;
 const MONO_STRIP_BIMODAL_MIN_FRACTION = 0.72;
 const MONO_STRIP_BORDER_WHITE_MIN_FRACTION = 0.5;
 const VIVID_CHROMA_MIN_DELTA = 48;
@@ -221,9 +222,12 @@ function isOpaqueMonoBimodal(b: BitmapView, ix: number, iy: number, w: number, h
 	if (!total || !borderTotal) return false;
 	const whiteFrac = white / total;
 	const darkFrac = dark / total;
+	const nonWhite = total - white;
 	return (
 		whiteFrac >= MONO_STRIP_WHITE_MIN_FRACTION &&
 		darkFrac >= MONO_STRIP_DARK_MIN_FRACTION &&
+		nonWhite > 0 &&
+		dark / nonWhite >= MONO_STRIP_FOREGROUND_DARK_MIN_FRACTION &&
 		whiteFrac + darkFrac >= MONO_STRIP_BIMODAL_MIN_FRACTION &&
 		borderWhite / borderTotal >= MONO_STRIP_BORDER_WHITE_MIN_FRACTION
 	);

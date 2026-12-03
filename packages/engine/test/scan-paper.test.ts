@@ -433,19 +433,22 @@ test("ClearType subpixel-antialiased transparent equations classify as ink-mask 
 	);
 	assert.equal(classifyScanImage(darkCutout), "photo");
 
-	// Adversarial 4096x4096 transparent ClearType fallback stays well under 50ms.
+	// Adversarial 4096x4096 transparent ClearType fallback (coprime row/column strides 17 and 11 so both
+	// the main pass and isClearTypeInkMask sample balanced triplets and run the full 5px window loop).
 	const bigCt = new Uint8Array(4096 * 4096 * 4);
-	for (let y = 16; y < 4080; y += 64) {
-		for (let x = 16; x < 4080; x += 16) {
-			const o = (y * 4096 + x) * 4;
-			bigCt[o] = 0;
-			bigCt[o + 1] = 102;
-			bigCt[o + 2] = 180;
-			bigCt[o + 3] = 180;
+	for (let y = 123; y < 3973; y += 17) {
+		const row = y * 4096 * 4;
+		for (let x = 123; x < 3960; x += 11) {
+			const o0 = row + x * 4;
+			bigCt[o0] = 0; bigCt[o0 + 1] = 102; bigCt[o0 + 2] = 180; bigCt[o0 + 3] = 180;
+			const o1 = o0 + 4;
+			bigCt[o1] = 20; bigCt[o1 + 1] = 20; bigCt[o1 + 2] = 20; bigCt[o1 + 3] = 255;
+			const o2 = o1 + 4;
+			bigCt[o2] = 255; bigCt[o2 + 1] = 182; bigCt[o2 + 2] = 102; bigCt[o2 + 3] = 180;
 		}
 	}
 	const t0 = performance.now();
-	assert.equal(classifyScanImage({ data: bigCt, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "photo");
+	assert.equal(classifyScanImage({ data: bigCt, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "ink-mask");
 	assert.ok(performance.now() - t0 < 50, "ClearType fallback on 4096x4096 must stay under 50ms");
 });
 
@@ -465,13 +468,26 @@ test("opaque strictly-achromatic wide thin text strips classify as diagram while
 	});
 	assert.equal(classifyScanImage(compactStrip), "diagram");
 
-	// Opaque white-background strip with a subtle colored accent (max-min > 24): must NOT classify as monochrome diagram.
-	const tintedStrip = bitmap(240, 27, 4, (x, y) => {
-		if (x >= 10 && x < 40 && y >= 6 && y <= 20) return [195, 140, 120, 255];
-		const inText = x >= 50 && x <= 230 && y >= 6 && y <= 20 && x % 5 === 0;
-		return inText ? [20, 20, 20, 255] : [255, 255, 255, 255];
+	// Low-chroma tinted accent ([195,160,150]: chroma=0.231 <= 0.35 passes satFrac===0, delta=45 > 24 rejected by MONO_STRIP_CHROMA_MAX_DELTA).
+	// Exact same geometry with neutral gray [168,168,168] classifies as diagram, proving the chroma guard is exercised.
+	const makeAccentStrip = (accent: [number, number, number]): BitmapView =>
+		bitmap(240, 27, 4, (x, y) => {
+			if (x >= 10 && x < 40 && y >= 6 && y <= 20) return [accent[0], accent[1], accent[2], 255];
+			const inText = x >= 50 && x <= 230 && y >= 5 && y <= 21 && (x % 5 === 0 || (y === 13 && x % 5 < 3));
+			return inText ? [20, 20, 20, 255] : [255, 255, 255, 255];
+		});
+	assert.equal(classifyScanImage(makeAccentStrip([168, 168, 168])), "diagram");
+	assert.notEqual(classifyScanImage(makeAccentStrip([195, 160, 150])), "diagram");
+
+	// High-key inline B&W photo with 70% bright sky (>215), 26% soft midtone subject (150), and 4% dark shadow (30):
+	// dark / non-white foreground is < 0.25, so it must NOT be reclassified as an inline diagram.
+	const highKeyMidtonePhoto = bitmap(200, 140, 4, (x, y) => {
+		if (y >= 92 && y <= 132 && x >= 12 && x <= 188) {
+			return y >= 127 ? [30, 30, 30, 255] : [150, 150, 150, 255];
+		}
+		return [230, 230, 230, 255];
 	});
-	assert.notEqual(classifyScanImage(tintedStrip), "diagram");
+	assert.notEqual(classifyScanImage(highKeyMidtonePhoto), "diagram");
 
 	// Continuous-tone grayscale photo with lots of midtones (not bimodal): must stay photo.
 	const grayPhoto = bitmap(200, 140, 4, (x, y) => {
@@ -481,21 +497,20 @@ test("opaque strictly-achromatic wide thin text strips classify as diagram while
 	});
 	assert.equal(classifyScanImage(grayPhoto), "photo");
 
-	// Adversarial 4096x4096 opaque bimodal fallback stays well under 50ms.
+	// Adversarial 4096x4096 opaque bimodal fallback: period-11 dark rows inside the inset drive pwFrac < 0.75
+	// with satFrac === 0 and ink >= 1, forcing isOpaqueMonoBimodal to execute its full ~128x128 loop.
 	const bigMono = new Uint8Array(4096 * 4096 * 4).fill(255);
-	for (let y = 100; y < 3996; y += 64) {
-		for (let x = 100; x < 3996; x += 64) {
-			const o = (y * 4096 + x) * 4;
-			bigMono[o] = 150;
-			bigMono[o + 1] = 150;
-			bigMono[o + 2] = 150;
-			bigMono[o + 3] = 255;
+	for (let y = 200; y < 3896; y++) {
+		if (y % 11 >= 3) continue;
+		const row = y * 4096 * 4;
+		for (let x = 200; x < 3896; x++) {
+			const o = row + x * 4;
+			bigMono[o] = 20;
+			bigMono[o + 1] = 20;
+			bigMono[o + 2] = 20;
 		}
 	}
-	bigMono[200 * 4096 * 4] = 20;
-	bigMono[200 * 4096 * 4 + 1] = 20;
-	bigMono[200 * 4096 * 4 + 2] = 20;
 	const t1 = performance.now();
-	classifyScanImage({ data: bigMono, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true });
+	assert.equal(classifyScanImage({ data: bigMono, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "diagram");
 	assert.ok(performance.now() - t1 < 50, "opaque bimodal fallback on 4096x4096 must stay under 50ms");
 });
