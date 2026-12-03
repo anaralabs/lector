@@ -704,3 +704,264 @@ test("parseXrefAsyncDetailed distinguishes truncated from invalid (unsupported f
 	assert.equal((await parseXrefAsyncDetailed(enc("12 0 obj\n<< /Type /XRef /Size 2"), 0, 0)).status, "truncated");
 	assert.equal((await parseXrefAsyncDetailed(enc("12 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Length 6 >>\nstre"), 0, 0)).status, "truncated");
 });
+
+test("pagePathResources prefetches simple, Type0 CID, inline, ObjStm, and nested Form XObject font streams while preserving budget priority", async () => {
+	// Page 0 references:
+	// - Simple Type1 font (obj 10) -> /Encoding 11, /ToUnicode 12, /FontDescriptor 13 -> /FontFile 14
+	// - Type0 composite font (obj 20) -> /ToUnicode 21, indirect /DescendantFonts 22 -> [23 0 R] -> /CIDToGIDMap 24, /FontDescriptor 25 -> /FontFile2 26
+	// - Type0 composite font (obj 27) -> direct /DescendantFonts [ 28 0 R ] with comment % 99 0 R -> inline /FontDescriptor << /FontFile3 29 0 R >>
+	// - Nested Form XObject (obj 30) -> /Font << /F3 31 0 R >> -> inline /FontDescriptor << /FontFile3 32 0 R >>
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font 5 0 R /XObject << /Fm1 30 0 R >> >> >>"],
+		[4, "<< /Length 80 >>\nstream\n" + "c".repeat(80) + "\nendstream"],
+		[5, "<< /F1 10 0 R /F2 20 0 R /F2b 27 0 R >>"],
+		[10, "<< /Type /Font /Subtype /Type1 /Encoding 11 0 R /ToUnicode 12 0 R /FontDescriptor 13 0 R >>"],
+		[11, "<< /Type /Encoding /Differences [65 /A] >>"],
+		[12, "<< /Length 120 >>\nstream\n" + "u".repeat(120) + "\nendstream"],
+		[13, "<< /Type /FontDescriptor /FontFile 14 0 R >>"],
+		[14, "<< /Length 4000 >>\nstream\n" + "f".repeat(4000) + "\nendstream"],
+		[20, "<< /Type /Font /Subtype /Type0 /ToUnicode 21 0 R /DescendantFonts 22 0 R >>"],
+		[21, "<< /Length 140 >>\nstream\n" + "t".repeat(140) + "\nendstream"],
+		[22, "% [fake 99 0 R]\n[ 23 0 R ] % ]"],
+		[23, "<< /Type /Font /Subtype /CIDFontType2 /CIDToGIDMap 24 0 R /FontDescriptor 25 0 R >>"],
+		[24, "<< /Length 200 >>\nstream\n" + "g".repeat(200) + "\nendstream"],
+		[25, "<< /Type /FontDescriptor /FontFile2 26 0 R >>"],
+		[26, "<< /Length 6000 >>\nstream\n" + "k".repeat(6000) + "\nendstream"],
+		[27, "<< /Type /Font /Subtype /Type0 /DescendantFonts [ % 99 0 R\n 28 0 R ] >>"],
+		[28, "<< /Type /Font /Subtype /CIDFontType0 /FontDescriptor << /Type /FontDescriptor /FontFile3 29 0 R >> >>"],
+		[29, "<< /Length 2000 >>\nstream\n" + "q".repeat(2000) + "\nendstream"],
+		[30, "<< /Type /XObject /Subtype /Form /Resources << /Font << /F3 31 0 R >> >> /Length 40 >>\nstream\n" + "x".repeat(40) + "\nendstream"],
+		[31, "<< /Type /Font /Subtype /Type1 /FontDescriptor << /Type /FontDescriptor /FontFile3 32 0 R >> >>"],
+		[32, "<< /Length 3000 >>\nstream\n" + "m".repeat(3000) + "\nendstream"],
+		[99, "<< /Length 500 >>\nstream\n" + "z".repeat(500) + "\nendstream"],
+	];
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const probed: number[] = [];
+	const trackedReader = {
+		read: async (_n: number, off: number) => bytes.subarray(off, off + 65536),
+		readMany: async (objs: [number, number][]) => {
+			for (const [id] of objs) probed.push(id);
+			return objs.map(([, off]) => bytes.subarray(off, off + 4096));
+		},
+		readHeaders: async (objs: [number, number][]) => {
+			for (const [id] of objs) probed.push(id);
+			return objs.map(([, off]) => bytes.subarray(off, off + 16384));
+		},
+	};
+	const res = await pagePathResources(xref, 0, trackedReader, {
+		fileLength: bytes.length,
+		completeXref: true,
+		xrefOffset: startxref,
+		coalesceGap: 0,
+	});
+	assert.ok(res);
+	const covers = (objNum: number) => res.spans.some(([s, e]) => s <= offsets.get(objNum)! && e > offsets.get(objNum)!);
+	for (const id of [4, 5, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]) {
+		assert.ok(covers(id), `expected object ${id} to be covered in resource spans`);
+	}
+	assert.ok(!covers(99), "commented ref 99 0 R must not be covered");
+	assert.ok(!probed.includes(99), "commented ref 99 0 R must not be probed");
+	assert.ok(!probed.includes(14) && !probed.includes(26), "binary /FontFile streams must never be probed");
+
+	// Inline /Font dict and inline CIDFont dict inside /DescendantFonts [ << ... >> ]:
+	// resolves /FontFile* without header-probing binary streams.
+	const inlineObjs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /FontDescriptor << /FontFile 14 0 R >> >> /F2 << /Type /Font /Subtype /Type0 /DescendantFonts 22 0 R >> /F3 << /Type /Font /Subtype /Type0 /DescendantFonts [ << /Type /Font /Subtype /CIDFontType2 /CIDToGIDMap 24 0 R /FontDescriptor 25 0 R >> ] >> >> >> >>"],
+		[4, "<< /Length 40 >>\nstream\n" + "c".repeat(40) + "\nendstream"],
+		[14, "<< /Length 2000 >>\nstream\n" + "f".repeat(2000) + "\nendstream"],
+		[22, "[ 23 0 R ]"],
+		[23, "<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 28 0 R >>"],
+		[28, "<< /Type /FontDescriptor /FontFile2 29 0 R >>"],
+		[29, "<< /Length 2000 >>\nstream\n" + "k".repeat(2000) + "\nendstream"],
+		[24, "<< /Length 200 >>\nstream\n" + "g".repeat(200) + "\nendstream"],
+		[25, "<< /Type /FontDescriptor /FontFile2 26 0 R >>"],
+		[26, "<< /Length 2500 >>\nstream\n" + "p".repeat(2500) + "\nendstream"],
+	];
+	const inl = pdf(inlineObjs, 1);
+	const sxInl = findStartxref(inl.bytes)!;
+	const xInl = parseXref(inl.bytes, 0, sxInl)!;
+	const inlineProbed: number[] = [];
+	const inlRes = await pagePathResources(
+		xInl,
+		0,
+		{
+			read: async (_n, off) => inl.bytes.subarray(off, off + 65536),
+			readMany: async (objs) => {
+				for (const [id] of objs) inlineProbed.push(id);
+				return objs.map(([, off]) => inl.bytes.subarray(off, off + 4096));
+			},
+		},
+		{ fileLength: inl.bytes.length, completeXref: true, xrefOffset: sxInl, coalesceGap: 0 },
+	);
+	assert.ok(inlRes);
+	for (const id of [14, 23, 24, 25, 26, 29]) {
+		assert.ok(
+			inlRes.spans.some(([s, e]) => s <= inl.offsets.get(id)! && e > inl.offsets.get(id)!),
+			`inline font graph must cover obj ${id}`,
+		);
+	}
+	assert.ok(!inlineProbed.includes(14) && !inlineProbed.includes(24) && !inlineProbed.includes(26), "binary streams from inline font/CIDFont dicts must not be probed");
+
+	// Non-vacuous budget priority: /XObject (3,500 B at a LOWER offset) fits individually in maxBytes (5,000 B),
+	// yet /FontFile (4,000 B at a HIGHER offset) MUST win over /XObject!
+	const objectsPriority: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 10 0 R >> /XObject << /Img 40 0 R >> >> >>"],
+		[4, "<< /Length 100 >>\nstream\n" + "c".repeat(100) + "\nendstream"],
+		[40, "<< /Type /XObject /Subtype /Image /Length 3500 >>\nstream\n" + "i".repeat(3500) + "\nendstream"],
+		[10, "<< /Type /Font /Subtype /Type1 /FontDescriptor 13 0 R >>"],
+		[13, "<< /Type /FontDescriptor /FontFile 14 0 R >>"],
+		[14, "<< /Length 4000 >>\nstream\n" + "f".repeat(4000) + "\nendstream"],
+	];
+	const p2 = pdf(objectsPriority, 1);
+	const sx2 = findStartxref(p2.bytes)!;
+	const x2 = parseXref(p2.bytes, 0, sx2)!;
+	const tight = await pagePathResources(x2, 0, reader(p2.bytes), {
+		fileLength: p2.bytes.length,
+		completeXref: true,
+		xrefOffset: sx2,
+		coalesceGap: 0,
+		maxBytes: 5000,
+	});
+	assert.ok(tight);
+	assert.ok(tight.spans.some(([s, e]) => s <= p2.offsets.get(4)! && e > p2.offsets.get(4)!), "/Contents preserved under tight budget");
+	assert.ok(tight.spans.some(([s, e]) => s <= p2.offsets.get(14)! && e > p2.offsets.get(14)!), "higher-offset /FontFile wins over lower-offset /XObject");
+	assert.ok(!tight.spans.some(([s, e]) => s <= p2.offsets.get(40)! && e > p2.offsets.get(40)!), "lower-offset /XObject yields to reserved /FontFile");
+
+	// Multi-font scale: 45 Type0 fonts with indirect /DescendantFonts arrays must not starve /FontFile2 or CIDFont budgets.
+	const scaleObjs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, `<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << ${Array.from({ length: 45 }, (_, i) => `/F${i} ${100 + i * 7} 0 R`).join(" ")} >> >> >>`],
+		[4, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"],
+	];
+	for (let i = 0; i < 45; i++) {
+		const b = 100 + i * 7;
+		scaleObjs.push([b, `<< /Type /Font /Subtype /Type0 /ToUnicode ${b + 1} 0 R /DescendantFonts ${b + 2} 0 R >>`]);
+		scaleObjs.push([b + 1, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"]);
+		scaleObjs.push([b + 2, `[ ${b + 3} 0 R ]`]);
+		scaleObjs.push([b + 3, `<< /Type /Font /Subtype /CIDFontType2 /CIDToGIDMap ${b + 4} 0 R /FontDescriptor ${b + 5} 0 R >>`]);
+		scaleObjs.push([b + 4, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"]);
+		scaleObjs.push([b + 5, `<< /Type /FontDescriptor /FontFile2 ${b + 6} 0 R >>`]);
+		scaleObjs.push([b + 6, "<< /Length 200 >>\nstream\n" + "a".repeat(200) + "\nendstream"]);
+	}
+	const sc = pdf(scaleObjs, 1);
+	const sxSc = findStartxref(sc.bytes)!;
+	const xSc = parseXref(sc.bytes, 0, sxSc)!;
+	const scRes = await pagePathResources(xSc, 0, reader(sc.bytes), { fileLength: sc.bytes.length, completeXref: true, xrefOffset: sxSc, coalesceGap: 0 });
+	assert.ok(scRes);
+	let coveredFiles = 0;
+	for (let i = 0; i < 45; i++) {
+		const off = sc.offsets.get(100 + i * 7 + 6)!;
+		if (scRes.spans.some(([s, e]) => s <= off && e > off)) coveredFiles++;
+	}
+	assert.equal(coveredFiles, 45, `all 45 Type0 /FontFile2 streams must be covered without budget starvation, got ${coveredFiles}`);
+
+	// Compressed /ObjStm font dict & descriptor resolve cleanly and cover their ObjStm container + FontFile2.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const stmEntries: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 10 0 R >> >> >>"],
+		[10, "<< /Type /Font /Subtype /Type1 /FontDescriptor 11 0 R >>"],
+		[11, "<< /Type /FontDescriptor /FontFile2 12 0 R >>"],
+	];
+	let hdr = "";
+	let body = "";
+	for (const [id, text] of stmEntries) {
+		hdr += `${id} ${body.length} `;
+		body += `${text}\n`;
+	}
+	const defl = new Uint8Array(deflateSync(enc(hdr + body)));
+	const stmHead = enc(`20 0 obj\n<< /Type /ObjStm /N ${stmEntries.length} /First ${hdr.length} /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+	const stmTail = enc(`\nendstream\nendobj\n`);
+	const stmBuf = new Uint8Array(stmHead.length + defl.length + stmTail.length);
+	stmBuf.set(stmHead, 0);
+	stmBuf.set(defl, stmHead.length);
+	stmBuf.set(stmTail, stmHead.length + defl.length);
+	const obj4 = enc("4 0 obj\n<< /Length 10 >>\nstream\n0123456789\nendstream\nendobj\n");
+	const obj12 = enc("12 0 obj\n<< /Length 400 >>\nstream\n" + "f".repeat(400) + "\nendstream\nendobj\n");
+	const stmXref = {
+		offsets: new Map([[20, 100], [4, 2000], [12, 4000]]),
+		compressed: new Map<number, [number, number]>([[1, [20, 0]], [2, [20, 1]], [3, [20, 2]], [10, [20, 3]], [11, [20, 4]]]),
+		trailer: "<< /Root 1 0 R >>",
+	};
+	const stmRes = await pagePathResources(
+		stmXref,
+		0,
+		{
+			read: async (id) => (id === 20 ? stmBuf : id === 4 ? obj4 : id === 12 ? obj12 : null),
+			readMany: async (list) => list.map(([id]) => (id === 20 ? stmBuf : id === 4 ? obj4 : id === 12 ? obj12 : null)),
+		},
+		{ fileLength: 6000, completeXref: true, coalesceGap: 0 },
+	);
+	assert.ok(stmRes);
+	assert.ok(stmRes.spans.some(([s, e]) => s <= 4000 && e > 4000), "ObjStm font chain must cover /FontFile2 at 4000");
+
+	// Regression: `<<` inside `[ ... ]` (Page /Annots and indirect /DescendantFonts with `>` / `%` / `]` in literal strings)
+	// and >4 KiB CIDFont dict truncated after /FontDescriptor by 4 KiB readMany.
+	const edgeObjs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [ << /Contents (score > 50%) >> ] /Resources << /Font << /F1 10 0 R /F2 20 0 R >> >> >>"],
+		[4, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"],
+		[10, "<< /Type /Font /Subtype /Type0 /DescendantFonts 11 0 R >>"],
+		[11, "[ << /CIDSystemInfo << /Ordering (a > ] b) >> /FontDescriptor 12 0 R >> ]"],
+		[12, "<< /Type /FontDescriptor /FontFile2 13 0 R >>"],
+		[13, "<< /Length 400 >>\nstream\n" + "a".repeat(400) + "\nendstream"],
+		[20, "<< /Type /Font /Subtype /Type0 /DescendantFonts [ 21 0 R ] >>"],
+		// 6 KiB CIDFont dict: /CIDToGIDMap and /FontDescriptor precede /W [...]; 4 KiB readMany truncates /W!
+		[21, `<< /BaseFont /ABC+Big /CIDToGIDMap 22 0 R /FontDescriptor 23 0 R /Subtype /CIDFontType2 /Type /Font /W [ 0 [ ${Array.from({ length: 1600 }, () => "500").join(" ")} ] ] >>`],
+		[22, "<< /Length 120 >>\nstream\n" + "g".repeat(120) + "\nendstream"],
+		[23, "<< /Type /FontDescriptor /FontFile2 24 0 R >>"],
+		[24, "<< /Length 500 >>\nstream\n" + "b".repeat(500) + "\nendstream"],
+	];
+	const ed = pdf(edgeObjs, 1);
+	const sxEd = findStartxref(ed.bytes)!;
+	const xEd = parseXref(ed.bytes, 0, sxEd)!;
+	const edRes = await pagePathResources(xEd, 0, reader(ed.bytes), { fileLength: ed.bytes.length, completeXref: true, xrefOffset: sxEd, coalesceGap: 0 });
+	assert.ok(edRes);
+	for (const id of [13, 22, 23, 24]) {
+		assert.ok(
+			edRes.spans.some(([s, e]) => s <= ed.offsets.get(id)! && e > ed.offsets.get(id)!),
+			`edge case font object ${id} must be covered despite inline << in [] and 4 KiB truncated /W`,
+		);
+	}
+
+	// Non-vacuous adversarial check: 64 x 14 KiB large /Widths font dicts + 200 cyclic refs under 16 KiB reader
+	// must actually run Stage 2 and stay well under 50 ms.
+	const widths = Array.from({ length: 3500 }, () => "500").join(" ");
+	const bigObjs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, `<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << ${Array.from({ length: 200 }, (_, i) => `/F${i} ${100 + i} 0 R`).join(" ")} >> >> >>`],
+		[4, "<< /Length 20 >>\nstream\n01234567890123456789\nendstream"],
+	];
+	for (let i = 0; i < 200; i++) {
+		bigObjs.push([100 + i, `<< /Type /Font /Subtype /Type0 /Widths [${widths}] /DescendantFonts [${100 + ((i + 1) % 200)} 0 R] /FontDescriptor ${100 + i} 0 R >>`]);
+	}
+	const adv = pdf(bigObjs, 1);
+	const sxAdv = findStartxref(adv.bytes)!;
+	const xAdv = parseXref(adv.bytes, 0, sxAdv)!;
+	let advReadManyBatches = 0;
+	const advReader = {
+		read: async (_n: number, off: number) => adv.bytes.subarray(off, off + 65536),
+		readMany: async (objs: [number, number][]) => {
+			advReadManyBatches++;
+			return objs.map(([, off]) => adv.bytes.subarray(off, off + 16384));
+		},
+	};
+	const t0 = performance.now();
+	const advRes = await pagePathResources(xAdv, 0, advReader, { fileLength: adv.bytes.length, completeXref: true, xrefOffset: sxAdv });
+	const ms = performance.now() - t0;
+	assert.ok(advRes);
+	assert.ok(advReadManyBatches >= 2, `adversarial cyclic font test must execute Stage 2 (got ${advReadManyBatches} batches)`);
+	assert.ok(ms < 50, `64x14KiB + 200 cyclic fonts took ${ms.toFixed(2)}ms (budget 50ms)`);
+});

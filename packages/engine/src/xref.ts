@@ -593,6 +593,8 @@ const DEFAULT_MAX_RESOURCE_BYTES = 12 * 1024 * 1024;
 const DEFAULT_MAX_SINGLE_RESOURCE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_COALESCE_GAP = 64 * 1024;
 const MAX_XOBJECT_REFS = 256;
+const MAX_FONT_REFS = 64;
+const MAX_FONT_STREAM_REFS = MAX_FONT_REFS * 8;
 const MAX_CONTENT_REFS = 32;
 const MAX_FORM_PROBES_TOP = 16;
 const MAX_FORM_PROBES_NESTED = 8;
@@ -601,103 +603,224 @@ interface DictKeyValue {
 	ref?: number;
 	inline?: string;
 	arrayRefs?: number[];
+	arrayRaw?: string;
+}
+
+/** Skips a `[ ... ]` PDF array starting at `start` (`text[start] === '['`), returning the index right after the matching `]`, or `-1` if unclosed. */
+function skipBracketArray(text: string, start: number): number {
+	let d = 1;
+	let j = start + 1;
+	for (; j < text.length && d > 0; j++) {
+		const c = text.charCodeAt(j);
+		if (c === 0x25) {
+			while (j < text.length && text.charCodeAt(j) !== 0x0a && text.charCodeAt(j) !== 0x0d) j++;
+		} else if (c === 0x28) {
+			let pd = 1;
+			j++;
+			for (; j < text.length && pd > 0; j++) {
+				const cc = text.charCodeAt(j);
+				if (cc === 0x5c) j++;
+				else if (cc === 0x28) pd++;
+				else if (cc === 0x29) pd--;
+			}
+			j--;
+		} else if (c === 0x3c) {
+			if (j + 1 < text.length && text.charCodeAt(j + 1) === 0x3c) {
+				j++;
+			} else {
+				const close = text.indexOf(">", j + 1);
+				if (close < 0) return -1;
+				j = close;
+			}
+		} else if (c === 0x5b) d++;
+		else if (c === 0x5d) d--;
+	}
+	return d === 0 ? j : -1;
+}
+
+/** Extracts the inner body of the first top-level `[ ... ]` array in `text`, skipping comments and strings. */
+function extractBracketBody(text: string): string | null {
+	let i = 0;
+	while (i < text.length) {
+		const ch = text.charCodeAt(i);
+		if (ch <= 0x20) {
+			i++;
+			continue;
+		}
+		if (ch === 0x25) {
+			while (i < text.length && text.charCodeAt(i) !== 0x0a && text.charCodeAt(i) !== 0x0d) i++;
+			continue;
+		}
+		if (ch !== 0x5b) return null;
+		const end = skipBracketArray(text, i);
+		return end >= 0 ? text.slice(i + 1, end - 1) : null;
+	}
+	return null;
+}
+
+/** Parses top-level entries of a PDF array body (`...` inside `[...]`), yielding indirect refs and inline dicts while skipping strings/comments. */
+function parseTopLevelArray(body: string): { refs: number[]; inlines: string[] } {
+	const refs: number[] = [];
+	const inlines: string[] = [];
+	let i = 0;
+	while (i < body.length) {
+		const ch = body.charCodeAt(i);
+		if (ch <= 0x20) {
+			i++;
+			continue;
+		}
+		if (ch === 0x25) {
+			while (i < body.length && body.charCodeAt(i) !== 0x0a && body.charCodeAt(i) !== 0x0d) i++;
+			continue;
+		}
+		if (ch === 0x28) {
+			let pd = 1;
+			i++;
+			for (; i < body.length && pd > 0; i++) {
+				const c = body.charCodeAt(i);
+				if (c === 0x5c) i++;
+				else if (c === 0x28) pd++;
+				else if (c === 0x29) pd--;
+			}
+			continue;
+		}
+		if (ch === 0x3c) {
+			if (i + 1 < body.length && body.charCodeAt(i + 1) === 0x3c) {
+				const sub = extractDict(body, i);
+				if (!sub) break;
+				inlines.push(sub.dict);
+				i = sub.end;
+			} else {
+				const close = body.indexOf(">", i + 1);
+				if (close < 0) break;
+				i = close + 1;
+			}
+			continue;
+		}
+		if (ch === 0x5b) {
+			const end = skipBracketArray(body, i);
+			if (end < 0) break;
+			i = end;
+			continue;
+		}
+		if (ch >= 0x30 && ch <= 0x39) {
+			const m = /^(\d+)\s+\d+\s+R(?=$|[\s[\]<>()/%])/.exec(body.slice(i, i + 32));
+			if (m) {
+				refs.push(Number(m[1]));
+				i += m[0].length;
+				continue;
+			}
+		}
+		i++;
+		while (i < body.length && !isPdfDelim(body.charCodeAt(i))) i++;
+	}
+	return { refs, inlines };
+}
+
+/**
+ * Single-pass scanner over the top-level key/value pairs of a PDF dictionary.
+ * Scans directly from the leading `<<` until the matching `>>` (or end of buffer), so complete
+ * keys before a truncated trailing array (e.g. a >4 KiB CIDFont `/W [...]` table) are recovered
+ * while incomplete values are never partially emitted.
+ */
+function scanTopLevelDict(text: string, wantedKeys?: Set<string>): Map<string, DictKeyValue> {
+	const out = new Map<string, DictKeyValue>();
+	const skipWsAndComments = (p: number) => {
+		for (;;) {
+			while (p < text.length && text.charCodeAt(p) <= 0x20) p++;
+			if (p < text.length && text.charCodeAt(p) === 0x25) {
+				while (p < text.length && text.charCodeAt(p) !== 0x0a && text.charCodeAt(p) !== 0x0d) p++;
+				continue;
+			}
+			return p;
+		}
+	};
+	let i = skipWsAndComments(0);
+	if (i + 1 >= text.length || text.charCodeAt(i) !== 0x3c || text.charCodeAt(i + 1) !== 0x3c) return out;
+	i += 2;
+	const skipValue = (p: number): number => {
+		if (p >= text.length) return p;
+		const c = text.charCodeAt(p);
+		if (c === 0x3c) {
+			if (p + 1 < text.length && text.charCodeAt(p + 1) === 0x3c) {
+				const sub = extractDict(text, p);
+				return sub ? sub.end : text.length;
+			}
+			const close = text.indexOf(">", p + 1);
+			return close < 0 ? text.length : close + 1;
+		}
+		if (c === 0x5b) {
+			const end = skipBracketArray(text, p);
+			return end < 0 ? text.length : end;
+		}
+		if (c === 0x28) {
+			let pd = 1;
+			let j = p + 1;
+			for (; j < text.length && pd > 0; j++) {
+				const cc = text.charCodeAt(j);
+				if (cc === 0x5c) j++;
+				else if (cc === 0x28) pd++;
+				else if (cc === 0x29) pd--;
+			}
+			return j;
+		}
+		if (c >= 0x30 && c <= 0x39) {
+			const refM = /^(\d+)\s+\d+\s+R(?=$|[\s[\]<>()/%])/.exec(text.slice(p, p + 32));
+			if (refM) return p + refM[0].length;
+		}
+		let j = p + 1;
+		while (j < text.length && !isPdfDelim(text.charCodeAt(j))) j++;
+		return j;
+	};
+	while (i < text.length) {
+		i = skipWsAndComments(i);
+		if (i >= text.length) break;
+		if (text.charCodeAt(i) === 0x3e && i + 1 < text.length && text.charCodeAt(i + 1) === 0x3e) break;
+		if (text.charCodeAt(i) !== 0x2f) {
+			i = skipValue(i);
+			continue;
+		}
+		let kEnd = i + 1;
+		while (kEnd < text.length && !isPdfDelim(text.charCodeAt(kEnd))) kEnd++;
+		const key = text.slice(i + 1, kEnd);
+		const v = skipWsAndComments(kEnd);
+		if (v >= text.length || (text.charCodeAt(v) === 0x3e && v + 1 < text.length && text.charCodeAt(v + 1) === 0x3e)) break;
+		const want = !wantedKeys || (wantedKeys.has(key) && !out.has(key));
+		const vc = text.charCodeAt(v);
+		if (vc === 0x3c && v + 1 < text.length && text.charCodeAt(v + 1) === 0x3c) {
+			const sub = extractDict(text, v);
+			if (!sub) break;
+			if (want) out.set(key, { inline: sub.dict });
+			i = sub.end;
+		} else if (vc === 0x5b) {
+			const j = skipBracketArray(text, v);
+			if (j < 0) break;
+			if (want) {
+				const arrRaw = text.slice(v + 1, j - 1);
+				const parsed = parseTopLevelArray(arrRaw);
+				out.set(key, { arrayRefs: parsed.refs, arrayRaw: arrRaw });
+			}
+			i = j;
+		} else {
+			if (vc >= 0x30 && vc <= 0x39) {
+				const refM = /^(\d+)\s+\d+\s+R(?=$|[\s[\]<>()/%])/.exec(text.slice(v, v + 32));
+				if (refM) {
+					if (want) out.set(key, { ref: Number(refM[1]) });
+					i = v + refM[0].length;
+					if (wantedKeys && out.size === wantedKeys.size) break;
+					continue;
+				}
+			}
+			i = skipValue(v);
+		}
+		if (wantedKeys && out.size === wantedKeys.size) break;
+	}
+	return out;
 }
 
 /** Reads a top-level `/Key` value (indirect ref, inline `<< ... >>`, or ref array `[ ... ]`) from a PDF dictionary. */
 function extractTopLevelKey(text: string, key: string): DictKeyValue | null {
-	const outer = extractDict(text);
-	if (!outer) return null;
-	const dict = outer.dict;
-	const needle = `/${key}`;
-	let dictDepth = 0;
-	let arrDepth = 0;
-	for (let i = 0; i < dict.length; i++) {
-		const ch = dict.charCodeAt(i);
-		if (ch === 0x25) {
-			// PDF comment: skip to CR or LF.
-			while (i < dict.length && dict.charCodeAt(i) !== 0x0a && dict.charCodeAt(i) !== 0x0d) i++;
-			continue;
-		}
-		if (ch === 0x28) {
-			let pDepth = 1;
-			i++;
-			for (; i < dict.length && pDepth > 0; i++) {
-				const c = dict.charCodeAt(i);
-				if (c === 0x5c) i++;
-				else if (c === 0x28) pDepth++;
-				else if (c === 0x29) pDepth--;
-			}
-			i--;
-			continue;
-		}
-		if (ch === 0x3c) {
-			if (i + 1 < dict.length && dict.charCodeAt(i + 1) === 0x3c) {
-				dictDepth++;
-				i++;
-			} else {
-				const close = dict.indexOf(">", i + 1);
-				if (close < 0) return null;
-				i = close;
-			}
-			continue;
-		}
-		if (ch === 0x3e && i + 1 < dict.length && dict.charCodeAt(i + 1) === 0x3e) {
-			dictDepth--;
-			i++;
-			continue;
-		}
-		if (ch === 0x5b) {
-			arrDepth++;
-			continue;
-		}
-		if (ch === 0x5d) {
-			arrDepth = Math.max(0, arrDepth - 1);
-			continue;
-		}
-		if (dictDepth !== 1 || arrDepth !== 0 || ch !== 0x2f) continue;
-		if (!dict.startsWith(needle, i)) continue;
-		const afterIdx = i + needle.length;
-		if (afterIdx < dict.length && !isPdfDelim(dict.charCodeAt(afterIdx))) continue;
-		let v = afterIdx;
-		for (;;) {
-			while (v < dict.length && dict.charCodeAt(v) <= 0x20) v++;
-			if (v < dict.length && dict.charCodeAt(v) === 0x25) {
-				while (v < dict.length && dict.charCodeAt(v) !== 0x0a && dict.charCodeAt(v) !== 0x0d) v++;
-				continue;
-			}
-			break;
-		}
-		if (v >= dict.length) return null;
-		if (dict.charCodeAt(v) === 0x3c && dict.charCodeAt(v + 1) === 0x3c) {
-			const sub = extractDict(dict, v);
-			return sub ? { inline: sub.dict } : null;
-		}
-		if (dict.charCodeAt(v) === 0x5b) {
-			let d = 1;
-			let j = v + 1;
-			for (; j < dict.length && d > 0; j++) {
-				const c = dict.charCodeAt(j);
-				if (c === 0x28) {
-					let pd = 1;
-					j++;
-					for (; j < dict.length && pd > 0; j++) {
-						const cc = dict.charCodeAt(j);
-						if (cc === 0x5c) j++;
-						else if (cc === 0x28) pd++;
-						else if (cc === 0x29) pd--;
-					}
-					j--;
-				} else if (c === 0x5b) d++;
-				else if (c === 0x5d) d--;
-			}
-			const arr = dict.slice(v + 1, j - 1);
-			return { arrayRefs: [...arr.matchAll(/(\d+)\s+\d+\s+R\b/g)].map((m) => Number(m[1])) };
-		}
-		const refM = /^(\d+)\s+\d+\s+R\b/.exec(dict.slice(v));
-		if (refM) return { ref: Number(refM[1]) };
-		// `/Key` may have appeared as a name value of a preceding key (e.g. `/Tag /Contents /Contents 4 0 R`); keep scanning.
-	}
-	return null;
+	return scanTopLevelDict(text, new Set([key])).get(key) ?? null;
 }
 
 /** Coalesces sorted byte spans separated by at most `gap`, bounded by `maxBytes`. */
@@ -739,6 +862,7 @@ interface PageWalkResult {
 	targetPageText: string | null;
 	inheritedResources: DictKeyValue | null;
 	readObjText: (num: number) => Promise<string | null>;
+	readManyTexts: (nums: number[]) => Promise<(string | null)[]>;
 }
 
 async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<PageWalkResult | null> {
@@ -772,12 +896,17 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 	};
 	const readManyTexts = async (nums: number[]): Promise<(string | null)[]> => {
 		const directFetch: [number, number][] = [];
+		const seenDirect = new Set<number>();
 		const stmFetch: [number, number][] = [];
 		const seenStm = new Set<number>();
 		for (const num of nums) {
 			const direct = offsets.get(num);
-			if (direct !== undefined) directFetch.push([num, direct]);
-			else {
+			if (direct !== undefined) {
+				if (!seenDirect.has(num)) {
+					seenDirect.add(num);
+					directFetch.push([num, direct]);
+				}
+			} else {
 				const comp = compressed?.get(num);
 				if (comp && !objStmCache.has(comp[0]) && !seenStm.has(comp[0])) {
 					const stmAt = offsets.get(comp[0]);
@@ -862,7 +991,7 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 			const last = Math.min(kids.length - 1, skip + 2);
 			for (let i = 0; i <= last; i++) pushOffset(kidAt[i]!);
 			const targetIdx = Math.max(0, Math.min(kids.length - 1, skip));
-			return { offsets: wanted, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText };
+			return { offsets: wanted, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText, readManyTexts };
 		}
 		// Subtrees: when descending to the first page (skip === 0), only inspect kids from the left
 		// until a non-empty subtree/page is found instead of fanning out requests for every sibling subtree.
@@ -877,7 +1006,7 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				if (n === null) return null;
 				if (n > 0) {
 					next = n > 1 || isPages ? kids[i]! : null;
-					if (next === null) return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText };
+					if (next === null) return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText, readManyTexts };
 					nodeText = t;
 					break;
 				}
@@ -894,7 +1023,7 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				if (skip < n) {
 					next = n > 1 || isPages ? kids[i]! : null;
 					if (next === null) {
-						return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText };
+						return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText, readManyTexts };
 					}
 					// Do NOT cache `t` into `nodeText` here: `readMany` may return only a 4 KiB prefix
 					// that truncates a large `/Kids [...]` array; the next depth re-reads with `NODE_BYTES`.
@@ -990,8 +1119,43 @@ export async function pagePathResources(
 	}
 
 	const xobjSpans: [number, number][] = [];
+	const fontSpans: [number, number][] = [];
 	const visitedXObj = new Set<number>();
+	const visitedFont = new Set<number>();
+	const visitedCidFont = new Set<number>();
+	const visitedDescArr = new Set<number>();
+	const visitedFontDesc = new Set<number>();
+	const visitedFontStream = new Set<number>();
+	const pendingFontRefs: number[] = [];
+	const inlineFontDicts: string[] = [];
 	const headerReader = reader.readHeaders ?? reader.readMany;
+
+	const FONT_KEYS = new Set(["ToUnicode", "Encoding", "CIDToGIDMap", "FontDescriptor", "DescendantFonts"]);
+	const CID_FONT_KEYS = new Set(["CIDToGIDMap", "FontDescriptor"]);
+	const DESC_KEYS = new Set(["FontFile", "FontFile2", "FontFile3"]);
+	const RES_KEYS = new Set(["XObject", "Font"]);
+
+	const spanOfObj = (num: number): [number, number] | null => {
+		const direct = spanOf(num);
+		if (direct) return direct;
+		const comp = xref.compressed?.get(num);
+		return comp ? spanOf(comp[0]) : null;
+	};
+
+	const addFontStream = (num: number) => {
+		if (visitedFontStream.has(num) || visitedFontStream.size >= MAX_FONT_STREAM_REFS) return;
+		visitedFontStream.add(num);
+		const sp = spanOfObj(num);
+		if (sp) fontSpans.push(sp);
+	};
+
+	const inspectFontDescriptor = (descText: string) => {
+		const fields = scanTopLevelDict(descText, DESC_KEYS);
+		for (const key of DESC_KEYS) {
+			const ref = fields.get(key)?.ref;
+			if (ref !== undefined) addFontStream(ref);
+		}
+	};
 
 	const resolveDict = async (spec: DictKeyValue | null): Promise<string | null> => {
 		if (!spec) return null;
@@ -1000,14 +1164,31 @@ export async function pagePathResources(
 		return null;
 	};
 
-	const collectXObjects = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null) => {
-		if (depth > 2 || visitedXObj.size >= MAX_XOBJECT_REFS) return;
+	const collectResources = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null) => {
+		if (depth > 2) return;
 		const resSpec = extractTopLevelKey(dictText, "Resources") ?? fallbackRes;
 		const resText = await resolveDict(resSpec);
 		if (!resText) return;
-		const xoSpec = extractTopLevelKey(resText, "XObject");
-		const xoText = await resolveDict(xoSpec);
-		if (!xoText) return;
+		const resFields = scanTopLevelDict(resText, RES_KEYS);
+		const xoSpec = resFields.get("XObject") ?? null;
+		const fontSpec = resFields.get("Font") ?? null;
+		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
+		if (fontSpec?.ref !== undefined) addFontStream(fontSpec.ref);
+		if (fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
+			const fontEntries = scanTopLevelDict(fontText);
+			for (const entry of fontEntries.values()) {
+				if (visitedFont.size + inlineFontDicts.length >= MAX_FONT_REFS) break;
+				if (entry.ref !== undefined) {
+					if (visitedFont.has(entry.ref)) continue;
+					visitedFont.add(entry.ref);
+					pendingFontRefs.push(entry.ref);
+					addFontStream(entry.ref);
+				} else if (entry.inline) {
+					inlineFontDicts.push(entry.inline);
+				}
+			}
+		}
+		if (!xoText || visitedXObj.size >= MAX_XOBJECT_REFS) return;
 		const cleanXo = stripStrings(xoText);
 		const newRefs: number[] = [];
 		for (const m of cleanXo.matchAll(/(\d+)\s+\d+\s+R\b/g)) {
@@ -1041,7 +1222,7 @@ export async function pagePathResources(
 			if (!head) continue;
 			const cleanHead = stripStrings(head.dict);
 			if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
-				await collectXObjects(head.dict, depth + 1, null);
+				await collectResources(head.dict, depth + 1, null);
 			} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
 				for (const maskKey of ["SMask", "Mask"] as const) {
 					const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
@@ -1055,15 +1236,116 @@ export async function pagePathResources(
 		}
 	};
 
-	await collectXObjects(pageText, 0, walked.inheritedResources);
-	// Reserve budget for page /Contents first so heavy figures never crowd out the page's own drawing commands.
+	await collectResources(pageText, 0, walked.inheritedResources);
+
+	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
+	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.
+	if (pendingFontRefs.length > 0 || inlineFontDicts.length > 0) {
+		const fetchedFonts = pendingFontRefs.length > 0 ? await walked.readManyTexts(pendingFontRefs) : [];
+		const descRefs: number[] = [];
+		const cidRefs: number[] = [];
+		const descArrRefs: number[] = [];
+		const queueDesc = (spec: DictKeyValue | undefined, target: number[]) => {
+			if (!spec) return;
+			if (spec.inline) inspectFontDescriptor(spec.inline);
+			else if (spec.ref !== undefined && !visitedFontDesc.has(spec.ref) && visitedFontDesc.size < MAX_FONT_REFS) {
+				visitedFontDesc.add(spec.ref);
+				target.push(spec.ref);
+				addFontStream(spec.ref);
+			}
+		};
+		const inspectCidFontDict = (cidText: string, targetDesc: number[]) => {
+			const fields = scanTopLevelDict(cidText, CID_FONT_KEYS);
+			const cidMap = fields.get("CIDToGIDMap")?.ref;
+			if (cidMap !== undefined) addFontStream(cidMap);
+			queueDesc(fields.get("FontDescriptor"), targetDesc);
+		};
+		const inspectDescendantArrayBody = (body: string, targetCid: number[], targetDesc: number[]) => {
+			const parsed = parseTopLevelArray(body);
+			for (const id of parsed.refs) {
+				if (visitedCidFont.size >= MAX_FONT_REFS) break;
+				if (!visitedCidFont.has(id)) {
+					visitedCidFont.add(id);
+					targetCid.push(id);
+					addFontStream(id);
+				}
+			}
+			for (const inlineCid of parsed.inlines) inspectCidFontDict(inlineCid, targetDesc);
+		};
+		const inspectFontDict = (text: string) => {
+			const fields = scanTopLevelDict(text, FONT_KEYS);
+			const toUni = fields.get("ToUnicode")?.ref;
+			if (toUni !== undefined) addFontStream(toUni);
+			const enc = fields.get("Encoding")?.ref;
+			if (enc !== undefined) addFontStream(enc);
+			const cidMap = fields.get("CIDToGIDMap")?.ref;
+			if (cidMap !== undefined) addFontStream(cidMap);
+			queueDesc(fields.get("FontDescriptor"), descRefs);
+			const descFonts = fields.get("DescendantFonts");
+			if (descFonts?.arrayRaw !== undefined) {
+				inspectDescendantArrayBody(descFonts.arrayRaw, cidRefs, descRefs);
+			} else if (descFonts?.ref !== undefined && !visitedDescArr.has(descFonts.ref) && visitedDescArr.size < MAX_FONT_REFS) {
+				visitedDescArr.add(descFonts.ref);
+				descArrRefs.push(descFonts.ref);
+				addFontStream(descFonts.ref);
+			}
+		};
+		for (const t of inlineFontDicts) inspectFontDict(t);
+		for (const t of fetchedFonts) if (t) inspectFontDict(t);
+
+		// Stage 2: fetch simple /FontDescriptor, direct CIDFonts, and indirect /DescendantFonts arrays in one batch.
+		if (descRefs.length > 0 || cidRefs.length > 0 || descArrRefs.length > 0) {
+			const batch = [...descRefs, ...cidRefs, ...descArrRefs];
+			const batchTexts = await walked.readManyTexts(batch);
+			const cidDescRefs: number[] = [];
+			const moreCidRefs: number[] = [];
+			const cidEnd = descRefs.length + cidRefs.length;
+			for (let i = 0; i < descRefs.length; i++) {
+				const t = batchTexts[i];
+				if (t) inspectFontDescriptor(t);
+			}
+			for (let i = descRefs.length; i < cidEnd; i++) {
+				const t = batchTexts[i];
+				if (t) inspectCidFontDict(t, cidDescRefs);
+			}
+			for (let i = cidEnd; i < batch.length; i++) {
+				const arrText = batchTexts[i];
+				if (!arrText) continue;
+				const body = extractBracketBody(arrText);
+				if (body !== null) inspectDescendantArrayBody(body, moreCidRefs, cidDescRefs);
+			}
+			// Stage 3: fetch CIDFont descriptors and any CIDFonts discovered via indirect /DescendantFonts arrays in one batch.
+			if (cidDescRefs.length > 0 || moreCidRefs.length > 0) {
+				const stage3 = [...cidDescRefs, ...moreCidRefs];
+				const stage3Texts = await walked.readManyTexts(stage3);
+				const finalDescRefs: number[] = [];
+				for (let i = 0; i < cidDescRefs.length; i++) {
+					const t = stage3Texts[i];
+					if (t) inspectFontDescriptor(t);
+				}
+				for (let i = cidDescRefs.length; i < stage3.length; i++) {
+					const t = stage3Texts[i];
+					if (t) inspectCidFontDict(t, finalDescRefs);
+				}
+				if (finalDescRefs.length > 0) {
+					const finalTexts = await walked.readManyTexts(finalDescRefs);
+					for (const t of finalTexts) if (t) inspectFontDescriptor(t);
+				}
+			}
+		}
+	}
+
+	// Reserve budget for page /Contents first, then /Font streams, then /XObjects so heavy figures
+	// never crowd out the page's drawing commands or embedded fonts.
 	const keptContents = coalesceSpans(contentSpans, coalesceGap, maxBytes);
 	const contentBudget = keptContents.reduce((sum, [s, e]) => sum + (e - s), 0);
-	const remainingBudget = Math.max(0, maxBytes - contentBudget);
+	const keptFonts = coalesceSpans(fontSpans, coalesceGap, Math.max(0, maxBytes - contentBudget));
+	const fontBudget = keptFonts.reduce((sum, [s, e]) => sum + (e - s), 0);
+	const remainingBudget = Math.max(0, maxBytes - contentBudget - fontBudget);
 	const keptXObjs = coalesceSpans(xobjSpans, coalesceGap, remainingBudget);
 	// Merge overlaps unconditionally (total is already <= maxBytes) and only bridge gaps that fit remaining headroom,
-	// so already-reserved /Contents spans can never be dropped.
-	const combined = [...keptContents, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	// so already-reserved /Contents and /Font spans can never be dropped.
+	const combined = [...keptContents, ...keptFonts, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 	const merged: [number, number][] = [];
 	for (const [s, e] of combined) {
 		const last = merged[merged.length - 1];
