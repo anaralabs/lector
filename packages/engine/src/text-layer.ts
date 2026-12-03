@@ -32,14 +32,20 @@ export class TextLayer {
 	private cache = new Map<number, TextLayerLine[] | Promise<TextLayerLine[]>>();
 	private want: number[] = [];
 	private scheduled = false;
+	private dirty = false;
+	private gen = 0;
+	private idleHandle: number | null = null;
+	private timerHandle: ReturnType<typeof setTimeout> | null = null;
 	private measure: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
 	private destroyed = false;
+	private load: (page: number) => Promise<TextLayerLine[]>;
 
 	constructor(
 		container: HTMLElement,
-		private load: (page: number) => Promise<TextLayerLine[]>,
+		load: (page: number) => Promise<TextLayerLine[]>,
 		label = "PDF document",
 	) {
+		this.load = load;
 		const root = document.createElement("div");
 		root.setAttribute("role", "document");
 		root.setAttribute("aria-label", label);
@@ -73,9 +79,11 @@ export class TextLayer {
 			this.update();
 			return;
 		}
+		this.gen++;
 		for (const el of this.shown.values()) el.remove();
 		this.shown.clear();
 		this.cache.clear();
+		this.dirty = true;
 		this.update();
 	}
 
@@ -86,21 +94,29 @@ export class TextLayer {
 	}
 
 	private moving = false;
+	private hidden = false;
 
-	/** `moving` (2D compositor only): hide the transparent spans while the camera moves; blending them costs a CPU compositor a frame's budget */
-	setCamera(cam: Camera, moving = false) {
+	/**
+	 * Follows the camera. `moving` defers DOM span rebuilds and worker `text-layer`
+	 * requests for transient pages until scroll/zoom settles (on all compositors).
+	 * `hide` (2D compositor only) hides the transparent spans while moving so a CPU
+	 * compositor does not blend them over the canvas.
+	 */
+	setCamera(cam: Camera, moving = false, hide = moving) {
 		this.cam = cam;
 		const z = cam.zoom;
-		if (moving !== this.moving) {
-			this.moving = moving;
+		this.moving = moving;
+		if (hide !== this.hidden) {
+			this.hidden = hide;
 			// opacity 0 keeps the spans in the a11y tree and their raster, but the compositor stops blending them
-			this.root.style.opacity = moving ? "0" : "";
+			this.root.style.opacity = hide ? "0" : "";
 		}
+		if (moving) this.dirty = true;
 		// Hidden: catch up once the camera rests, so the main thread does no per-frame work meanwhile.
-		if (moving) return;
+		if (hide) return;
 		// The only per-frame write: a compositor-only transform.
 		this.root.style.transform = `matrix(${z},0,0,${z},${-cam.x * z},${-cam.y * z})`;
-		this.update();
+		if (!moving) this.update();
 	}
 
 	/** Pages whose text is in the DOM (visible ±1). */
@@ -129,33 +145,54 @@ export class TextLayer {
 	}
 
 	private update() {
+		if (this.destroyed) return;
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
 		const want = this.visible();
-		if (want.length === this.want.length && want.every((p, i) => p === this.want[i])) return;
+		const same = want.length === this.want.length && want.every((p, i) => p === this.want[i]);
+		if (same && !this.dirty) return;
 		this.want = want;
+		this.dirty = false;
 		if (this.scheduled) return;
 		this.scheduled = true;
 		// DOM work happens off the input path: after the frame, in idle time if possible.
 		const run = () => {
 			this.scheduled = false;
+			this.idleHandle = null;
+			this.timerHandle = null;
 			void this.sync();
 		};
-		if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 150 });
-		else setTimeout(run, 50);
+		if (typeof requestIdleCallback === "function") this.idleHandle = requestIdleCallback(run, { timeout: 150 });
+		else this.timerHandle = setTimeout(run, 50);
 	}
 
 	private async sync() {
 		if (this.destroyed) return;
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
 		const want = new Set(this.want);
 		for (const [p, el] of this.shown) {
 			if (want.has(p)) continue;
 			el.remove();
 			this.shown.delete(p);
 		}
-		for (const p of this.want) {
-			if (this.shown.has(p)) continue;
-			const lines = await this.lines(p);
-			if (this.destroyed || !this.want.includes(p) || this.shown.has(p)) continue;
-			const el = this.build(p, lines);
+		const missing = this.want.filter((p) => !this.shown.has(p));
+		if (!missing.length) return;
+		const gen = this.gen;
+		const loaded = await Promise.all(missing.map((p) => this.lines(p)));
+		if (this.destroyed || this.gen !== gen) return;
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
+		for (let i = 0; i < missing.length; i++) {
+			const p = missing[i]!;
+			if (!this.want.includes(p) || this.shown.has(p)) continue;
+			const el = this.build(p, loaded[i]!);
 			// Keep DOM order = page order, for reading order.
 			const next = [...this.shown.entries()].filter(([q]) => q > p).sort((a, b) => a[0] - b[0])[0];
 			this.root.insertBefore(el, next ? next[1] : null);
@@ -166,13 +203,22 @@ export class TextLayer {
 	private lines(page: number): Promise<TextLayerLine[]> {
 		const hit = this.cache.get(page);
 		if (hit) return Promise.resolve(hit);
-		const p = this.load(page).catch(() => []);
+		const gen = this.gen;
+		const p = this.load(page).then(
+			(lines) => {
+				if (!this.destroyed && this.gen === gen && this.cache.get(page) === p) {
+					this.cache.delete(page);
+					this.cache.set(page, lines);
+					while (this.cache.size > KEEP_PAGES) this.cache.delete(this.cache.keys().next().value!);
+				}
+				return lines;
+			},
+			() => {
+				if (this.cache.get(page) === p) this.cache.delete(page);
+				return [];
+			},
+		);
 		this.cache.set(page, p);
-		p.then((lines) => {
-			this.cache.delete(page);
-			this.cache.set(page, lines);
-			while (this.cache.size > KEEP_PAGES) this.cache.delete(this.cache.keys().next().value!);
-		});
 		return p;
 	}
 
@@ -226,6 +272,12 @@ export class TextLayer {
 
 	destroy() {
 		this.destroyed = true;
+		this.gen++;
+		if (this.idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(this.idleHandle);
+		if (this.timerHandle !== null) clearTimeout(this.timerHandle);
+		this.idleHandle = null;
+		this.timerHandle = null;
+		this.scheduled = false;
 		this.root.remove();
 		this.shown.clear();
 		this.cache.clear();
