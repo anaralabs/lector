@@ -503,9 +503,9 @@ const FPDFBitmap_BGRA = 4;
 /** Maximum local un-transformed image area (pt²) for GetRenderedBitmap probing (guards oversized page-level image bounds). */
 const RENDERED_PROBE_MAX_AREA = 2_000_000;
 /** Minimum local un-transformed image area (pt²) for GetRenderedBitmap probing at depth 0 (skips tiny TeX/PK stencil glyphs). */
-const RENDERED_PROBE_MIN_AREA = 100;
+const RENDERED_PROBE_MIN_AREA = 64;
 /** Minimum local un-transformed image area (pt²) for Form XObject (`depth > 0`) probing (guards 1x1 unit-square PDF image space). */
-const FORM_PROBE_MIN_AREA = 400;
+const FORM_PROBE_MIN_AREA = 150;
 /** Cap on downsampled rendered-bitmap probes per page so stencil-glyph storms fall straight through to GetImageMetadata. */
 const MAX_RENDERED_PROBES = 96;
 

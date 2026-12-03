@@ -382,3 +382,141 @@ test("high-key neutral B&W photos stay untoned while two-strip scans and >64-str
 	const allStrips = selectToneMappedImages(strips80, 612, 792, () => "photo");
 	assert.equal(allStrips.size, 80);
 });
+
+test("ClearType subpixel-antialiased transparent equations classify as ink-mask while two-color logos and cutouts stay photo", () => {
+	// Windows ClearType RGB equation strip (115x14): orange left fringe + dark core + cyan right fringe on 1px strokes.
+	const clearTypeRgb = bitmap(115, 14, 4, (x, y) => {
+		if (y < 2 || y > 11 || x < 4 || x > 110) return [0, 0, 0, 0];
+		const m = x % 7;
+		if (m === 0) return [180, 102, 0, 180];
+		if (m === 1) return [20, 20, 20, 255];
+		if (m === 2) return [102, 182, 255, 180];
+		return [0, 0, 0, 0];
+	});
+	assert.equal(classifyScanImage(clearTypeRgb), "ink-mask");
+
+	// Reversed BGR LCD subpixel order (cyan left, orange right) + tightly cropped 1-symbol fragment (visFrac = 0.50 > 0.45).
+	const clearTypeBgrTight = bitmap(14, 12, 4, (x, y) => {
+		if (y < 1 || y > 10 || x < 2 || x > 9) return [0, 0, 0, 0];
+		const m = (x - 2) % 4;
+		if (m === 0) return [102, 182, 255, 160];
+		if (m === 1) return [25, 25, 25, 255];
+		if (m === 2) return [180, 102, 0, 160];
+		return [0, 0, 0, 0];
+	});
+	assert.equal(classifyScanImage(clearTypeBgrTight), "ink-mask");
+
+	// 17-23px tall dense gray antialiased equation (~44% visible): keeping 1px inset for n < 24 preserves ink-mask.
+	const dense18pxEq = bitmap(60, 18, 4, (x, y) =>
+		y >= 2 && y <= 15 && x >= 4 && x <= 55 && x % 2 === 0 ? [30, 30, 30, 180] : [0, 0, 0, 0],
+	);
+	assert.equal(classifyScanImage(dense18pxEq), "ink-mask");
+
+	// Two-color transparent wordmark/logo (orange mark on left + cyan/blue text on right):
+	// global mean chroma cancels toward neutral, but local 5px horizontal smoothing stays saturated -> must remain photo.
+	const twoColorLogo = bitmap(64, 16, 4, (x, y) => {
+		if (y < 3 || y > 12) return [0, 0, 0, 0];
+		if (x >= 6 && x < 24 && (y % 3 !== 0)) return [220, 110, 15, 190];
+		if (x >= 34 && x < 54 && (y % 3 !== 0)) return [30, 130, 225, 190];
+		return [0, 0, 0, 0];
+	});
+	assert.equal(classifyScanImage(twoColorLogo), "photo");
+
+	// Light/white ClearType text (high luminance): must stay photo so light-on-dark glyphs are not inverted black.
+	const lightClearType = bitmap(96, 14, 4, (x, y) => {
+		if (y < 2 || y > 11 || x < 4 || x > 92) return [0, 0, 0, 0];
+		const m = x % 7;
+		if (m === 0) return [255, 210, 140, 180];
+		if (m === 1) return [245, 245, 245, 255];
+		if (m === 2) return [160, 225, 255, 180];
+		return [0, 0, 0, 0];
+	});
+	assert.equal(classifyScanImage(lightClearType), "photo");
+
+	// Neutral dark transparent cutout/drop-shadow with >45% visible pixels (rawSat = 0): must stay photo.
+	const darkCutout = bitmap(32, 32, 4, (x, y) =>
+		Math.hypot(x - 16, y - 16) <= 13 ? [30, 35, 30, 160] : [0, 0, 0, 0],
+	);
+	assert.equal(classifyScanImage(darkCutout), "photo");
+
+	// Adversarial 4096x4096 transparent ClearType fallback (coprime row/column strides 17 and 11 so both
+	// the main pass and isClearTypeInkMask sample balanced triplets and run the full 5px window loop).
+	const bigCt = new Uint8Array(4096 * 4096 * 4);
+	for (let y = 123; y < 3973; y += 17) {
+		const row = y * 4096 * 4;
+		for (let x = 123; x < 3960; x += 11) {
+			const o0 = row + x * 4;
+			bigCt[o0] = 0; bigCt[o0 + 1] = 102; bigCt[o0 + 2] = 180; bigCt[o0 + 3] = 180;
+			const o1 = o0 + 4;
+			bigCt[o1] = 20; bigCt[o1 + 1] = 20; bigCt[o1 + 2] = 20; bigCt[o1 + 3] = 255;
+			const o2 = o1 + 4;
+			bigCt[o2] = 255; bigCt[o2 + 1] = 182; bigCt[o2 + 2] = 102; bigCt[o2 + 3] = 180;
+		}
+	}
+	const t0 = performance.now();
+	assert.equal(classifyScanImage({ data: bigCt, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "ink-mask");
+	assert.ok(performance.now() - t0 < 50, "ClearType fallback on 4096x4096 must stay under 50ms");
+});
+
+test("opaque strictly-achromatic wide thin text strips classify as diagram while grayscale photos and tinted icons stay photo", () => {
+	// Wide thin monochrome text strip (394x27): 64px block averaging smears thin strokes below 0.78 pure-white,
+	// and smooth inset(27)=2 preserves top/bottom white margins.
+	const wideStrip = bitmap(394, 27, 4, (x, y) => {
+		const inText = x >= 10 && x <= 384 && y >= 5 && y <= 21 && (x % 5 === 0 || (y === 13 && x % 5 < 3));
+		return inText ? [20, 20, 20, 255] : [255, 255, 255, 255];
+	});
+	assert.equal(classifyScanImage(wideStrip), "diagram");
+
+	// Compact 132x24 monochrome strip (old inset(24)=4 chopped 33% of height): smooth inset(24)=2 keeps it diagram.
+	const compactStrip = bitmap(132, 24, 4, (x, y) => {
+		const inText = x >= 6 && x <= 125 && y >= 4 && y <= 19 && x % 4 === 0;
+		return inText ? [18, 18, 18, 255] : [255, 255, 255, 255];
+	});
+	assert.equal(classifyScanImage(compactStrip), "diagram");
+
+	// Low-chroma tinted accent ([195,160,150]: chroma=0.231 <= 0.35 passes satFrac===0, delta=45 > 24 rejected by MONO_STRIP_CHROMA_MAX_DELTA).
+	// Exact same geometry with neutral gray [168,168,168] classifies as diagram, proving the chroma guard is exercised.
+	const makeAccentStrip = (accent: [number, number, number]): BitmapView =>
+		bitmap(240, 27, 4, (x, y) => {
+			if (x >= 10 && x < 40 && y >= 6 && y <= 20) return [accent[0], accent[1], accent[2], 255];
+			const inText = x >= 50 && x <= 230 && y >= 5 && y <= 21 && (x % 5 === 0 || (y === 13 && x % 5 < 3));
+			return inText ? [20, 20, 20, 255] : [255, 255, 255, 255];
+		});
+	assert.equal(classifyScanImage(makeAccentStrip([168, 168, 168])), "diagram");
+	assert.notEqual(classifyScanImage(makeAccentStrip([195, 160, 150])), "diagram");
+
+	// High-key inline B&W photo with 70% bright sky (>215), 26% soft midtone subject (150), and 4% dark shadow (30):
+	// dark / non-white foreground is < 0.25, so it must NOT be reclassified as an inline diagram.
+	const highKeyMidtonePhoto = bitmap(200, 140, 4, (x, y) => {
+		if (y >= 92 && y <= 132 && x >= 12 && x <= 188) {
+			return y >= 127 ? [30, 30, 30, 255] : [150, 150, 150, 255];
+		}
+		return [230, 230, 230, 255];
+	});
+	assert.notEqual(classifyScanImage(highKeyMidtonePhoto), "diagram");
+
+	// Continuous-tone grayscale photo with lots of midtones (not bimodal): must stay photo.
+	const grayPhoto = bitmap(200, 140, 4, (x, y) => {
+		if (x < 20 || x > 180 || y < 20 || y > 120) return [245, 245, 245, 255];
+		const v = 50 + Math.round((130 * (x - 20)) / 160);
+		return [v, v, v, 255];
+	});
+	assert.equal(classifyScanImage(grayPhoto), "photo");
+
+	// Adversarial 4096x4096 opaque bimodal fallback: period-11 dark rows inside the inset drive pwFrac < 0.75
+	// with satFrac === 0 and ink >= 1, forcing isOpaqueMonoBimodal to execute its full ~128x128 loop.
+	const bigMono = new Uint8Array(4096 * 4096 * 4).fill(255);
+	for (let y = 200; y < 3896; y++) {
+		if (y % 11 >= 3) continue;
+		const row = y * 4096 * 4;
+		for (let x = 200; x < 3896; x++) {
+			const o = row + x * 4;
+			bigMono[o] = 20;
+			bigMono[o + 1] = 20;
+			bigMono[o + 2] = 20;
+		}
+	}
+	const t1 = performance.now();
+	assert.equal(classifyScanImage({ data: bigMono, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "diagram");
+	assert.ok(performance.now() - t1 < 50, "opaque bimodal fallback on 4096x4096 must stay under 50ms");
+});
