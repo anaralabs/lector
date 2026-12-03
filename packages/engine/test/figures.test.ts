@@ -788,3 +788,291 @@ test("running headers, page numbers, and header rules do not bleed into top figu
 	const rulesCpuMs = (rulesCpu.user + rulesCpu.system) / 1000;
 	assert.ok(rulesCpuMs < 250, `30k wide rules must stay under 250ms CPU, took ${rulesCpuMs.toFixed(1)}ms`);
 });
+
+test("multi-panel figures merge stacked sub-panel rows across axis labels and sub-captions without merging across body prose or section headings", () => {
+	// 2x2 grid of panels separated by 78pt (x-axis ticks + "(a)"/"(b)" sub-captions + row-2 titles)
+	const gridFigs = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[108, 76, 277, 245],
+			[374, 76, 543, 245],
+			[124, 323, 278, 477],
+			[390, 323, 544, 477],
+		],
+		paths: [],
+		lines: [
+			line("Predicted class", 168, 266, 60, 10),
+			line("(a) Model A on validation set", 126, 285, 130, 9),
+			line("(b) Model B on validation set", 377, 285, 130, 9),
+			line("Figure 3. Confusion matrices across validation and test sets.", 50, 535, 512, 11),
+		],
+	});
+	assert.equal(gridFigs.length, 1, `expected 1 merged 2x2 figure, got ${gridFigs.length}`);
+	assert.equal(gridFigs[0]!.label, "Figure 3");
+	assert.ok(gridFigs[0]!.rect.y <= 77 && gridFigs[0]!.rect.h >= 400, `expected all 4 panels merged, got ${JSON.stringify(gridFigs[0]!.rect)}`);
+
+	// Two unrelated figures separated by body prose or a section heading (gap = 55pt) must stay separate
+	const proseSplit = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 275, 500, 395],
+		],
+		paths: [],
+		lines: [
+			line("This body paragraph discusses the preceding diagram in detail before introducing the next result.", 100, 232, 400, 10),
+			line("Figure 2: Lower standalone figure.", 100, 410, 400, 10),
+		],
+	});
+	assert.equal(proseSplit.length, 2, `figures separated by body prose must not merge, got ${proseSplit.length}`);
+
+	const headingSplit = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 275, 500, 395],
+		],
+		paths: [],
+		lines: [
+			line("3. Experimental Results", 100, 240, 160, 12),
+			line("Figure 4: Results figure below section heading.", 100, 410, 400, 10),
+		],
+	});
+	assert.equal(headingSplit.length, 2, `figures separated by a section heading must not merge, got ${headingSplit.length}`);
+
+	// P1 #1: Full-width body prose separating narrow stacked figures (w=169 vs prose w=468) must block merge
+	const narrowSplit = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[108, 100, 277, 220],
+			[108, 265, 277, 385],
+		],
+		paths: [],
+		lines: [
+			line("This full-width body prose paragraph runs across the entire page width between the two figures.", 72, 232, 468, 10),
+			line("Second body prose line continues across the page width cleanly separating the two graphics.", 72, 245, 468, 10),
+			line("Figure 5: Lower narrow figure.", 108, 396, 170, 10),
+		],
+	});
+	assert.equal(narrowSplit.length, 2, `narrow figures separated by full-width body prose must stay separate, got ${narrowSplit.length}`);
+
+	// P1 #2: SI-unit axis ticks ("100 K", "0.5 A", "10 GeV") and subplot titles ("Results on CIFAR-10") must NOT split panels
+	const siLabelMerge = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 280, 500, 400],
+		],
+		paths: [],
+		lines: [
+			line("100 K", 120, 226, 30, 9),
+			line("0.5 A", 260, 226, 28, 9),
+			line("10 GeV", 400, 226, 36, 9),
+			line("Results on CIFAR-10", 240, 256, 120, 10),
+			line("Figure 6: Stacked spectra with SI ticks and subplot title.", 100, 412, 400, 10),
+		],
+	});
+	assert.equal(siLabelMerge.length, 1, `SI ticks and subplot titles must not split stacked panels, got ${siLabelMerge.length}`);
+
+	// P1 #3: Numbered body prose list "(1) ..." and body prose after narrow "(a) Baseline" must block merge
+	const numberedListSplit = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 280, 500, 400],
+		],
+		paths: [],
+		lines: [
+			line("(1) We evaluate the baseline model across all five datasets and report median accuracy.", 100, 232, 400, 10),
+			line("Figure 7: Lower figure after numbered list.", 100, 412, 400, 10),
+		],
+	});
+	assert.equal(numberedListSplit.length, 2, `numbered body prose list must block merge, got ${numberedListSplit.length}`);
+
+	const postSubcapSplit = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 280, 500, 400],
+		],
+		paths: [],
+		lines: [
+			line("(a) Baseline", 120, 226, 70, 10),
+			line("We now describe the full experimental setup and dataset splits used in the next experiment.", 100, 247, 400, 10),
+			line("Figure 8: Lower figure after sub-caption plus body prose.", 100, 412, 400, 10),
+		],
+	});
+	assert.equal(postSubcapSplit.length, 2, `body prose after narrow sub-caption must block merge, got ${postSubcapSplit.length}`);
+
+	// P1 #4: Two-pass claiming prevents caption-below Figure 2 from stealing caption-above Figure 1
+	const twoPassFigs = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 260, 500, 380],
+		],
+		paths: [],
+		lines: [
+			line("Figure 1: Upper figure with caption above.", 100, 80, 400, 10),
+			line("Figure 2: Lower figure with caption below.", 100, 388, 400, 10),
+		],
+	});
+	assert.equal(twoPassFigs.length, 2, `caption-below Figure 2 must not steal caption-above Figure 1, got ${twoPassFigs.length}`);
+
+	// Round-2 P1 #1a: Weak in-text "Figure 1 shows..." prose above/below a 2-panel figure must not steal sibling panel
+	const weakRefFigs = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[60, 120, 280, 280],
+			[310, 120, 530, 280],
+		],
+		paths: [],
+		lines: [
+			line("Figure 1 shows the comparison across all training runs.", 60, 90, 470, 10),
+			line("Figure 1: (a) Left panel. (b) Right panel.", 60, 292, 470, 10),
+			line("Figure 1 demonstrates strong generalization on held-out data.", 60, 330, 470, 10),
+		],
+	});
+	assert.equal(weakRefFigs.length, 1, `weak in-text reference must not steal sibling panel, got ${weakRefFigs.length}`);
+	assert.ok(weakRefFigs[0]!.rect.w >= 465, `both side-by-side panels must remain merged, got w=${weakRefFigs[0]!.rect.w}`);
+
+	// Round-2 P1 #1b: Strong borderless Table 1 below Figure 1's strong caption must not steal Figure 1's sibling panel
+	const borderlessBelow = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[60, 120, 280, 260],
+			[310, 120, 530, 260],
+		],
+		paths: [],
+		lines: [
+			line("Figure 1: Two-panel ablation results.", 60, 272, 470, 10),
+			line("Table 1: Borderless summary metrics.", 60, 310, 360, 10),
+			line("Model Acc F1 AUC", 60, 328, 300, 9),
+			line("Base 81.2 80.5 88.0", 60, 342, 300, 9),
+			line("New 89.7 89.1 94.3", 60, 356, 300, 9),
+		],
+	});
+	const bf1 = borderlessBelow.find((f) => f.label === "Figure 1");
+	const bt1 = borderlessBelow.find((f) => f.label === "Table 1");
+	assert.ok(bf1 && bf1.rect.w >= 465, `Figure 1 must keep both panels, got ${JSON.stringify(bf1?.rect)}`);
+	assert.ok(bt1 && bt1.kind === "table" && bt1.rect.y >= 320, `Table 1 must keep its borderless rows, got ${JSON.stringify(bt1?.rect)}`);
+
+	// Round-2 P1 #2: "C. Validation" / "4 Layers" panel labels must NOT trigger SECTION_HEADING
+	const panelCLabels = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[100, 100, 500, 220],
+			[100, 280, 500, 400],
+		],
+		paths: [],
+		lines: [
+			line("C. Validation", 120, 250, 80, 10),
+			line("4 Layers", 320, 250, 50, 10),
+			line("Figure 10: Four-panel A/B/C/D layout.", 100, 412, 400, 10),
+		],
+	});
+	assert.equal(panelCLabels.length, 1, `C. Validation / 4 Layers panel labels must not split panels, got ${panelCLabels.length}`);
+
+	// Round-2 P2 #2: Non-vacuous adversarial perf — 50 distinct regions (> JOIN_GAP apart, area >= 0.002 * pageArea)
+	// + 16k mixed lines (outside gap + prose/headings) stay well under 50ms CPU.
+	const advRegions: Box[] = [
+		[60, 290, 550, 410],
+		...Array.from({ length: 50 }, (_, k): Box => {
+			const col = k % 10;
+			const row = Math.floor(k / 10);
+			const x0 = 50 + col * 56;
+			const y0 = 60 + row * 38;
+			return [x0, y0, x0 + 44, y0 + 26]; // 44x26 = 1144 >= 969.4, 12pt horiz & vert spacing (> JOIN_GAP=8)
+		}),
+	];
+	const advGapLines: FigureLine[] = [
+		...Array.from({ length: 12_000 }, (_, k) =>
+			line("Short tick label text", 65 + (k % 440), 430 + (k % 300), 60, 8),
+		),
+		...Array.from({ length: 3_500 }, (_, k) =>
+			line("This prose line sits outside the gap region below the figure.", 65, 440 + (k % 300), 420, 8),
+		),
+		...Array.from({ length: 500 }, (_, k) =>
+			line("val " + k, 65 + (k % 440), 245 + (k % 38), 24, 8),
+		),
+		line("Figure 9: Caption below.", 60, 418, 490, 10),
+	];
+	detectFigures({ page: 0, w: 612, h: 792, images: advRegions.slice(0, 4), paths: [], lines: advGapLines.slice(0, 64) });
+	const cpu0 = process.cpuUsage();
+	detectFigures({ page: 0, w: 612, h: 792, images: advRegions, paths: [], lines: advGapLines });
+	const cpu = process.cpuUsage(cpu0);
+	const gapElapsed = (cpu.user + cpu.system) / 1000;
+	assert.ok(gapElapsed < 50, `50 distinct regions x 16k lines must stay under 50ms CPU, took ${gapElapsed.toFixed(1)}ms`);
+
+	// Weak IEEE "TABLE I" above an image/shaded table must NOT be swallowed by strong "Fig. 3." 30pt below it.
+	const ieeeTableAboveFig = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[60, 120, 290, 220], // table T
+			[60, 250, 290, 380], // figure F (30pt below T)
+		],
+		paths: [],
+		lines: [
+			line("TABLE I", 145, 102, 55, 10),
+			line("Fig. 3. Accuracy across ablations.", 60, 390, 230, 10),
+		],
+	});
+	assert.equal(ieeeTableAboveFig.length, 2, `weak TABLE I and Fig. 3 must remain separate, got ${ieeeTableAboveFig.length}`);
+	assert.ok(
+		ieeeTableAboveFig.some((f) => f.label === "TABLE I" && f.rect.y <= 125 && f.rect.h <= 115),
+		`TABLE I must keep its own table box, got ${JSON.stringify(ieeeTableAboveFig.map((f) => ({ label: f.label, rect: f.rect })))}`,
+	);
+	assert.ok(
+		ieeeTableAboveFig.some((f) => f.label === "Fig. 3" && f.rect.y >= 245),
+		`Fig. 3 must not swallow TABLE I, got ${JSON.stringify(ieeeTableAboveFig.map((f) => ({ label: f.label, rect: f.rect })))}`,
+	);
+
+	// Two-column page: left Table 1 caption whose vertical candidate is blocked by strong Figure 1 caption
+	// must NOT fall back to side-pairing and steal right-column Figure 2's image.
+	const blockedVerticalNoSideSteal = detectFigures({
+		page: 0,
+		w: 612,
+		h: 792,
+		images: [
+			[50, 100, 285, 220], // left col Figure 1 image
+			[303, 180, 540, 320], // right col Figure 2 image (18pt beside Table 1 caption)
+		],
+		paths: [],
+		lines: [
+			line("Figure 1: Left column plot.", 50, 228, 235, 10),
+			line("Table 1: Borderless left column summary.", 50, 250, 235, 10),
+			line("Model Acc F1", 55, 270, 180, 9),
+			line("Base 82.1 80.4", 55, 284, 180, 9),
+			line("Ours 91.3 90.8", 55, 298, 180, 9),
+			line("Figure 2: Right column diagram.", 303, 354, 235, 10),
+		],
+	});
+	const rightFig = blockedVerticalNoSideSteal.find((f) => f.label === "Figure 2");
+	const leftTab = blockedVerticalNoSideSteal.find((f) => f.label === "Table 1");
+	assert.ok(rightFig && rightFig.rect.x >= 295, `Figure 2 must keep its right-column image, got ${JSON.stringify(rightFig?.rect)}`);
+	assert.ok(leftTab && leftTab.rect.x < 100, `Table 1 must stay in left column, got ${JSON.stringify(leftTab?.rect)}`);
+});

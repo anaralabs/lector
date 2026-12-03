@@ -55,6 +55,9 @@ const MAX_CAPTION_CHARS = 800;
 
 const CAPTION =
 	/^\s*((?:(?:extended\s+data|supplementary|supp\.?|appendix|si)\s+)?(?:(?:figure|fig\.?|table|tab\.?|exhibit|chart|scheme|plate|diagram|graph|map|algorithm|alg\.?|box|listing|abb(?:ildung)?\.?|tabelle|figura|tabla|tableau)\s+|(?:fig\.|tab\.|alg\.|abb\.|[图図表])\s*)(?:[a-z]\.?\d+(?:\.\d+)*[a-z]?|\d+(?:\.\d+)*[a-z]?|[ivxlc]+))(\s*[:.|—–\-：．、]|\s|$)/i;
+const SUBCAPTION = /^\s*(?:\([a-z]\)|[a-z]\))\s+\S/i;
+const SECTION_HEADING =
+	/^\s*(?:(?:[1-9]\d?(?:\.\d+)*\.|[1-9]\d?\.\d+(?:\.\d+)*)\s+(?:[A-Z][a-z]{2,}|[A-Z]{4,})|(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3})\.\s+(?:[A-Z][a-z]{2,}|[A-Z]{4,})|(?:Abstract|Introduction|Background|Related\s+Work|Methods|Methodology|Materials\s+and\s+Methods|Experiments?|Results?(?:\s+and\s+Discussion)?|Discussion|Conclusions?|References|Acknowledgments?|Appendix(?:\s+[A-Z0-9]+)?)\s*$)/;
 const TABLE_LABEL =
 	/^(?:(?:extended\s+data|supplementary|supp\.?|appendix|si)\s+)?(?:tab|表)/i;
 const CJK_LABEL = /^[图図表]/;
@@ -643,6 +646,7 @@ const ALPHA_WORD = /^\p{L}[\p{L}'’.,;:()\-]*$/u;
 const LOWER_WORD = /^\p{Ll}[\p{Ll}'’.,;:()\-]*$/u;
 /** stricter narrative prose check that excludes multi-column numeric rows and TitleCase/ALLCAPS table headers */
 function bodyProse(text: string): boolean {
+	if (text.length < 16) return false;
 	const words = text.trim().split(/\s+/);
 	if (words.length < 6) return false;
 	let alpha = 0;
@@ -877,7 +881,25 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 			for (const side of ["above", "below"] as const) {
 				const hit = gapTo(region.box, cap.box, side);
 				if (hit && hit.gap <= reach) {
+					const top = Math.min(hit.box[3], cap.box[3]);
+					const bot = Math.max(hit.box[1], cap.box[1]);
+					const spanBox = union(hit.box, cap.box);
+					const spanW = spanBox[2] - spanBox[0];
+					const blockedByStrongCap =
+						bot > top &&
+						spanW > 0 &&
+						captions.some((other) => {
+							if (other === cap || !other.strong) return false;
+							const ow = other.box[2] - other.box[0];
+							return (
+								ow > 0 &&
+								other.box[3] > top + 2 &&
+								other.box[1] < bot - 2 &&
+								overlapX(other.box, spanBox) >= 0.25 * Math.min(ow, spanW)
+							);
+						});
 					hasVertical = true;
+					if (blockedByStrongCap) continue;
 					candidates.push({ cap, region, side, ...hit });
 				}
 			}
@@ -931,16 +953,219 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	}));
 	pairs.sort((a, b) => a.score - b.score);
 	const placed = new Set<Caption>();
-	for (const best of pairs) {
-		if (placed.has(best.cap) || claimed.has(best.region)) continue;
-		const cap = best.cap;
-		placed.add(cap);
-		claimed.add(best.region);
-		let box = best.box;
-		const merged = [best.region];
-		// Sub-panels (a), (b), ... sharing the caption: neighbours on the caption's side, within its span.
-		const span = grow(union(cap.box, box), 12, 0);
-		let grew = best.side !== "side";
+	// Lazily built sorted line indices for O(log L) stacked-panel gap checks (zero per-check sort/regex).
+	type IndexedLine = {
+		box: Box;
+		heading: boolean;
+		subcaption: boolean;
+		prose: boolean;
+	};
+	let gapIndicesBuilt = false;
+	let sortedNonCap: Box[] = [];
+	let sortedNonCapMaxY1: Float64Array = new Float64Array(0);
+	let sortedGapBlockers: IndexedLine[] = [];
+	let sortedGapBlockersMaxY1: Float64Array = new Float64Array(0);
+	const ensureGapIndices = () => {
+		if (gapIndicesBuilt) return;
+		gapIndicesBuilt = true;
+		const all: Box[] = [];
+		const blockers: IndexedLine[] = [];
+		for (let li = 0; li < input.lines.length; li++) {
+			if (captionLines.has(li)) continue;
+			const l = input.lines[li]!;
+			all.push(l.box);
+			if (l.text.length < 3) continue;
+			const heading = SECTION_HEADING.test(l.text);
+			const subcaption = SUBCAPTION.test(l.text);
+			const isProse = bodyProse(l.text);
+			if (heading || subcaption || isProse) {
+				blockers.push({ box: l.box, heading, subcaption, prose: isProse });
+			}
+		}
+		all.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+		sortedNonCap = all;
+		sortedNonCapMaxY1 = new Float64Array(all.length);
+		let maxY = -Infinity;
+		for (let i = 0; i < all.length; i++) {
+			const y1 = all[i]![3];
+			if (y1 > maxY) maxY = y1;
+			sortedNonCapMaxY1[i] = maxY;
+		}
+		blockers.sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+		sortedGapBlockers = blockers;
+		sortedGapBlockersMaxY1 = new Float64Array(blockers.length);
+		maxY = -Infinity;
+		for (let i = 0; i < blockers.length; i++) {
+			const y1 = blockers[i]!.box[3];
+			if (y1 > maxY) maxY = y1;
+			sortedGapBlockersMaxY1[i] = maxY;
+		}
+	};
+	const firstAboveY = (maxY1: Float64Array, threshold: number): number => {
+		let lo = 0;
+		let hi = maxY1.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (maxY1[mid]! <= threshold) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	};
+	const hasAnyGapLine = (gapTop: number, gapBot: number, mergedBox: Box): boolean => {
+		const mergedW = mergedBox[2] - mergedBox[0];
+		if (mergedW <= 0) return false;
+		for (let i = firstAboveY(sortedNonCapMaxY1, gapTop + 2); i < sortedNonCap.length; i++) {
+			const lb = sortedNonCap[i]!;
+			if (lb[1] >= gapBot - 2) break;
+			if (lb[3] <= gapTop + 2) continue;
+			const lw = lb[2] - lb[0];
+			if (lw > 0 && overlapX(lb, mergedBox) >= 0.4 * Math.min(lw, mergedW)) return true;
+		}
+		return false;
+	};
+	const isGapBlockedByProseOrHeading = (
+		gapTop: number,
+		gapBot: number,
+		mergedBox: Box,
+	): boolean => {
+		const mergedW = mergedBox[2] - mergedBox[0];
+		if (mergedW <= 0) return false;
+		let inSubcaption = false;
+		let subLh = 10;
+		let subWidth = 0;
+		let subLines = 0;
+		let prevBottom = -Infinity;
+		for (
+			let i = firstAboveY(sortedGapBlockersMaxY1, gapTop + 2);
+			i < sortedGapBlockers.length;
+			i++
+		) {
+			const entry = sortedGapBlockers[i]!;
+			const lb = entry.box;
+			if (lb[1] >= gapBot - 2) break;
+			if (lb[3] <= gapTop + 2) continue;
+			const lw = lb[2] - lb[0];
+			if (lw <= 0 || overlapX(lb, mergedBox) < 0.4 * Math.min(lw, mergedW)) continue;
+			if (entry.heading) return true;
+			if (entry.subcaption) {
+				inSubcaption = true;
+				subLh = Math.max(6, lb[3] - lb[1]);
+				subWidth = lw;
+				subLines = 1;
+				prevBottom = lb[3];
+				continue;
+			}
+			if (inSubcaption) {
+				if (
+					lb[1] - prevBottom > subLh * 0.7 ||
+					(subWidth > 0 && lw > subWidth * 1.8 && entry.prose) ||
+					subLines >= 4
+				) {
+					inSubcaption = false;
+				} else {
+					subLines++;
+					prevBottom = Math.max(prevBottom, lb[3]);
+					continue;
+				}
+			}
+			if (entry.prose) return true;
+		}
+		return false;
+	};
+	const crossesOtherCaption = (
+		cap: Caption,
+		gapTop: number,
+		gapBot: number,
+		mergedBox: Box,
+	): boolean => {
+		const mergedW = mergedBox[2] - mergedBox[0];
+		if (gapBot <= gapTop || mergedW <= 0) return false;
+		return captions.some((other) => {
+			if (other === cap) return false;
+			const ow = other.box[2] - other.box[0];
+			return (
+				ow > 0 &&
+				other.box[3] > gapTop + 2 &&
+				other.box[1] < gapBot - 2 &&
+				overlapX(other.box, mergedBox) >= 0.25 * Math.min(ow, mergedW)
+			);
+		});
+	};
+
+	// Pass 1 (strong captions first, then unplaced-label weak captions such as bare IEEE "TABLE I"):
+	// claim each caption's primary region + same-row siblings within its span so Pass 2 vertical growth
+	// cannot swallow a weak-captioned table or figure into an adjacent strong figure.
+	const primaries: {
+		cap: Caption;
+		side: "above" | "below" | "side";
+		box: Box;
+		region: Region;
+		merged: Region[];
+		span: Box;
+	}[] = [];
+	const placedLabels = new Set<string>();
+	for (const strongTier of [true, false]) {
+		for (const best of pairs) {
+			if (best.cap.strong !== strongTier) continue;
+			if (!strongTier && placedLabels.has(best.cap.label.toLowerCase())) continue;
+			if (placed.has(best.cap) || claimed.has(best.region)) continue;
+			const cap = best.cap;
+			placed.add(cap);
+			placedLabels.add(cap.label.toLowerCase());
+			claimed.add(best.region);
+			let box = best.box;
+			const merged = [best.region];
+			const span = grow(union(cap.box, box), 12, 0);
+			if (best.side !== "side") {
+				let grewRow = true;
+				while (grewRow) {
+					grewRow = false;
+					for (const region of regions) {
+						if (claimed.has(region) || area(region.box) < 0.002 * pageArea)
+							continue;
+						if (
+							region.paths === region.rules &&
+							region.imageArea === 0 &&
+							!cap.table
+						)
+							continue;
+						if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
+							continue;
+						const onSide =
+							best.side === "above"
+								? region.box[3] <= cap.box[1] + 4
+								: region.box[1] >= cap.box[3] - 4;
+						if (!onSide) continue;
+						const sameRow =
+							overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
+						if (!sameRow) continue;
+						const gapTop = Math.min(box[3], region.box[3]);
+						const gapBot = Math.max(box[1], region.box[1]);
+						const mergedBox = union(box, region.box);
+						if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
+						claimed.add(region);
+						merged.push(region);
+						box = mergedBox;
+						grewRow = true;
+					}
+				}
+			}
+			primaries.push({
+				cap,
+				side: best.side,
+				box,
+				region: best.region,
+				merged,
+				span,
+			});
+		}
+	}
+
+	// Pass 2: expand each primary vertically to near-neighbour and stacked sub-panels.
+	for (const primary of primaries) {
+		const { cap, merged, span } = primary;
+		let box = primary.box;
+		let grew = primary.side !== "side";
 		while (grew) {
 			grew = false;
 			for (const region of regions) {
@@ -955,31 +1180,46 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 				if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
 					continue;
 				const onSide =
-					best.side === "above"
+					primary.side === "above"
 						? region.box[3] <= cap.box[1] + 4
 						: region.box[1] >= cap.box[3] - 4;
+				if (!onSide) continue;
 				const sameRow =
 					overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
-				if (!onSide || !(sameRow || (!cap.table && hits(grow(box, 24, 24), region.box))))
-					continue;
-				// Never merge a neighbouring region across another figure/table's caption.
+				const nearNeighbour = !cap.table && hits(grow(box, 24, 24), region.box);
 				const gapTop = Math.min(box[3], region.box[3]);
 				const gapBot = Math.max(box[1], region.box[1]);
-				if (
-					gapBot > gapTop &&
-					captions.some(
-						(other) =>
-							other !== cap &&
-							other.box[3] > gapTop + 2 &&
-							other.box[1] < gapBot - 2 &&
-							overlapX(other.box, union(box, region.box)) >=
-								0.25 * (other.box[2] - other.box[0]),
-					)
-				)
-					continue;
+				const vGap = gapBot - gapTop;
+				const mergedBox = union(box, region.box);
+				if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
+				let stackedPanel = false;
+				if (!sameRow && !nearNeighbour && !cap.table && vGap > 0 && vGap <= 95) {
+					const rw = region.box[2] - region.box[0];
+					const rh = region.box[3] - region.box[1];
+					const bw = box[2] - box[0];
+					const isBanner =
+						rh < 0.1 * h && (region.box[3] < 0.12 * h || region.box[1] > 0.9 * h);
+					const hasVisualContent =
+						region.imageArea > 0 || region.paths - region.rules >= 3;
+					const colOverlap = overlapX(region.box, box);
+					const colAligned = colOverlap >= 0.25 * Math.min(rw, bw);
+					if (!isBanner && hasVisualContent && colAligned) {
+						ensureGapIndices();
+						if (!isGapBlockedByProseOrHeading(gapTop, gapBot, mergedBox)) {
+							const tightBlankStack =
+								vGap <= 48 &&
+								colOverlap >= 0.6 * Math.min(rw, bw) &&
+								Math.min(rw, bw) >= 0.4 * Math.max(rw, bw);
+							if (tightBlankStack || hasAnyGapLine(gapTop, gapBot, mergedBox)) {
+								stackedPanel = true;
+							}
+						}
+					}
+				}
+				if (!(sameRow || nearNeighbour || stackedPanel)) continue;
 				claimed.add(region);
 				merged.push(region);
-				box = union(box, region.box);
+				box = mergedBox;
 				grew = true;
 			}
 		}
@@ -989,7 +1229,7 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 			kind: cap.table ? "table" : "vector",
 			caption: cap,
 			image: imageArea >= 0.5 * area(box),
-			region: best.region,
+			region: primary.region,
 		});
 	}
 
