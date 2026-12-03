@@ -209,3 +209,49 @@ test("TextLayer recovers cleanly when moving=true cancels an initial sync and re
 		layer.destroy();
 	});
 });
+
+test("TextLayer mounts ready pages immediately without waiting for slower neighboring pages", async () => {
+	await withFakeDom(async (container, flushIdle) => {
+		const resolvers = new Map<number, (lines: TextLayerLine[]) => void>();
+		const layer = new TextLayer(container as unknown as HTMLElement, (page) => {
+			return new Promise<TextLayerLine[]>((resolve) => {
+				resolvers.set(page, resolve);
+			});
+		});
+		layer.setViewport(800, 600);
+		layer.setLayout(makeLayout(5));
+		flushIdle();
+		assert.deepEqual([...resolvers.keys()], [0, 1], "both visible page 0 and look-ahead page 1 should start loading in parallel");
+
+		// Resolve page 0 while page 1 stays pending: page 0 must mount immediately.
+		resolvers.get(0)!(sampleLines(0));
+		await new Promise((r) => setTimeout(r, 0));
+		assert.deepEqual(layer.pages, [0], "ready page 0 must mount without waiting for pending neighbor page 1");
+
+		// Later resolving page 1 mounts it after page 0 in ascending DOM order.
+		resolvers.get(1)!(sampleLines(1));
+		await new Promise((r) => setTimeout(r, 0));
+		assert.deepEqual(layer.pages, [0, 1]);
+		const domOrder = (layer.root as unknown as FakeElement).children.map((c) => Number((c as FakeElement).dataset.page));
+		assert.deepEqual(domOrder, [0, 1]);
+		layer.destroy();
+	});
+});
+
+test("TextLayer adversarial 30,000-page visible layout syncs linearly without O(N^2 log N) insertion scans", async () => {
+	await withFakeDom(async (container, flushIdle) => {
+		const n = 30_000;
+		const layout = Array.from({ length: n }, (_, i) => ({ x: 0, y: i, w: 10, h: 1 }));
+		const empty: TextLayerLine[] = [];
+		const layer = new TextLayer(container as unknown as HTMLElement, () => Promise.resolve(empty));
+		layer.setViewport(800, n);
+		layer.setLayout(layout);
+		const t0 = performance.now();
+		flushIdle();
+		await new Promise((r) => setTimeout(r, 0));
+		const elapsedMs = performance.now() - t0;
+		assert.equal(layer.pages.length, n);
+		assert.ok(elapsedMs < 500, `30,000-page TextLayer sync took ${elapsedMs.toFixed(1)}ms (expected linear, << 13s)`);
+		layer.destroy();
+	});
+});
