@@ -315,42 +315,166 @@ export function findCaptions(
 	blockers: Box[] = [],
 ): Caption[] {
 	const out: Caption[] = [];
+	const median = (xs: number[]): number => {
+		const s = [...xs].sort((a, b) => a - b);
+		return s[s.length >> 1]!;
+	};
 	for (let i = 0; i < lines.length; i++) {
 		const m = CAPTION.exec(lines[i]!.text);
 		if (!m) continue;
 		const label = m[1]!.replace(/\s+/g, " ").trim();
+		let strong = /[:.|—–\-：．、]/.test(m[2] ?? "") || CJK_LABEL.test(label);
 		let box = lines[i]!.box;
-		const parts = [lines[i]!.text.trim()];
+		let curRowBox = box;
+		let curRowText = lines[i]!.text.trim();
+		let rowCount = 1;
+		let baseLh = Math.max(4, curRowBox[3] - curRowBox[1]);
+		const rowPitches: number[] = [];
+		const parts = [curRowText];
 		let last = i;
-		for (let j = i + 1; j < lines.length && j - i < MAX_CAPTION_LINES; j++) {
-			const prev = lines[last]!.box;
+		for (
+			let j = i + 1;
+			j < lines.length && j - i < MAX_CAPTION_LINES * 4;
+			j++
+		) {
 			const next = lines[j]!.box;
-			const lh = prev[3] - prev[1];
-			const gap = next[1] - prev[3];
+			const nextText = lines[j]!.text.trim();
+			if (CAPTION.test(lines[j]!.text)) break;
+			const curH = curRowBox[3] - curRowBox[1];
+			const nextH = next[3] - next[1];
+			const labelOnlyFirstRow =
+				rowCount === 1 && curRowText.length <= label.length + 3;
+
+			// 1. Same-row horizontal continuation (e.g. bold "Figure 3." + regular caption text,
+			// or inline math/superscript fragments split onto separate FigureLines on the same baseline).
+			const minH = Math.min(curH, nextH);
+			const sameRowY =
+				(minH > 0 && overlapY(curRowBox, next) >= 0.4 * minH) ||
+				(nextH < baseLh * 0.5 &&
+					next[1] >= curRowBox[1] - 3 &&
+					next[3] <= curRowBox[3] + 3);
+			const maxInlineGap = labelOnlyFirstRow
+				? Math.max(12, baseLh * 1.3)
+				: Math.max(4, baseLh * 0.55);
+			const curRowW = curRowBox[2] - curRowBox[0];
+			const nextW = next[2] - next[0];
+			const dx = next[0] - curRowBox[2];
+			const looksLikeColumnGutter =
+				!labelOnlyFirstRow &&
+				curRowW >= 120 &&
+				nextW >= 120 &&
+				dx > baseLh * 0.45;
+			if (sameRowY && dx >= -4 && dx <= maxInlineGap && !looksLikeColumnGutter) {
+				const clean = nextText.replace(/\u00ad/g, "");
+				if (clean.length > 0) {
+					const startsPunct = /^[:.|—–\-：．、]/.test(clean);
+					if (labelOnlyFirstRow && startsPunct) strong = true;
+					if (
+						(dx <= 1.5 && parts.length > 0 && !labelOnlyFirstRow) ||
+						(labelOnlyFirstRow && startsPunct && parts.length > 0)
+					) {
+						parts[parts.length - 1] += clean;
+						curRowText += clean;
+					} else {
+						parts.push(clean);
+						curRowText = curRowText ? `${curRowText} ${clean}` : clean;
+					}
+				}
+				curRowBox = union(curRowBox, next);
+				box = union(box, next);
+				if (
+					labelOnlyFirstRow &&
+					nextH < baseLh &&
+					(nextH >= baseLh * 0.65 || (nextH >= 7 && nextW >= 40))
+				) {
+					baseLh = nextH;
+				}
+				last = j;
+				continue;
+			}
+
+			// 2. Next vertical row of the caption paragraph.
+			if (rowCount >= MAX_CAPTION_LINES) break;
+			const refLh = Math.min(Math.max(curH, baseLh), baseLh * 1.25);
+			const gap = next[1] - curRowBox[3];
+			const effectiveCurTop =
+				curH > baseLh * 1.3
+					? Math.max(curRowBox[1], curRowBox[3] - baseLh)
+					: curRowBox[1];
+			const pitch = next[1] - effectiveCurTop;
+			if (gap < -refLh * 0.5 || gap > refLh * 0.7) break;
+			if (rowPitches.length > 0) {
+				const typicalPitch = Math.max(median(rowPitches), baseLh);
+				if (pitch > typicalPitch * 1.4 + 0.5 && gap > baseLh * 0.25) break;
+			}
+			// Stop at a clear non-centered first-line paragraph indent after a short sentence-ending line,
+			// while preserving hanging-indent captions whose continuation lines share the same x0.
+			const capW = box[2] - box[0];
 			if (
-				gap < -lh * 0.5 ||
-				gap > lh * 0.7 ||
-				overlapX(next, box) < 0.5 * (next[2] - next[0]) ||
-				CAPTION.test(lines[j]!.text)
-			)
-				break;
+				rowCount >= 2 &&
+				curRowW < capW * 0.78 &&
+				/[.!?。)]$/.test(curRowText) &&
+				Math.abs(next[0] - curRowBox[0]) > Math.max(2, baseLh * 0.25)
+			) {
+				const leftIndent = next[0] - box[0];
+				const rightInset = box[2] - next[2];
+				const nextCentered =
+					curRowBox[0] - box[0] > Math.max(2, baseLh * 0.25) &&
+					rightInset > 0 &&
+					rightInset >= leftIndent * 0.5 &&
+					Math.abs(leftIndent - rightInset) <= Math.max(8, baseLh * 0.8);
+				if (
+					!nextCentered &&
+					leftIndent > baseLh * 0.6 &&
+					leftIndent < capW * 0.25
+				)
+					break;
+			}
+			const headerAligned =
+				labelOnlyFirstRow &&
+				(Math.abs(next[0] - box[0]) <= Math.max(2, baseLh * 0.25) ||
+					Math.abs(next[0] + next[2] - box[0] - box[2]) <= Math.max(8, baseLh));
+			const minOverlap = headerAligned
+				? 0.5 * Math.min(next[2] - next[0], box[2] - box[0])
+				: 0.5 * (next[2] - next[0]);
+			if (overlapX(next, box) < minOverlap) break;
 			// A table's top rule between two lines ends the caption above it.
 			if (
 				blockers.some(
 					(b) =>
-						b[1] >= prev[3] - 2 &&
+						b[1] >= curRowBox[3] - 2 &&
 						b[1] <= next[3] &&
 						overlapX(b, box) >= 0.4 * (box[2] - box[0]),
 				)
 			)
 				break;
+			if (
+				nextH < baseLh &&
+				(nextH >= baseLh * 0.65 || (nextH >= 7 && nextW >= 40))
+			) {
+				baseLh = nextH;
+			}
+			const rawPitch = next[1] - curRowBox[1];
+			if (
+				curH <= baseLh * 1.3 &&
+				nextH <= baseLh * 1.3 &&
+				rawPitch >= baseLh * 0.85
+			) {
+				rowPitches.push(rawPitch);
+			}
 			box = union(box, next);
-			parts.push(lines[j]!.text.trim());
+			curRowBox = next;
+			curRowText = nextText;
+			rowCount++;
+			parts.push(nextText);
 			last = j;
 		}
 		const firstBox = lines[i]!.box;
-		const firstLh = Math.max(4, firstBox[3] - firstBox[1]);
-		if (last + 1 < lines.length && last > i) {
+		const firstLh = Math.max(
+			4,
+			Math.min(Math.max(firstBox[3] - firstBox[1], baseLh), baseLh * 1.25),
+		);
+		if (last + 1 < lines.length && rowCount > 1) {
 			const next = lines[last + 1]!;
 			const nextH = next.box[3] - next.box[1];
 			// Two-column figure captions (e.g. Nature): right column starts at the same y and ends at/above the left column's bottom.
@@ -366,7 +490,7 @@ export function findCaptions(
 				const colParts = [next.text.trim()];
 				for (
 					let j = last + 2;
-					j < lines.length && j - i < MAX_CAPTION_LINES * 2;
+					j < lines.length && j - (last + 1) < MAX_CAPTION_LINES;
 					j++
 				) {
 					const prev = lines[colLast]!.box;
@@ -408,7 +532,7 @@ export function findCaptions(
 		out.push({
 			label,
 			table: TABLE_LABEL.test(label),
-			strong: /[:.|—–\-：．、]/.test(m[2] ?? "") || CJK_LABEL.test(label),
+			strong,
 			text,
 			box,
 			first: i,
