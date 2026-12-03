@@ -9,7 +9,7 @@ import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
-import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, selectToneMappedImages } from "./scan-paper";
+import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
@@ -617,9 +617,14 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 			let stencil = false;
 			// Probe the downsampled rendered bitmap once when local image bounds are bounded and within probe budget
 			// (avoids GetImageMetadata's full-res JPX decode while preventing bitmap storms on stencil-glyph pages).
+			// Depth-0 scan-sized tiles bypass the small/form probe cap so icons earlier on the page never force full-res JPX decodes.
+			const pageFrac =
+				(Math.max(0, Math.min(size.w, x1) - Math.max(0, x0)) * Math.max(0, Math.min(size.h, y1) - Math.max(0, y0))) /
+				Math.max(1, size.w * size.h);
+			const isScanTile = depth === 0 && pageFrac >= SCAN_TILE_MIN_FRACTION;
 			const minProbeArea = depth === 0 ? RENDERED_PROBE_MIN_AREA : FORM_PROBE_MIN_AREA;
-			if (probed < MAX_RENDERED_PROBES && localArea >= minProbeArea && localArea <= RENDERED_PROBE_MAX_AREA) {
-				probed++;
+			if ((isScanTile || probed < MAX_RENDERED_PROBES) && localArea >= minProbeArea && localArea <= RENDERED_PROBE_MAX_AREA) {
+				if (!isScanTile) probed++;
 				const bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
 				let bmpTrapped = false;
 				try {

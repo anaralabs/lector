@@ -331,3 +331,54 @@ test("classifyScanImage adversarial 4096x4096 bitmap stays under 50ms", () => {
 	assert.equal(classifyScanImage({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "paper-blank");
 	assert.ok(performance.now() - t0 < 50, "classifyScanImage on 4096x4096 must stay under 50ms");
 });
+
+test("high-key neutral B&W photos stay untoned while two-strip scans and >64-strip scans avoid zebra bands", () => {
+	// Light-grey neutral B&W photograph (~RGB 180 sky + dark subject): must stay photo (not inverted as negative).
+	const bwPhoto = bitmap(400, 300, 4, (x, y) => (y > 220 && x > 100 && x < 300 ? [30, 30, 30, 255] : [180, 180, 180, 255]));
+	assert.equal(classifyScanImage(bwPhoto), "photo");
+
+	// Two-strip scan (62% / 38%): both abutting strips must tone-map together.
+	const twoStrip = selectToneMappedImages(
+		[
+			{ box: [0, 0, 612, 491], kind: "paper-inked" },
+			{ box: [0, 491, 612, 792], kind: "paper-blank" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...twoStrip].sort((a, b) => a - b), [0, 1]);
+
+	// Full-page paper scan with an overlapping inset photo: inset photo must NOT pull the page into rejection.
+	const insetPhoto = selectToneMappedImages(
+		[
+			{ box: [0, 0, 612, 792], kind: "paper-inked" },
+			{ box: [120, 140, 320, 340], kind: "photo" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...insetPhoto], [0]);
+
+	// Banded raster figure (< 58% of page) with mixed diagram + photo strips: entire cluster stays untoned (no zebra bands).
+	const bandedMixed = selectToneMappedImages(
+		[
+			{ box: [60, 100, 500, 140], kind: "diagram" },
+			{ box: [60, 140, 500, 180], kind: "photo" },
+			{ box: [60, 180, 500, 220], kind: "diagram" },
+		],
+		612,
+		792,
+		() => "photo",
+	);
+	assert.deepEqual([...bandedMixed], []);
+
+	// >64-strip full-page scan (80 abutting horizontal strips): all strips tone-map uniformly together.
+	const strips80 = Array.from({ length: 80 }, (_, i) => ({
+		box: [0, i * 9.9, 612, (i + 1) * 9.9] as [number, number, number, number],
+		kind: (i % 4 === 0 ? "paper-blank" : "diagram") as "paper-blank" | "diagram",
+	}));
+	const allStrips = selectToneMappedImages(strips80, 612, 792, () => "photo");
+	assert.equal(allStrips.size, 80);
+});

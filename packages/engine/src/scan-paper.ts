@@ -120,9 +120,10 @@ export function classifyScanImage(b: BitmapView): ImageToneKind {
 			const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
 			const chroma = max > 0 ? (max - min) / max : 0;
 			const isPureW = min > 215 && max - min < 22;
-			// Neutral-to-warm paper (r >= g >= b within tolerance): admits white, grayscale, and aged cream/sepia paper,
-			// while rejecting blue sky, pastel green, and pastel pink/magenta backgrounds.
-			const isPaper = lum >= 155 && r >= g - 10 && g >= bl - 10 && chroma <= 0.32;
+			// Warm aged parchment allows darker lum >= 155; neutral grayscale keeps the near-white bar (min > 200)
+			// so high-key light-grey B&W photos stay untoned while white scans and aged paper still classify as paper.
+			const warm = r - bl >= 15;
+			const isPaper = (warm ? lum >= 155 : min > 200) && r >= g - 10 && g >= bl - 10 && chroma <= 0.32;
 			if (isPaper) paper++;
 			if (isPureW) pureWhite++;
 			if (bx === 0 || by === 0 || bx === gw - 1 || by === gh - 1) {
@@ -187,15 +188,34 @@ function boxesOverlap(a: ToneCandidate["box"], b: ToneCandidate["box"]): boolean
 	return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 }
 
+function overlapArea(a: ToneCandidate["box"], b: ToneCandidate["box"]): number {
+	const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+	const h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+	return w > 0 && h > 0 ? w * h : 0;
+}
+
+function boxesAbutOrTouch(a: ToneCandidate["box"], b: ToneCandidate["box"], tol = 4): boolean {
+	return a[0] <= b[2] + tol && b[0] <= a[2] + tol && a[1] <= b[3] + tol && b[1] <= a[3] + tol;
+}
+
+function sameSpanAbuttingStrips(a: ToneCandidate["box"], b: ToneCandidate["box"], tol = 2): boolean {
+	// Horizontally-stacked strips sharing width, or vertically-stacked strips sharing height.
+	const horiz = Math.abs(a[0] - b[0]) <= tol && Math.abs(a[2] - b[2]) <= tol && a[1] <= b[3] + tol && b[1] <= a[3] + tol;
+	if (horiz) return true;
+	return Math.abs(a[1] - b[1]) <= tol && Math.abs(a[3] - b[3]) <= tol && a[0] <= b[2] + tol && b[0] <= a[2] + tol;
+}
+
 /**
  * Picks image indices that should be tone-mapped in dark mode (excluded from the
  * untoned photo boxes):
- * 1. Full-page scans & multi-layer MRC scans (all layers covering >= `SCAN_COVERAGE_MIN`
+ * 1. Full-page scans & multi-layer MRC scans (all layers covering >= `SCAN_COVERAGE_MIN`,
+ *    plus any abutting non-overlapping sibling strips such as 62%/38% two-strip scans,
  *    when every layer is paper or ink-mask and at least one layer — or an overlapping
  *    cropped `ink-mask` foreground — carries ink).
  * 2. Strip/grid-encoded scans that densely tile the page.
  * 3. Inline rasterized text strips, transparent dark-ink equations (`ink-mask`),
- *    and crisp white-paper plots/diagrams (`diagram`) outside rejected scan groups.
+ *    and crisp white-paper plots/diagrams (`diagram`) outside rejected scan groups,
+ *    with abutting same-span strip clusters decided atomically to prevent zebra bands.
  */
 export function selectToneMappedImages(
 	images: readonly ToneCandidate[],
@@ -220,7 +240,44 @@ export function selectToneMappedImages(
 	let group: number[] = [];
 	let groupUnion: ToneCandidate["box"] | null = null;
 	if (bigs.length > 0) {
-		group = bigs;
+		group = [...bigs];
+		const bigSet = new Set(bigs);
+		let x0 = Infinity;
+		let y0 = Infinity;
+		let x1 = -Infinity;
+		let y1 = -Infinity;
+		for (const i of bigs) {
+			const b = images[i]!.box;
+			x0 = Math.min(x0, b[0]);
+			y0 = Math.min(y0, b[1]);
+			x1 = Math.max(x1, b[2]);
+			y1 = Math.max(y1, b[3]);
+		}
+		// Include abutting non-overlapping sibling strips (e.g. a 62%/38% two-strip scan)
+		// without pulling in inset photos or cropped MRC overlays that sit inside a full-page image.
+		const candidates = images
+			.map((_, i) => i)
+			.filter((i) => !bigSet.has(i) && frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
+		let grew = true;
+		while (grew) {
+			grew = false;
+			const curUnion: ToneCandidate["box"] = [x0, y0, x1, y1];
+			for (let idx = candidates.length - 1; idx >= 0; idx--) {
+				const i = candidates[idx]!;
+				const b = images[i]!.box;
+				if (!boxesAbutOrTouch(b, curUnion)) continue;
+				const bArea = Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+				if (group.some((g) => overlapArea(b, images[g]!.box) / bArea > 0.15)) continue;
+				group.push(i);
+				candidates.splice(idx, 1);
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+				grew = true;
+			}
+		}
+		groupUnion = [x0, y0, x1, y1];
 	} else {
 		const tiles = images.map((_, i) => i).filter((i) => frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
 		if (tiles.length >= 2 && tiles.length <= SCAN_MAX_TILES) {
@@ -289,12 +346,89 @@ export function selectToneMappedImages(
 		}
 	}
 
-	// Non-full-page white-paper diagrams, rasterized OCR text strips, and transparent dark-ink bitmaps.
-	// Skip members of a rejected scan group (e.g. a mixed photo+text cover or tiled photo page) to avoid zebra bands.
+	// Non-full-page white-paper diagrams, rasterized OCR text strips, transparent dark-ink bitmaps,
+	// and abutting strip-encoded clusters (> SCAN_MAX_TILES or < SCAN_COVERAGE_MIN).
+	// Abutting same-span strips are decided atomically so banded images never produce light/dark zebra stripes.
+	const rest: number[] = [];
 	for (let i = 0; i < images.length; i++) {
-		if (out.has(i) || rejected?.has(i)) continue;
-		const k = images[i]!.kind;
-		if (k === "diagram" || k === "ink-mask") out.add(i);
+		if (!out.has(i) && !rejected?.has(i)) rest.push(i);
+	}
+	if (rest.length > 0) {
+		const parent = new Int32Array(rest.length);
+		for (let i = 0; i < rest.length; i++) parent[i] = i;
+		const find = (x: number): number => {
+			while (parent[x]! !== x) {
+				parent[x] = parent[parent[x]!]!;
+				x = parent[x]!;
+			}
+			return x;
+		};
+		const unite = (a: number, b: number) => {
+			const ra = find(a);
+			const rb = find(b);
+			if (ra !== rb) parent[rb] = ra;
+		};
+		// Sweep vertically-sorted and horizontally-sorted orders in O(N log N) to link abutting same-span strips.
+		const linkAxis = (axis: 0 | 1) => {
+			const order = rest.map((_, idx) => idx).sort((a, b) => images[rest[a]!]!.box[axis] - images[rest[b]!]!.box[axis]);
+			for (let i = 0; i < order.length; i++) {
+				const ai = order[i]!;
+				const ab = images[rest[ai]!]!.box;
+				const limit = ab[axis + 2] + 2;
+				for (let j = i + 1; j < order.length; j++) {
+					const bi = order[j]!;
+					const bb = images[rest[bi]!]!.box;
+					if (bb[axis] > limit) break;
+					if (sameSpanAbuttingStrips(ab, bb)) unite(ai, bi);
+				}
+			}
+		};
+		if (rest.length > 1) {
+			linkAxis(1);
+			linkAxis(0);
+		}
+		const clusters = new Map<number, number[]>();
+		for (let i = 0; i < rest.length; i++) {
+			const r = find(i);
+			let list = clusters.get(r);
+			if (!list) {
+				list = [];
+				clusters.set(r, list);
+			}
+			list.push(rest[i]!);
+		}
+		for (const members of clusters.values()) {
+			if (members.length === 1) {
+				const i = members[0]!;
+				const k = images[i]!.kind;
+				if (k === "diagram" || k === "ink-mask") out.add(i);
+				continue;
+			}
+			let allScan = true;
+			let hasInk = false;
+			let hasInlineKind = false;
+			let x0 = Infinity;
+			let y0 = Infinity;
+			let x1 = -Infinity;
+			let y1 = -Infinity;
+			for (const i of members) {
+				const k = images[i]!.kind;
+				if (!k || !isScanLayerKind(k)) {
+					allScan = false;
+					break;
+				}
+				if (carriesInkKind(k)) hasInk = true;
+				if (k === "diagram" || k === "ink-mask") hasInlineKind = true;
+				const b = images[i]!.box;
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+			}
+			if (allScan && hasInk && (hasInlineKind || frac([x0, y0, x1, y1]) >= SCAN_COVERAGE_MIN)) {
+				for (const i of members) out.add(i);
+			}
+		}
 	}
 	return out;
 }
