@@ -1393,3 +1393,133 @@ test("trimTexts and shedHiddenMemory evict offscreen dark-mode image boxes and c
 		core.dispose();
 	}
 });
+
+test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, mobile/desktop budgets, and cooldown", () => {
+	const MB = 1024 * 1024;
+	const runCase = (textureBudgetMB: number) => {
+		const canvas = fake2dCanvas();
+		const ports = [new FakePort(), new FakePort()];
+		const events: CoreEvent[] = [];
+		const core = new ViewerCore(
+			canvas as unknown as HTMLCanvasElement,
+			ports as unknown as MessagePort[],
+			(e) => events.push(e),
+			() => {},
+			{ compositor: "canvas2d", textureBudgetMB },
+		);
+		core.handle({ type: "resize", w: 800, h: 600, dpr: 1 });
+		for (const p of ports) {
+			p.reply({
+				t: "opened",
+				pageCount: 20,
+				sizes: Array.from({ length: 20 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 20, encrypted: false, hasForm: false },
+				heap: 20 * MB,
+				wasmBytes: 20 * MB,
+				cacheBytes: 0,
+			});
+		}
+		const internal = core as unknown as {
+			painted: boolean;
+			flight: unknown;
+			sharpWait: unknown;
+			lastRecycleAt: number;
+			pool: {
+				affinity: boolean;
+				retain: (keys: Set<string>) => void;
+				request: (key: string, priority: number, msg: ToRaster, onDone: () => void, frac?: number) => void;
+				pump: () => void;
+				replace: (idx: number, port: MessagePort) => void;
+			};
+		};
+		internal.pool.retain(new Set());
+		for (let i = 0; i < 8 && ports.some((p) => p.sent.length); i++) {
+			for (const p of ports) {
+				for (const m of p.sent.splice(0)) {
+					if (m.t === "tile" || m.t === "text") p.reply({ t: "cancelled", id: m.id, heap: 20 * MB, wasmBytes: 20 * MB, cacheBytes: 0 });
+				}
+			}
+		}
+		const seedBoth = (pA: number, mbA: number, pB: number, mbB: number) => {
+			internal.pool.request(`seed-${pA}`, 1, { t: "tile", page: pA, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+			internal.pool.request(`seed-${pB}`, 2, { t: "tile", page: pB, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+			internal.pool.pump();
+			const jA = ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === pA)! as Extract<ToRaster, { t: "tile" }>;
+			const jB = ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === pB)! as Extract<ToRaster, { t: "tile" }>;
+			ports.find((p) => p.sent.includes(jA))!.reply({ t: "tile", id: jA.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: mbA * MB, wasmBytes: mbA * MB, cacheBytes: 0 });
+			ports.find((p) => p.sent.includes(jB))!.reply({ t: "tile", id: jB.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: mbB * MB, wasmBytes: mbB * MB, cacheBytes: 0 });
+		};
+		const dispatchOff = (page: number, wasmMB: number) => {
+			internal.pool.request(`off-${page}`, 1, { t: "tile", page, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+			internal.pool.pump();
+			const j = ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === page)! as Extract<ToRaster, { t: "tile" }>;
+			const port = ports.find((p) => p.sent.includes(j))!;
+			port.reply({ t: "tile", id: j.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: wasmMB * MB, wasmBytes: wasmMB * MB, cacheBytes: 0 });
+		};
+		return { core, ports, events, internal, seedBoth, dispatchOff };
+	};
+
+	// 1. Mobile budget (128 MB): active threshold 180 MiB, floor 64 MiB.
+	const mob = runCase(128);
+	try {
+		const restartCount = () => mob.events.filter((e) => e.type === "raster-worker" && e.action === "restart").length;
+		// Pre-paint: 200 MiB (> 180 MiB) must NOT recycle.
+		mob.internal.painted = false;
+		mob.seedBoth(10, 100, 11, 100);
+		assert.equal(restartCount(), 0, "must not recycle before first paint");
+
+		// Active flight: must NOT recycle while flight is active.
+		mob.internal.painted = true;
+		mob.internal.flight = { id: 1 };
+		mob.dispatchOff(12, 110);
+		assert.equal(restartCount(), 0, "must not recycle during active flight");
+		mob.internal.flight = null;
+
+		// Remote mode waiting for sharp: must NOT recycle while sharpWait is armed.
+		mob.internal.pool.affinity = true;
+		mob.internal.sharpWait = { cause: "jump", since: performance.now() };
+		mob.dispatchOff(13, 115);
+		assert.equal(restartCount(), 0, "must not recycle in remote mode while sharpWait is armed");
+		mob.internal.pool.affinity = false;
+		mob.internal.sharpWait = null;
+
+		// Normal active scroll over 180 MiB recycles bloated offscreen lane even while another job is in flight.
+		mob.internal.pool.request("off-14", 1, { t: "tile", page: 14, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+		mob.internal.pool.request("off-15", 2, { t: "tile", page: 15, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+		mob.internal.pool.pump();
+		const j14 = mob.ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === 14)! as Extract<ToRaster, { t: "tile" }>;
+		const p14 = mob.ports.find((p) => p.sent.includes(j14))!;
+		p14.reply({ t: "tile", id: j14.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: 120 * MB, wasmBytes: 120 * MB, cacheBytes: 0 });
+		assert.equal(restartCount(), 1, "active mobile WASM pressure > 180 MiB recycles bloated offscreen lane");
+
+		// Cooldown: immediate follow-up completion after replacement boots must NOT recycle within 2s cooldown.
+		const restartedIdx = (mob.events.find((e) => e.type === "raster-worker" && e.action === "restart") as { index: number }).index;
+		const fresh = new FakePort();
+		mob.ports[restartedIdx] = fresh;
+		mob.internal.pool.replace(restartedIdx, fresh as unknown as MessagePort);
+		fresh.reply({ t: "opened", pageCount: 20, sizes: Array.from({ length: 20 }, (_, i) => [i, 612, 792] as [number, number, number]), info: { pageCount: 20, encrypted: false, hasForm: false }, heap: 20 * MB, wasmBytes: 20 * MB, cacheBytes: 0 });
+		const j15 = mob.ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === 15)! as Extract<ToRaster, { t: "tile" }>;
+		const p15 = mob.ports.find((p) => p.sent.includes(j15))!;
+		p15.reply({ t: "tile", id: j15.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: 190 * MB, wasmBytes: 190 * MB, cacheBytes: 0 });
+		assert.equal(restartCount(), 1, "cooldown suppresses immediate back-to-back active recycle");
+	} finally {
+		mob.core.dispose();
+	}
+
+	// 2. Desktop budget (384 MB): active threshold 320 MiB, floor 96 MiB (280 MiB stays calm, 340 MiB recycles,
+	//    and transient pending===0 on sole visible-page holder must NOT recycle it).
+	const desk = runCase(384);
+	try {
+		const restartCount = () => desk.events.filter((e) => e.type === "raster-worker" && e.action === "restart").length;
+		desk.internal.painted = true;
+		// Put sole visible page 0 on lane 0 at 260 MiB and offscreen page 11 on lane 1 at 80 MiB (< 96 MiB floor):
+		// total 340 MiB > 320 MiB, pending hits 0 when page 0 finishes, yet maybeRecycleActive must NOT kill sole visible holder.
+		desk.seedBoth(0, 260, 11, 80);
+		assert.equal(restartCount(), 0, "maybeRecycleActive must not evict sole warm holder of visible page 0 on transient pending===0");
+		// Once lane 1 grows above 96 MiB floor on offscreen page 12 (while lane 0 stays at 260 MiB on page 0 -> 380 MiB > 320 MiB), lane 1 recycles.
+		desk.seedBoth(0, 260, 12, 120);
+		assert.equal(restartCount(), 1, "desktop 380 MiB (> 320 MiB active threshold) recycles bloated offscreen lane");
+	} finally {
+		desk.core.dispose();
+	}
+});

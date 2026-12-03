@@ -18,6 +18,8 @@ export const HEAVY_PAGE_WASM_DELTA = 16 * 1024 * 1024;
 const HEAVY_PAGE_MS = 250;
 /** Penalty for replicating a heavy page onto a cold worker when another worker already holds it. */
 const HEAVY_REPLICATE_MS = 2000;
+/** Minimum WASM heap growth above a worker's post-open baseline before voluntary recycling can reclaim meaningful memory. */
+export const MIN_WASM_RECLAIM_BYTES = 16 * 1024 * 1024;
 
 /** Maximum open pages a worker should keep loaded given its current WASM linear memory size. */
 export function pageCacheLimit(wasmBytes: number): number {
@@ -70,6 +72,8 @@ interface Lane {
 	/** last reported WASM heap + block cache bytes */
 	heap: number;
 	wasmBytes: number;
+	/** WASM linear memory reported right after `opened` (baseline that recycling cannot reduce below) */
+	openWasmBytes: number;
 	cacheBytes: number;
 	/** form edits made before this worker opened the document, replayed once it has */
 	backlog: ToRaster[];
@@ -83,6 +87,8 @@ interface Lane {
 	eager: EagerTileInfo | null;
 	/** detached voluntarily for memory recycling (not a crash restart) */
 	recycling: boolean;
+	/** replacement worker spawned for a voluntary recycle that has not opened yet */
+	restarting: boolean;
 	opened?: OpenedResult;
 }
 
@@ -94,6 +100,7 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	cancelling: false,
 	heap: 0,
 	wasmBytes: 0,
+	openWasmBytes: 0,
 	cacheBytes: 0,
 	backlog: [],
 	retired: false,
@@ -101,6 +108,7 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	lowMemory: from?.lowMemory ?? false,
 	eager: null,
 	recycling: false,
+	restarting: from?.recycling ?? false,
 });
 
 /**
@@ -180,6 +188,8 @@ export class RasterPool {
 	 */
 	affinity = false;
 	onIdle: () => void = () => {};
+	/** called right before `pump()` when a job finishes with non-zero WASM heap so core can recycle a bloated idle lane before re-dispatch */
+	onMemoryCheck: () => void = () => {};
 	onError: (message: string, code: ErrorCode, phase: ErrorPhase, detail?: LoadFailureDetail) => void = (m) => console.error(m);
 	/** a page PDFium cannot render (its jobs fail from now on) or whose text it cannot extract; the document keeps working */
 	onPageFailed: (page: number, failure: PageFailure) => void = () => {};
@@ -402,10 +412,11 @@ export class RasterPool {
 	 * WASM heaps never shrink back to the OS; recycling returns address space/RAM
 	 * without counting against crash restarts. Returns true if a worker was recycled.
 	 */
-	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false, perWorkerFloorBytes = thresholdBytes): boolean {
+	recycleBloated(thresholdBytes: number, visiblePages: Set<number>, allowLast = false, perWorkerFloorBytes = thresholdBytes, allowIdleVisible = false): boolean {
 		if (!this.onRestart) return false;
 		if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
 		if (!allowLast && this.wasmHeapBytes <= thresholdBytes) return false;
+		if (!allowLast && this.lanes.some((l) => !l.retired && (l.recycling || l.restarting))) return false;
 		const readyCount = this.lanes.filter((l) => l.ready && !l.retired).length;
 		if (readyCount === 0 || (!allowLast && readyCount < 2)) return false;
 		const hasActiveWaiters = (lane: Lane) => {
@@ -413,14 +424,38 @@ export class RasterPool {
 			for (const w of this.saveWaiters.values()) if (w.lane === lane) return true;
 			return false;
 		};
+		const eligible = (l: Lane) =>
+			l.ready &&
+			!l.retired &&
+			!l.busy &&
+			!l.eager &&
+			l.wasmBytes > perWorkerFloorBytes &&
+			l.wasmBytes - l.openWasmBytes >= MIN_WASM_RECLAIM_BYTES &&
+			!hasActiveWaiters(l);
+		// Pass 1: prefer the most bloated eligible lane holding no visible pages.
 		let target = -1;
 		let maxWasm = perWorkerFloorBytes;
 		for (let i = 0; i < this.lanes.length; i++) {
 			const l = this.lanes[i]!;
-			if (!l.ready || l.retired || l.busy || l.eager || l.wasmBytes <= maxWasm || hasActiveWaiters(l)) continue;
+			if (!eligible(l) || l.wasmBytes <= maxWasm) continue;
 			if (!allowLast && l.pages.some((p) => visiblePages.has(p))) continue;
 			maxWasm = l.wasmBytes;
 			target = i;
+		}
+		// Pass 2: if all bloated lanes hold visible pages (e.g. a scan whose tiles fanned out across every worker),
+		// allow recycling one when its visible pages are redundantly held by another ready lane, or when truly idle (`allowIdleVisible`).
+		if (target < 0 && !allowLast) {
+			const idle = allowIdleVisible && this.pending === 0;
+			for (let i = 0; i < this.lanes.length; i++) {
+				const l = this.lanes[i]!;
+				if (!eligible(l) || l.wasmBytes <= maxWasm) continue;
+				const redundant =
+					idle ||
+					l.pages.every((p) => !visiblePages.has(p) || this.lanes.some((other, j) => j !== i && other.ready && !other.retired && other.pages.includes(p)));
+				if (!redundant) continue;
+				maxWasm = l.wasmBytes;
+				target = i;
+			}
 		}
 		if (target < 0) return false;
 		const lane = this.lanes[target]!;
@@ -666,6 +701,8 @@ export class RasterPool {
 		const lane = this.lanes[index]!;
 		this.detach(lane);
 		lane.retired = true;
+		lane.recycling = false;
+		lane.restarting = false;
 		this.onRetire(index);
 		this.announce();
 	}
@@ -708,6 +745,7 @@ export class RasterPool {
 		else if (memory && !lane.lowMemory && this.onRestart) this.restart(index, true);
 		else this.giveUp(msg, msg.code);
 		this.pump();
+		if (this.pending === 0) this.onIdle();
 	}
 
 	/**
@@ -801,14 +839,20 @@ export class RasterPool {
 		}
 		if (msg.t === "opened") {
 			lane.ready = true;
+			lane.recycling = false;
+			lane.restarting = false;
 			lane.opened = msg;
 			lane.eager = msg.eager ?? null;
 			if (msg.heap !== undefined) lane.heap = msg.heap;
-			if (msg.wasmBytes !== undefined) lane.wasmBytes = msg.wasmBytes;
+			if (msg.wasmBytes !== undefined) {
+				lane.wasmBytes = msg.wasmBytes;
+				lane.openWasmBytes = msg.wasmBytes;
+			}
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
 			for (const m of lane.backlog.splice(0)) lane.port.postMessage(m);
 			this.announce();
 			this.pump();
+			if (this.pending === 0) this.onIdle();
 			return;
 		}
 		const isHeavyGrowth = (prevWasm: number, wasmBytes: number | undefined, ms: number) => {
@@ -866,6 +910,7 @@ export class RasterPool {
 			this.learn(job, msg.ms);
 			this.tries.delete(`${msg.t === "tile" ? "render" : "text"}:${job.page}`);
 		}
+		if (this.wasmHeapBytes > 0) this.onMemoryCheck();
 		this.pump();
 		// A cancelled tile is forgotten: the next plan requests it again if it is still wanted.
 		if (msg.t !== "cancelled") job?.onDone(msg);

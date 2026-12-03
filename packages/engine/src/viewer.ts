@@ -2008,7 +2008,12 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		/** A fresh worker for lane `i`; returns the port the core's end of that lane switches to. */
 		const restartRaster = (i: number, lowMemory: boolean) => {
 			const channel = new MessageChannel();
-			const { current, booted } = spawn("raster", `lector-raster-${i}`, relay, (ev) => workerLost(`lector-raster-${i}`, ev));
+			const { current, booted } = spawn("raster", `lector-raster-${i}`, relay, (ev) => {
+				try {
+					channel.port1.postMessage({ t: "error", message: ev.message || "raster worker failed to start", code: "wasm", phase: "engine-load" });
+				} catch {}
+				workerLost(`lector-raster-${i}`, ev);
+			});
 			const prev = laneWorkers[i];
 			const idx = prev ? rasterWorkers.indexOf(prev) : -1;
 			if (idx >= 0) rasterWorkers[idx] = current;
