@@ -8,6 +8,7 @@ import {
 	type CoreOptions,
 	defaultOptions,
 	epochNow,
+	resolvePaintTimings,
 	type InputMsg,
 	type LoadTimings,
 	type PointerKind,
@@ -2200,23 +2201,23 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				if (autoFetch && !blob && !autoFetchTimer) autoFetchTimer = setTimeout(() => triggerAutoFetch(), 1500);
 				else if (!autoFetch && !loadTimings) stream?.stop();
 				if (!loadTimings && readyAt) {
-					const paintedAt = e.timing?.paintedAt ?? epochNow();
+					const { readyMs, firstTileMs, firstPaintMs } = resolvePaintTimings(startedAt, readyAt, epochNow(), e.timing);
 					loadTimings = {
 						fetchMs,
 						fetchBytes,
 						wasmWaitMs,
 						workerBootMs,
 						...openTiming,
-						readyMs: readyAt - startedAt,
-						firstTileMs: (e.timing?.firstTileAt ?? paintedAt) - startedAt,
-						firstPaintMs: paintedAt - startedAt,
+						readyMs,
+						firstTileMs,
+						firstPaintMs,
 						tileCacheHits: e.timing?.cacheHits ?? 0,
 						rangeLoading: docSource?.kind === "url",
 						loadMode,
 						fileKB: Math.round(fileBytes / 1024),
 						requestsBeforePaint: net.requests + workerRequests,
 						kbBeforePaint: Math.round((loadMode === "range" ? fetchBytes + workerBytes : loadMode === "race" ? net.bytes + workerBytes : loadMode === "memory" ? 0 : fileBytes) / 1024),
-						ttfbMs: net.firstByteAt ? net.firstByteAt - startedAt : 0,
+						ttfbMs: net.firstByteAt ? Math.max(0, net.firstByteAt - startedAt) : 0,
 						supportProbeMs,
 						blobWrapMs,
 						coreBootMs,

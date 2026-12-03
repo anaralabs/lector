@@ -409,8 +409,28 @@ export type CoreEvent =
 	/** the page shows its edited fields: no bitmap from before the edit is drawn any more */
 	| { type: "form-painted"; page: number };
 
-/** epoch ms (timeOrigin + now), comparable across the main thread and workers */
+/** monotonic ms offset by this thread's timeOrigin; only subtract values taken on the same thread */
 export const epochNow = () => performance.timeOrigin + performance.now();
+
+/**
+ * Computes `readyMs`, `firstTileMs`, and `firstPaintMs` without subtracting timestamps across
+ * different threads' `performance.timeOrigin` clocks (worker `timeOrigin` can drift ±50 ms from
+ * the main thread, producing negative or biased `firstPaintMs` / `firstTileMs`). Only the
+ * intra-worker delta `paintedAt - firstTileAt` is read from `timing`.
+ */
+export function resolvePaintTimings(
+	startedAt: number,
+	readyAt: number,
+	mainPaintedAt: number,
+	timing?: { firstTileAt: number; paintedAt: number },
+): { readyMs: number; firstTileMs: number; firstPaintMs: number } {
+	const readyMs = Number.isFinite(readyAt - startedAt) ? Math.max(0, readyAt - startedAt) : 0;
+	const firstPaintMs = Number.isFinite(mainPaintedAt - startedAt) ? Math.max(0, mainPaintedAt - startedAt) : 0;
+	const rawDelta = timing ? timing.paintedAt - timing.firstTileAt : 0;
+	const tileToPaintMs = Number.isFinite(rawDelta) ? Math.max(0, rawDelta) : 0;
+	const firstTileMs = Math.max(0, firstPaintMs - tileToPaintMs);
+	return { readyMs, firstTileMs, firstPaintMs };
+}
 
 /** Where the time to first paint went. Durations in ms; `readyMs` and later count from `createViewer`. */
 export interface LoadTimings extends Partial<OpenTiming> {
