@@ -430,7 +430,11 @@ export function findCaptions(
 				)
 					break;
 			}
-			const minOverlap = labelOnlyFirstRow
+			const headerAligned =
+				labelOnlyFirstRow &&
+				(Math.abs(next[0] - box[0]) <= Math.max(2, baseLh * 0.25) ||
+					Math.abs(next[0] + next[2] - box[0] - box[2]) <= Math.max(8, baseLh));
+			const minOverlap = headerAligned
 				? 0.5 * Math.min(next[2] - next[0], box[2] - box[0])
 				: 0.5 * (next[2] - next[0]);
 			if (overlapX(next, box) < minOverlap) break;

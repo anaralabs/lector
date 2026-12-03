@@ -618,6 +618,22 @@ test("captions: stops before body paragraph even when superscripts inflate line 
 		`pitch jump must stop body bleed even when gap <= 0.7*lh, got: ${pitchCaps[0]!.text}`,
 	);
 
+	// Lone "Figure 3." wrapped body line followed directly by an indented next paragraph must not absorb the paragraph.
+	const loneLabel = findCaptions([
+		line("Figure 3.", 72, 300, 40, 11.5),
+		line("Next paragraph starts with a normal first-line indent directly below.", 87, 313, 453, 11.5),
+		line("Second line of that body paragraph at full column width.", 72, 326, 468, 11.5),
+	]);
+	assert.equal(loneLabel.length, 1);
+	assert.equal(loneLabel[0]!.text, "Figure 3.");
+	// Centered label-only header above wider centered caption line still joins.
+	const centeredHeader = findCaptions([
+		line("Table 2.", 260, 400, 40, 11.5),
+		line("Centered caption description beneath the label.", 160, 413, 240, 11.5),
+	]);
+	assert.equal(centeredHeader.length, 1);
+	assert.equal(centeredHeader[0]!.text, "Table 2. Centered caption description beneath the label.");
+
 	// Math-inflated Row 1 (20.4pt -> 11.9pt) and larger-font label Row 1 (15pt -> 9pt) must still shrink baseLh and stop before body prose,
 	// and a ragged-right indented body line after a flush-left short caption line must not be treated as centered.
 	const row1Caps = findCaptions([
