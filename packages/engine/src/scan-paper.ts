@@ -623,8 +623,8 @@ export function mayBeStencilMask(b: BitmapView): boolean {
 }
 
 function inset(n: number) {
-	if (n < 16) return Math.min(1, Math.floor((n - 1) / 4));
-	if (n < 48) return Math.min(2, Math.floor((n - 1) / 8));
+	if (n < 24) return Math.min(1, Math.floor((n - 1) / 4));
+	if (n < 48) return 2;
 	return Math.min(
 		Math.floor((n - 1) / 2),
 		Math.max(EDGE_MIN_PX, Math.ceil(n * EDGE_FRACTION)),

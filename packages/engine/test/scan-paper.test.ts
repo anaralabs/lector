@@ -406,6 +406,12 @@ test("ClearType subpixel-antialiased transparent equations classify as ink-mask 
 	});
 	assert.equal(classifyScanImage(clearTypeBgrTight), "ink-mask");
 
+	// 17-23px tall dense gray antialiased equation (~44% visible): keeping 1px inset for n < 24 preserves ink-mask.
+	const dense18pxEq = bitmap(60, 18, 4, (x, y) =>
+		y >= 2 && y <= 15 && x >= 4 && x <= 55 && x % 2 === 0 ? [30, 30, 30, 180] : [0, 0, 0, 0],
+	);
+	assert.equal(classifyScanImage(dense18pxEq), "ink-mask");
+
 	// Two-color transparent wordmark/logo (orange mark on left + cyan/blue text on right):
 	// global mean chroma cancels toward neutral, but local 5px horizontal smoothing stays saturated -> must remain photo.
 	const twoColorLogo = bitmap(64, 16, 4, (x, y) => {
