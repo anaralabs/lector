@@ -1,12 +1,30 @@
-// Scan-paper verdict for one image (ported from @anaralabs/lector's scan-invert policy).
-const WHITE_MIN_FRACTION = 0.6;
+// Dark-mode scan, MRC-layer, ink-mask, and white-paper diagram classification.
+const PAPER_MIN_FRACTION = 0.55;
 const OPAQUE_MIN_FRACTION = 0.99;
 const SATURATED_MAX_FRACTION = 0.15;
+const DIAGRAM_WHITE_MIN_FRACTION = 0.75;
+const DIAGRAM_BORDER_WHITE_MIN_FRACTION = 0.75;
+const DIAGRAM_MONO_WHITE_MIN_FRACTION = 0.78;
+const DIAGRAM_MONO_BORDER_WHITE_MIN_FRACTION = 0.5;
+const DIAGRAM_SATURATED_MAX_FRACTION = 0.12;
+const INK_MASK_ALPHA_MIN = 32;
+const INK_MASK_VISIBLE_MAX_FRACTION = 0.45;
+const INK_MASK_DARK_MIN_FRACTION = 0.55;
+const INK_MASK_SATURATED_MAX_FRACTION = 0.2;
+const VIVID_CHROMA_MIN_DELTA = 48;
 const SAMPLE_PX = 64;
 const INK_MAX = 100;
+const INK_MASK_LUMA_MAX = 140;
 /** margin left out of sampling: rendered images carry antialiased edges and deskew wedges there */
 const EDGE_MIN_PX = 4;
 const EDGE_FRACTION = 0.03;
+
+/** painted area relative to the page above which an image "papers the page" */
+export const SCAN_COVERAGE_MIN = 0.58;
+/** strip/grid-encoded scans: smallest tile, and how densely the tiles fill their union box */
+export const SCAN_TILE_MIN_FRACTION = 0.005;
+export const SCAN_TILE_DENSITY_MIN = 0.85;
+export const SCAN_MAX_TILES = 64;
 
 /** A decoded bitmap: rows of `stride` bytes from `offset`, gray (1) or BGR(x/A) (3, 4) pixels. */
 export interface BitmapView {
@@ -19,32 +37,43 @@ export interface BitmapView {
 	alpha: boolean;
 }
 
+export type ImageToneKind = "paper-inked" | "paper-blank" | "ink-mask" | "diagram" | "photo";
+
 /**
- * Null when the image is not paper (photo, colourful, cut-out), else whether it
- * carries dark ink. Colour and coverage come from a block-averaged ~64px grid;
- * ink from each block's darkest sample, since thin text strokes average out to grey.
+ * Classifies one rendered image for dark-mode tone-mapping in a single ~64px grid pass:
+ * - `diagram`: opaque crisp pure-white digital background + white perimeter + low saturation + dark ink (plots, charts, rasterized text strips).
+ * - `paper-inked`: opaque white/gray/warm-aged paper + low saturation + dark ink (full-page or tiled scans).
+ * - `paper-blank`: opaque paper with no dark ink (e.g. MRC background layer whose ink lives in a masked foreground layer).
+ * - `ink-mask`: sparse transparent bitmap whose visible pixels are predominantly dark low-chroma ink (MRC foreground ink layer or transparent equation bitmap).
+ * - `photo`: photographs, microscopy, heatmaps, covers, colorful/translucent cut-outs — kept untoned in dark mode.
  */
-export function paperVerdict(b: BitmapView): { inked: boolean } | null {
+export function classifyScanImage(b: BitmapView): ImageToneKind {
 	const { data, offset, stride, bpp, alpha } = b;
-	if (b.width <= 0 || b.height <= 0) return null;
+	if (b.width <= 0 || b.height <= 0) return "photo";
 	const ix = inset(b.width);
 	const iy = inset(b.height);
 	const w = b.width - 2 * ix;
 	const h = b.height - 2 * iy;
-	if (w <= 0 || h <= 0) return null;
+	if (w <= 0 || h <= 0) return "photo";
 	const scale = Math.min(1, SAMPLE_PX / Math.max(w, h));
 	const gw = Math.max(1, Math.round(w * scale));
 	const gh = Math.max(1, Math.round(h * scale));
 	// Block sums: r, g, b, alpha, count
 	const acc = new Float64Array(gw * gh * 5);
 	const darkest = new Uint8Array(gw * gh).fill(255);
-	// Reading every pixel of a big rendered image is wasteful: step so each block gets ~16x16 reads.
-	const step = Math.max(1, Math.floor(Math.max(w / gw, h / gh) / 16));
+	// Reading every pixel of a big rendered image is wasteful: step so each block gets ~8x8 reads.
+	const step = Math.max(1, Math.floor(Math.max(w / gw, h / gh) / 8));
+	let pxTotal = 0;
+	let pxVisible = 0;
+	let pxDarkVisible = 0;
+	let pxSatVisible = 0;
+	const lumaThresh = INK_MASK_LUMA_MAX * 256;
 	for (let y = 0; y < h; y += step) {
 		const by = Math.min(gh - 1, Math.floor(y * scale));
 		const row = offset + (iy + y) * stride;
+		const rowBlock = by * gw;
 		for (let x = 0; x < w; x += step) {
-			const block = by * gw + Math.min(gw - 1, Math.floor(x * scale));
+			const block = rowBlock + Math.min(gw - 1, Math.floor(x * scale));
 			const o = row + (ix + x) * bpp;
 			const k = block * 5;
 			const r = bpp === 1 ? data[o]! : data[o + 2]!;
@@ -56,34 +85,352 @@ export function paperVerdict(b: BitmapView): { inked: boolean } | null {
 			acc[k + 2] += bl;
 			acc[k + 3] += al;
 			acc[k + 4]++;
-			const max = Math.max(r, g, bl);
+			const max = r > g ? (r > bl ? r : bl) : g > bl ? g : bl;
+			const min = r < g ? (r < bl ? r : bl) : g < bl ? g : bl;
+			pxTotal++;
 			if (al >= 250 && max < darkest[block]!) darkest[block] = max;
+			if (al >= INK_MASK_ALPHA_MIN) {
+				pxVisible++;
+				if (77 * r + 150 * g + 29 * bl < lumaThresh) pxDarkVisible++;
+				// Require an absolute RGB spread > 48 so dark sepia ink and ClearType fringes are not treated as vivid color.
+				if (max > 60 && max - min > VIVID_CHROMA_MIN_DELTA && (max - min) * 20 > max * 7) pxSatVisible++;
+			}
 		}
 	}
 	const total = gw * gh;
-	let white = 0;
+	let paper = 0;
+	let pureWhite = 0;
+	let borderTotal = 0;
+	let borderPureWhite = 0;
 	let opaque = 0;
 	let saturated = 0;
 	let ink = 0;
-	for (let block = 0; block < total; block++) {
-		const k = block * 5;
-		const n = acc[k + 4]!;
-		if (!n || acc[k + 3]! / n < 250) continue;
-		opaque++;
-		const r = acc[k]! / n;
-		const g = acc[k + 1]! / n;
-		const bl = acc[k + 2]! / n;
-		const max = Math.max(r, g, bl);
-		const min = Math.min(r, g, bl);
-		if (min > 200 && max - min < 32) white++;
-		else if (max > 60 && (max - min) / max > 0.35) saturated++;
-		if (darkest[block]! < INK_MAX) ink++;
+	for (let by = 0; by < gh; by++) {
+		for (let bx = 0; bx < gw; bx++) {
+			const block = by * gw + bx;
+			const k = block * 5;
+			const n = acc[k + 4]!;
+			if (!n || acc[k + 3]! / n < 250) continue;
+			opaque++;
+			const r = acc[k]! / n;
+			const g = acc[k + 1]! / n;
+			const bl = acc[k + 2]! / n;
+			const max = Math.max(r, g, bl);
+			const min = Math.min(r, g, bl);
+			const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+			const chroma = max > 0 ? (max - min) / max : 0;
+			const isPureW = min > 215 && max - min < 22;
+			// Warm aged parchment allows darker lum >= 155; neutral grayscale keeps the near-white bar (min > 200)
+			// so high-key light-grey B&W photos stay untoned while white scans and aged paper still classify as paper.
+			const warm = r - bl >= 15;
+			const isPaper = (warm ? lum >= 155 : min > 200) && r >= g - 10 && g >= bl - 10 && chroma <= 0.32;
+			if (isPaper) paper++;
+			if (isPureW) pureWhite++;
+			if (bx === 0 || by === 0 || bx === gw - 1 || by === gh - 1) {
+				borderTotal++;
+				if (isPureW) borderPureWhite++;
+			}
+			if (!isPureW && max > 60 && chroma > 0.35) saturated++;
+			if (darkest[block]! < INK_MAX) ink++;
+		}
 	}
-	const paper =
-		opaque / total >= OPAQUE_MIN_FRACTION &&
-		white / total >= WHITE_MIN_FRACTION &&
-		saturated / total <= SATURATED_MAX_FRACTION;
-	return paper ? { inked: ink >= 1 } : null;
+	if (opaque / total >= OPAQUE_MIN_FRACTION) {
+		const pwFrac = pureWhite / total;
+		const bwFrac = borderTotal > 0 ? borderPureWhite / borderTotal : 0;
+		const satFrac = saturated / total;
+		if (
+			ink >= 1 &&
+			((pwFrac >= DIAGRAM_WHITE_MIN_FRACTION && bwFrac >= DIAGRAM_BORDER_WHITE_MIN_FRACTION && satFrac <= DIAGRAM_SATURATED_MAX_FRACTION) ||
+				(satFrac === 0 && pwFrac >= DIAGRAM_MONO_WHITE_MIN_FRACTION && bwFrac >= DIAGRAM_MONO_BORDER_WHITE_MIN_FRACTION))
+		) {
+			return "diagram";
+		}
+		if (paper / total >= PAPER_MIN_FRACTION && satFrac <= SATURATED_MAX_FRACTION) {
+			return ink >= 1 ? "paper-inked" : "paper-blank";
+		}
+		return "photo";
+	}
+	if (
+		alpha &&
+		bpp === 4 &&
+		pxTotal > 0 &&
+		pxVisible > 0 &&
+		pxVisible / pxTotal <= INK_MASK_VISIBLE_MAX_FRACTION &&
+		pxDarkVisible / pxVisible >= INK_MASK_DARK_MIN_FRACTION &&
+		pxSatVisible / pxVisible <= INK_MASK_SATURATED_MAX_FRACTION
+	) {
+		return "ink-mask";
+	}
+	return "photo";
+}
+
+/**
+ * Null when the image is not paper (photo, colourful, cut-out), else whether it
+ * carries dark ink. Colour and coverage come from a block-averaged ~64px grid;
+ * ink from each block's darkest sample, since thin text strokes average out to grey.
+ */
+export function paperVerdict(b: BitmapView): { inked: boolean } | null {
+	const kind = classifyScanImage(b);
+	if (kind === "diagram" || kind === "paper-inked") return { inked: true };
+	if (kind === "paper-blank") return { inked: false };
+	return null;
+}
+
+export interface ToneCandidate {
+	box: [number, number, number, number];
+	kind?: ImageToneKind;
+}
+
+const isScanLayerKind = (k: ImageToneKind) => k === "paper-inked" || k === "paper-blank" || k === "diagram" || k === "ink-mask";
+const carriesInkKind = (k: ImageToneKind) => k === "paper-inked" || k === "diagram" || k === "ink-mask";
+
+function boxesOverlap(a: ToneCandidate["box"], b: ToneCandidate["box"]): boolean {
+	return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
+function overlapArea(a: ToneCandidate["box"], b: ToneCandidate["box"]): number {
+	const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+	const h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+	return w > 0 && h > 0 ? w * h : 0;
+}
+
+function boxesAbutOrTouch(a: ToneCandidate["box"], b: ToneCandidate["box"], tol = 4): boolean {
+	return a[0] <= b[2] + tol && b[0] <= a[2] + tol && a[1] <= b[3] + tol && b[1] <= a[3] + tol;
+}
+
+function sameSpanAbuttingStrips(a: ToneCandidate["box"], b: ToneCandidate["box"], tol = 2): boolean {
+	// Horizontally-stacked strips sharing width, or vertically-stacked strips sharing height.
+	const horiz = Math.abs(a[0] - b[0]) <= tol && Math.abs(a[2] - b[2]) <= tol && a[1] <= b[3] + tol && b[1] <= a[3] + tol;
+	if (horiz) return true;
+	return Math.abs(a[1] - b[1]) <= tol && Math.abs(a[3] - b[3]) <= tol && a[0] <= b[2] + tol && b[0] <= a[2] + tol;
+}
+
+/**
+ * Picks image indices that should be tone-mapped in dark mode (excluded from the
+ * untoned photo boxes):
+ * 1. Full-page scans & multi-layer MRC scans (all layers covering >= `SCAN_COVERAGE_MIN`,
+ *    plus any abutting non-overlapping sibling strips such as 62%/38% two-strip scans,
+ *    when every layer is paper or ink-mask and at least one layer — or an overlapping
+ *    cropped `ink-mask` foreground — carries ink).
+ * 2. Strip/grid-encoded scans that densely tile the page.
+ * 3. Inline rasterized text strips, transparent dark-ink equations (`ink-mask`),
+ *    and crisp white-paper plots/diagrams (`diagram`) outside rejected scan groups,
+ *    with abutting same-span strip clusters decided atomically to prevent zebra bands.
+ */
+export function selectToneMappedImages(
+	images: readonly ToneCandidate[],
+	pw: number,
+	ph: number,
+	classify: (index: number) => ImageToneKind,
+): Set<number> {
+	const area = pw * ph;
+	const out = new Set<number>();
+	if (!images.length || area <= 0) return out;
+	const frac = (b: ToneCandidate["box"]) =>
+		(Math.max(0, Math.min(pw, b[2]) - Math.max(0, b[0])) * Math.max(0, Math.min(ph, b[3]) - Math.max(0, b[1]))) / area;
+	const kindOf = (i: number) => {
+		const im = images[i]!;
+		return im.kind !== undefined ? im.kind : classify(i);
+	};
+
+	const bigs: number[] = [];
+	for (let i = 0; i < images.length; i++) {
+		if (frac(images[i]!.box) >= SCAN_COVERAGE_MIN) bigs.push(i);
+	}
+	let group: number[] = [];
+	let groupUnion: ToneCandidate["box"] | null = null;
+	if (bigs.length > 0) {
+		group = [...bigs];
+		const bigSet = new Set(bigs);
+		let x0 = Infinity;
+		let y0 = Infinity;
+		let x1 = -Infinity;
+		let y1 = -Infinity;
+		for (const i of bigs) {
+			const b = images[i]!.box;
+			x0 = Math.min(x0, b[0]);
+			y0 = Math.min(y0, b[1]);
+			x1 = Math.max(x1, b[2]);
+			y1 = Math.max(y1, b[3]);
+		}
+		// Include abutting non-overlapping sibling strips (e.g. a 62%/38% two-strip scan)
+		// without pulling in inset photos or cropped MRC overlays that sit inside a full-page image.
+		const candidates = images
+			.map((_, i) => i)
+			.filter((i) => !bigSet.has(i) && frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
+		let grew = true;
+		while (grew) {
+			grew = false;
+			const curUnion: ToneCandidate["box"] = [x0, y0, x1, y1];
+			for (let idx = candidates.length - 1; idx >= 0; idx--) {
+				const i = candidates[idx]!;
+				const b = images[i]!.box;
+				if (!boxesAbutOrTouch(b, curUnion)) continue;
+				const bArea = Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+				if (group.some((g) => overlapArea(b, images[g]!.box) / bArea > 0.15)) continue;
+				group.push(i);
+				candidates.splice(idx, 1);
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+				grew = true;
+			}
+		}
+		groupUnion = [x0, y0, x1, y1];
+	} else {
+		const tiles = images.map((_, i) => i).filter((i) => frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
+		if (tiles.length >= 2 && tiles.length <= SCAN_MAX_TILES) {
+			let x0 = Infinity;
+			let y0 = Infinity;
+			let x1 = -Infinity;
+			let y1 = -Infinity;
+			let sum = 0;
+			for (const i of tiles) {
+				const b = images[i]!.box;
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+				sum += frac(b);
+			}
+			const union = frac([x0, y0, x1, y1]);
+			if (union >= SCAN_COVERAGE_MIN && sum / union >= SCAN_TILE_DENSITY_MIN) {
+				group = tiles;
+				groupUnion = [x0, y0, x1, y1];
+			}
+		}
+	}
+
+	let rejected: Set<number> | null = null;
+	if (group.length > 0) {
+		let allScan = true;
+		let hasInk = false;
+		if (!groupUnion) {
+			let x0 = Infinity;
+			let y0 = Infinity;
+			let x1 = -Infinity;
+			let y1 = -Infinity;
+			for (const i of group) {
+				const b = images[i]!.box;
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+			}
+			groupUnion = [x0, y0, x1, y1];
+		}
+		const groupSet = new Set(group);
+		for (const i of group) {
+			const k = kindOf(i);
+			if (!isScanLayerKind(k)) {
+				allScan = false;
+				break;
+			}
+			if (carriesInkKind(k)) hasInk = true;
+		}
+		// MRC scans often pair a full-page pure-white background with a cropped or stripped `ink-mask` foreground.
+		if (allScan && !hasInk) {
+			for (let i = 0; i < images.length; i++) {
+				if (groupSet.has(i)) continue;
+				if (images[i]!.kind === "ink-mask" && boxesOverlap(images[i]!.box, groupUnion)) {
+					hasInk = true;
+					break;
+				}
+			}
+		}
+		if (allScan && hasInk) {
+			for (const i of group) out.add(i);
+		} else {
+			rejected = groupSet;
+		}
+	}
+
+	// Non-full-page white-paper diagrams, rasterized OCR text strips, transparent dark-ink bitmaps,
+	// and abutting strip-encoded clusters (> SCAN_MAX_TILES or < SCAN_COVERAGE_MIN).
+	// Abutting same-span strips are decided atomically so banded images never produce light/dark zebra stripes.
+	const rest: number[] = [];
+	for (let i = 0; i < images.length; i++) {
+		if (!out.has(i) && !rejected?.has(i)) rest.push(i);
+	}
+	if (rest.length > 0) {
+		const parent = new Int32Array(rest.length);
+		for (let i = 0; i < rest.length; i++) parent[i] = i;
+		const find = (x: number): number => {
+			while (parent[x]! !== x) {
+				parent[x] = parent[parent[x]!]!;
+				x = parent[x]!;
+			}
+			return x;
+		};
+		const unite = (a: number, b: number) => {
+			const ra = find(a);
+			const rb = find(b);
+			if (ra !== rb) parent[rb] = ra;
+		};
+		// Sweep vertically-sorted and horizontally-sorted orders in O(N log N) to link abutting same-span strips.
+		const linkAxis = (axis: 0 | 1) => {
+			const order = rest.map((_, idx) => idx).sort((a, b) => images[rest[a]!]!.box[axis] - images[rest[b]!]!.box[axis]);
+			for (let i = 0; i < order.length; i++) {
+				const ai = order[i]!;
+				const ab = images[rest[ai]!]!.box;
+				const limit = ab[axis + 2] + 2;
+				for (let j = i + 1; j < order.length; j++) {
+					const bi = order[j]!;
+					const bb = images[rest[bi]!]!.box;
+					if (bb[axis] > limit) break;
+					if (sameSpanAbuttingStrips(ab, bb)) unite(ai, bi);
+				}
+			}
+		};
+		if (rest.length > 1) {
+			linkAxis(1);
+			linkAxis(0);
+		}
+		const clusters = new Map<number, number[]>();
+		for (let i = 0; i < rest.length; i++) {
+			const r = find(i);
+			let list = clusters.get(r);
+			if (!list) {
+				list = [];
+				clusters.set(r, list);
+			}
+			list.push(rest[i]!);
+		}
+		for (const members of clusters.values()) {
+			if (members.length === 1) {
+				const i = members[0]!;
+				const k = images[i]!.kind;
+				if (k === "diagram" || k === "ink-mask") out.add(i);
+				continue;
+			}
+			let allScan = true;
+			let hasInk = false;
+			let hasInlineKind = false;
+			let x0 = Infinity;
+			let y0 = Infinity;
+			let x1 = -Infinity;
+			let y1 = -Infinity;
+			for (const i of members) {
+				const k = images[i]!.kind;
+				if (!k || !isScanLayerKind(k)) {
+					allScan = false;
+					break;
+				}
+				if (carriesInkKind(k)) hasInk = true;
+				if (k === "diagram" || k === "ink-mask") hasInlineKind = true;
+				const b = images[i]!.box;
+				x0 = Math.min(x0, b[0]);
+				y0 = Math.min(y0, b[1]);
+				x1 = Math.max(x1, b[2]);
+				y1 = Math.max(y1, b[3]);
+			}
+			if (allScan && hasInk && (hasInlineKind || frac([x0, y0, x1, y1]) >= SCAN_COVERAGE_MIN)) {
+				for (const i of members) out.add(i);
+			}
+		}
+	}
+	return out;
 }
 
 /**
@@ -124,6 +471,7 @@ export function mayBeStencilMask(b: BitmapView): boolean {
 }
 
 function inset(n: number) {
+	if (n < 24) return Math.min(1, Math.floor((n - 1) / 4));
 	return Math.min(
 		Math.floor((n - 1) / 2),
 		Math.max(EDGE_MIN_PX, Math.ceil(n * EDGE_FRACTION)),

@@ -9,7 +9,7 @@ import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
-import { type BitmapView, mayBeStencilMask, paperVerdict } from "./scan-paper";
+import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
@@ -491,15 +491,10 @@ function concat(m: Matrix, n: Matrix): Matrix {
 }
 
 // Scan detection (ported from @anaralabs/lector's scan-invert policy). A scanned
-// page is one big near-white image; leaving it untoned would keep a bright
-// white page in dark mode. Images that paper the page and look like ink on
-// paper are tone-mapped with the vector content; photos keep their colours.
-/** painted area relative to the page above which one image "papers the page" */
-const SCAN_COVERAGE_MIN = 0.7;
-/** strip/grid-encoded scans: smallest tile, and how densely the tiles fill their union box */
-const SCAN_TILE_MIN_FRACTION = 0.005;
-const SCAN_TILE_DENSITY_MIN = 0.85;
-const SCAN_MAX_TILES = 64;
+// page is one big near-white or aged-paper image (or MRC paper + ink-mask stack);
+// leaving it untoned would keep a bright page in dark mode. Images that paper the
+// page, transparent dark-ink masks, and crisp white-paper diagrams are tone-mapped
+// with vector content; photos keep their colours.
 const FPDFBitmap_Gray = 1;
 const FPDFBitmap_BGR = 2;
 const FPDFBitmap_BGRx = 3;
@@ -507,6 +502,12 @@ const FPDFBitmap_BGRA = 4;
 
 /** Maximum local un-transformed image area (pt²) for GetRenderedBitmap probing (guards oversized page-level image bounds). */
 const RENDERED_PROBE_MAX_AREA = 2_000_000;
+/** Minimum local un-transformed image area (pt²) for GetRenderedBitmap probing at depth 0 (skips tiny TeX/PK stencil glyphs). */
+const RENDERED_PROBE_MIN_AREA = 100;
+/** Minimum local un-transformed image area (pt²) for Form XObject (`depth > 0`) probing (guards 1x1 unit-square PDF image space). */
+const FORM_PROBE_MIN_AREA = 400;
+/** Cap on downsampled rendered-bitmap probes per page so stencil-glyph storms fall straight through to GetImageMetadata. */
+const MAX_RENDERED_PROBES = 96;
 
 function bitmapToView(bmp: number): BitmapView | null {
 	const format = P.FPDFBitmap_GetFormat(bmp);
@@ -528,13 +529,13 @@ function bitmapToView(bmp: number): BitmapView | null {
 	};
 }
 
-/** Paper verdict for one image as painted (masks applied); see `paperVerdict`. */
-function classifyPaper(page: number, obj: number): { inked: boolean } | null {
+/** Tone kind for one image as painted (masks applied); see `classifyScanImage`. */
+function classifyImageObj(page: number, obj: number): ImageToneKind {
 	const bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj) || P.FPDFImageObj_GetBitmap(obj);
-	if (!bmp) return null;
+	if (!bmp) return "photo";
 	try {
 		const view = bitmapToView(bmp);
-		return view ? paperVerdict(view) : null;
+		return view ? classifyScanImage(view) : "photo";
 	} finally {
 		P.FPDFBitmap_Destroy(bmp);
 	}
@@ -544,52 +545,11 @@ interface ImageBox {
 	obj: number;
 	box: [number, number, number, number];
 	/** Precomputed from the already-decoded rendered bitmap when available, avoiding a second decode. */
-	verdict?: { inked: boolean } | null;
+	kind?: ImageToneKind;
 }
 
-/**
- * Indices of `images` that are scan paper: either one image covering most of
- * the page, or tiles (strips, grids) that together paper it densely. Pages
- * only count as scans when some tile carries ink (a pure-white raster is an
- * MRC background layer or a blank page) and no tile is a photo.
- */
 function scanImages(page: number, images: ImageBox[], pw: number, ph: number): Set<number> {
-	const area = pw * ph;
-	const out = new Set<number>();
-	if (!images.length || area <= 0) return out;
-	const frac = (b: ImageBox["box"]) => (Math.max(0, Math.min(pw, b[2]) - Math.max(0, b[0])) * Math.max(0, Math.min(ph, b[3]) - Math.max(0, b[1]))) / area;
-	let group: number[] = [];
-	const big = images.findIndex((im) => frac(im.box) >= SCAN_COVERAGE_MIN);
-	if (big >= 0) group = [big];
-	else {
-		const tiles = images.map((im, i) => i).filter((i) => frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
-		if (tiles.length < 2 || tiles.length > SCAN_MAX_TILES) return out;
-		let x0 = Infinity;
-		let y0 = Infinity;
-		let x1 = -Infinity;
-		let y1 = -Infinity;
-		let sum = 0;
-		for (const i of tiles) {
-			const b = images[i]!.box;
-			x0 = Math.min(x0, b[0]);
-			y0 = Math.min(y0, b[1]);
-			x1 = Math.max(x1, b[2]);
-			y1 = Math.max(y1, b[3]);
-			sum += frac(b);
-		}
-		const union = frac([x0, y0, x1, y1]);
-		if (union < SCAN_COVERAGE_MIN || sum / union < SCAN_TILE_DENSITY_MIN) return out;
-		group = tiles;
-	}
-	let inked = false;
-	for (const i of group) {
-		const im = images[i]!;
-		const verdict = im.verdict !== undefined ? im.verdict : classifyPaper(page, im.obj);
-		if (!verdict) return out;
-		inked ||= verdict.inked;
-	}
-	if (inked) for (const i of group) out.add(i);
-	return out;
+	return selectToneMappedImages(images, pw, ph, (i) => classifyImageObj(page, images[i]!.obj));
 }
 
 /**
@@ -613,10 +573,10 @@ function pageImages(page: number, index: number) {
 function readImages(page: number, index: number, xf: Xf): { images: Float32Array; scans: number } {
 	const found: ImageBox[] = [];
 	const size = sizeOf(index);
-	const pageArea = size.w * size.h;
 	const mem = P.pdfium.wasmExports.malloc(28); // FS_MATRIX / 4 bounds / FPDF_IMAGEOBJ_METADATA
 	const f32 = () => new Float32Array(heap().buffer, mem, 6);
 	let visited = 0;
+	let probed = 0;
 	let walkTrapped = false;
 	const walk = (count: number, get: (i: number) => number, m: Matrix, depth: number) => {
 		for (let i = 0; i < count && found.length < MAX_IMAGES && visited < MAX_IMAGE_WALK_OBJECTS; i++) {
@@ -653,15 +613,18 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				y1 = Math.max(y1, py);
 			}
 			if (x1 - x0 < 1 || y1 - y0 < 1) continue;
-			const cov =
-				pageArea > 0
-					? (Math.max(0, Math.min(size.w, x1) - Math.max(0, x0)) * Math.max(0, Math.min(size.h, y1) - Math.max(0, y0))) / pageArea
-					: 0;
-			let verdict: { inked: boolean } | null | undefined;
+			let kind: ImageToneKind | undefined;
 			let stencil = false;
-			// Probe the downsampled rendered bitmap first for direct page-level non-tiny images whose local matrix
-			// is bounded (GetRenderedBitmap ignores parent Form XObject scale and avoids GetImageMetadata's full-res JPX decode).
-			if (depth === 0 && cov >= SCAN_TILE_MIN_FRACTION && localArea <= RENDERED_PROBE_MAX_AREA) {
+			// Probe the downsampled rendered bitmap once when local image bounds are bounded and within probe budget
+			// (avoids GetImageMetadata's full-res JPX decode while preventing bitmap storms on stencil-glyph pages).
+			// Depth-0 scan-sized tiles bypass the small/form probe cap so icons earlier on the page never force full-res JPX decodes.
+			const pageFrac =
+				(Math.max(0, Math.min(size.w, x1) - Math.max(0, x0)) * Math.max(0, Math.min(size.h, y1) - Math.max(0, y0))) /
+				Math.max(1, size.w * size.h);
+			const isScanTile = depth === 0 && pageFrac >= SCAN_TILE_MIN_FRACTION;
+			const minProbeArea = depth === 0 ? RENDERED_PROBE_MIN_AREA : FORM_PROBE_MIN_AREA;
+			if ((isScanTile || probed < MAX_RENDERED_PROBES) && localArea >= minProbeArea && localArea <= RENDERED_PROBE_MAX_AREA) {
+				if (!isScanTile) probed++;
 				const bmp = P.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
 				let bmpTrapped = false;
 				try {
@@ -674,8 +637,8 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 						// GetImageMetadata may grow WASM linear memory and detach the previous HEAPU8 buffer.
 						if (view) view.data = heap();
 					}
-					if (!stencil && view && cov >= SCAN_COVERAGE_MIN) {
-						verdict = paperVerdict(view);
+					if (!stencil && view) {
+						kind = classifyScanImage(view);
 					}
 				} catch (err) {
 					bmpTrapped = !!trapKind(err);
@@ -688,7 +651,7 @@ function readImages(page: number, index: number, xf: Xf): { images: Float32Array
 				if (meta[4] === 1 && meta[5] === 0) stencil = true;
 			}
 			if (stencil) continue;
-			found.push({ obj, box: [x0, y0, x1, y1], ...(verdict !== undefined && { verdict }) });
+			found.push({ obj, box: [x0, y0, x1, y1], ...(kind !== undefined && { kind }) });
 		}
 	};
 	try {
