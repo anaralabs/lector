@@ -11,6 +11,7 @@ register(
 	)}`,
 );
 const { ViewerCore } = await import("../src/core.ts");
+const { PageText } = await import("../src/text.ts");
 
 class FakePort {
 	sent: ToRaster[] = [];
@@ -1015,5 +1016,209 @@ test("exact search stops locally before loading nextPage and remote search paces
 		} finally {
 			core.dispose();
 		}
+	}
+});
+
+test("PageText builds lines lazily on first geometry access and sheds them in trimDerived()", () => {
+	const s = "Hello world\nSecond line\nThird line";
+	const codes = Uint32Array.from([...s].map((c) => c.codePointAt(0)!));
+	const boxes = new Float32Array(codes.length * 4);
+	let row = 0;
+	let col = 0;
+	for (let i = 0; i < codes.length; i++) {
+		if (codes[i] === 0x0a) {
+			row++;
+			col = 0;
+			continue;
+		}
+		boxes[i * 4] = 10 + col * 6;
+		boxes[i * 4 + 1] = 20 + row * 16;
+		boxes[i * 4 + 2] = 15 + col * 6;
+		boxes[i * 4 + 3] = 32 + row * 16;
+		col++;
+	}
+	const pt = new PageText(codes, boxes, 792);
+	const rawBytes = codes.byteLength + boxes.byteLength;
+	// Before accessing geometry (`lines`, `rects`, `isOverText`), `lines` must not be built yet.
+	assert.equal(pt.byteSize(), rawBytes, "constructor must not eagerly build PageText.lines");
+	assert.equal(pt.text(0, 5), "Hello");
+	assert.equal(pt.byteSize(), rawBytes, "text() must not trigger PageText.lines construction");
+	const lines = pt.lines;
+	assert.equal(lines.length, 3);
+	assert.equal(pt.byteSize(), rawBytes + 3 * 64, "accessing .lines populates linesCache and accounts for its bytes");
+	pt.trimDerived();
+	assert.equal(pt.byteSize(), rawBytes, "trimDerived() drops linesCache to shed offscreen memory");
+	assert.equal(pt.lines.length, 3, "lines rebuilds identically on subsequent access");
+});
+
+test("offscreen search skips links/widgets (meta: false), visible visit loads meta: true, and warm search pipelines evicted matches", async () => {
+	const canvas = fake2dCanvas();
+	const ports = [new FakePort(), new FakePort(), new FakePort(), new FakePort()];
+	const responses = new Map<number, (v: unknown) => void>();
+	const core = new ViewerCore(
+		canvas as unknown as HTMLCanvasElement,
+		ports as unknown as MessagePort[],
+		(ev) => {
+			if (ev.type === "response") {
+				responses.get(ev.id)?.(ev.result);
+				responses.delete(ev.id);
+			}
+		},
+		() => {},
+		{ compositor: "canvas2d" },
+	);
+	const pageCount = 12;
+	for (const p of ports) {
+		p.reply({
+			t: "opened",
+			pageCount,
+			sizes: Array.from({ length: pageCount }, (_, i) => [i, 612, 792] as [number, number, number]),
+			info: { pageCount, encrypted: false, hasForm: false },
+		});
+	}
+	const askMulti = (id: number, request: Parameters<ViewerCore["command"]>[0] extends never ? never : Extract<Parameters<ViewerCore["command"]>[0], { type: "request" }>["request"]) =>
+		new Promise((resolve) => {
+			responses.set(id, resolve);
+			core.command({ type: "request", id, request });
+		});
+	const seenTextReqs: { page: number; meta?: boolean; ephemeral?: boolean }[] = [];
+	const drain = async <T>(p: Promise<T>): Promise<T> => {
+		let done = false;
+		void p.finally(() => {
+			done = true;
+		});
+		while (!done) {
+			for (const port of ports) {
+				while (port.sent.length) {
+					const m = port.sent.shift()!;
+					if (m.t === "text") {
+						seenTextReqs.push({ page: m.page, meta: m.meta, ephemeral: m.ephemeral });
+						const s = m.page % 2 === 0 ? `needle on page ${m.page} needlx` : `other page ${m.page}`;
+						const codes = Uint32Array.from([...s].map((c) => c.codePointAt(0)!));
+						const boxes = new Float32Array(codes.length * 4);
+						for (let i = 0; i < codes.length; i++) {
+							boxes[i * 4] = i * 6;
+							boxes[i * 4 + 1] = 10;
+							boxes[i * 4 + 2] = i * 6 + 5;
+							boxes[i * 4 + 3] = 20;
+						}
+						const wantMeta = m.meta !== false;
+						port.reply({
+							t: "text",
+							id: m.id,
+							page: m.page,
+							codes,
+							boxes,
+							links: wantMeta ? [{ rect: [0, 0, 10, 10], url: `https://example.com/${m.page}` }] : [],
+							images: new Float32Array(0),
+							scans: 0,
+							size: { w: 612, h: 792 },
+							widgets: [],
+							...(wantMeta ? {} : { meta: false }),
+							ms: 1,
+							heap: 0,
+						});
+					}
+				}
+			}
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		return p;
+	};
+	try {
+		// 1. Cold offscreen search sends meta: false on every page and leaves `links` empty.
+		await drain(askMulti(1, { type: "search-results", query: "unmatched", limit: 10, threshold: 1 }));
+		assert.equal(seenTextReqs.length, pageCount);
+		assert.ok(seenTextReqs.every((r) => r.meta === false && r.ephemeral === true), "offscreen search must pass meta: false and ephemeral: true");
+		const internal = core as unknown as {
+			texts: Map<number, unknown>;
+			links: Map<number, unknown[]>;
+			metaLoaded: Set<number>;
+			requestText(page: number, priority: number): void;
+		};
+		assert.equal(internal.links.size, 0, "offscreen search must not populate core.links");
+		assert.equal(internal.metaLoaded.size, 0, "offscreen search must not mark metaLoaded");
+
+		// 2. Visiting a previously searched page (priority < 100) loads links via meta !== false.
+		seenTextReqs.length = 0;
+		internal.requestText(0, 5);
+		let replied0 = false;
+		for (const port of ports) {
+			for (let idx = port.sent.length - 1; idx >= 0; idx--) {
+				const m = port.sent[idx]!;
+				if (m.t === "text" && m.page === 0) {
+					port.sent.splice(idx, 1);
+					assert.notEqual(m.meta, false, "visible visit must request meta !== false even when PageText is already cached");
+					const s = "needle on page 0 needlx";
+					const codes = Uint32Array.from([...s].map((c) => c.codePointAt(0)!));
+					const boxes = new Float32Array(codes.length * 4);
+					for (let i = 0; i < codes.length; i++) {
+						boxes[i * 4] = i * 6;
+						boxes[i * 4 + 1] = 10;
+						boxes[i * 4 + 2] = i * 6 + 5;
+						boxes[i * 4 + 3] = 20;
+					}
+					port.reply({
+						t: "text",
+						id: m.id,
+						page: 0,
+						codes,
+						boxes,
+						links: [{ rect: [0, 0, 10, 10], url: "https://example.com/0" }],
+						images: new Float32Array(0),
+						scans: 0,
+						size: { w: 612, h: 792 },
+						widgets: [],
+						ms: 1,
+						heap: 0,
+					});
+					replied0 = true;
+				}
+			}
+		}
+		assert.equal(replied0, true, "visible visit dispatched a meta !== false text request for page 0");
+		assert.equal(internal.links.get(0)?.length, 1, "visible visit populates core.links for page 0");
+		assert.equal(internal.metaLoaded.has(0), true, "visible visit marks page 0 in metaLoaded");
+
+		// 3. Warm search over evicted pages pipelines upcoming matching pages in parallel across workers.
+		internal.texts.clear();
+		seenTextReqs.length = 0;
+		const warmP = askMulti(2, { type: "search-results", query: "needle", limit: 10, threshold: 1 });
+		await new Promise((r) => setTimeout(r, 0));
+		const dispatchedInFirstWave = ports.reduce((s, p) => s + p.sent.filter((m) => m.t === "text").length, 0);
+		assert.ok(dispatchedInFirstWave >= 2, `warm search must pipeline evicted matching pages across workers, got ${dispatchedInFirstWave}`);
+		const warmRes = (await drain(warmP)) as { exactMatches: unknown[] };
+		assert.equal(warmRes.exactMatches.length, 6);
+		// Non-matching odd pages must NOT have been re-extracted during warm search.
+		assert.ok(seenTextReqs.every((r) => r.page % 2 === 0), `warm search must only reload matching pages, got ${JSON.stringify(seenTextReqs.map((r) => r.page))}`);
+
+		// 4. A permanently failed visible meta:true reload must mark metaLoaded (no retry loop) and preserve already-extracted PageText.
+		const cachedPage2 = internal.texts.get(2);
+		assert.ok(cachedPage2, "page 2 PageText is cached from warm search");
+		assert.equal(internal.metaLoaded.has(2), false);
+		internal.requestText(2, 5);
+		let failedAttempts = 0;
+		for (let round = 0; round < 4; round++) {
+			let dispatched = false;
+			for (const port of ports) {
+				for (let idx = port.sent.length - 1; idx >= 0; idx--) {
+					const m = port.sent[idx]!;
+					if (m.t === "text" && m.page === 2) {
+						port.sent.splice(idx, 1);
+						dispatched = true;
+						failedAttempts++;
+						port.reply({ t: "error", id: m.id, page: 2, phase: "text", code: "wasm-trap", message: "meta failed", recovered: true });
+					}
+				}
+			}
+			if (!dispatched) break;
+		}
+		assert.ok(failedAttempts >= 1, "visible visit dispatched meta:true reload for page 2");
+		assert.equal(internal.metaLoaded.has(2), true, "failed visible meta reload marks metaLoaded to stop per-frame retry loops");
+		assert.equal(internal.texts.get(2), cachedPage2, "failed visible meta reload preserves existing PageText");
+		internal.requestText(2, 5);
+		assert.equal(ports.reduce((s, p) => s + p.sent.length, 0), 0, "subsequent visible frame must not re-request failed page 2");
+	} finally {
+		core.dispose();
 	}
 });

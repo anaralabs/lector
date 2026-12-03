@@ -16,7 +16,7 @@ import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
 import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
-import { boundedDistance, extendMatchPage, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
+import { boundedDistance, extendMatchPage, foldCodes, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
 import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
 
 export type Color = [number, number, number, number];
@@ -647,6 +647,8 @@ export class ViewerCore {
 	private imagesPending = new Set<number>();
 	private links = new Map<number, Link[]>();
 	private widgets = new Map<number, FormWidget[]>();
+	/** pages whose link annotations and AcroForm widgets have been extracted (offscreen search skips them with `meta: false`) */
+	private metaLoaded = new Set<number>();
 	/** edited regions: tiles over them are keyed by edit version, so they re-render */
 	private dirt = new FormDirt();
 	/** values form edits set, by field name (applied to widgets read later) */
@@ -893,6 +895,7 @@ export class ViewerCore {
 		this.images.clear();
 		this.imagesLoaded.clear();
 		this.imagesPending.clear();
+		this.metaLoaded.clear();
 		this.highlightsByPage.clear();
 		this.textWaiters.clear();
 		this.annotations.clear();
@@ -2281,7 +2284,7 @@ export class ViewerCore {
 			}
 			const pt = this.texts.get(p);
 			if (pt) {
-				const s = pt.haystack(fold).text;
+				const s = foldCodes(pt.codes, fold);
 				this.cacheSearchText(foldKey, p, s);
 				return s;
 			}
@@ -2295,6 +2298,36 @@ export class ViewerCore {
 			for (let k = fromIndex; k < Math.min(pages.length, fromIndex + ahead); k++) {
 				if (cachedFolded(pages[k]!) === null) this.requestText(pages[k]!, 500 + k);
 			}
+		};
+		// When a warm search reloads an evicted matching page from PDFium, pipeline up to `ahead` upcoming
+		// cached-string matching pages across idle workers instead of awaiting each evicted page serially.
+		let warmScanCursor = 0;
+		const preScanned = new Map<number, { text: string; matches: { exact: RawMatch[]; fuzzy: RawMatch[] } }>();
+		const prefetchWarmMatches = (fromIndex: number) => {
+			if (this.pool.affinity && this.fetchingWhole) return;
+			const ahead = this.pool.affinity ? Math.max(1, Math.min(4, this.pool.workers)) : AHEAD;
+			let queued = 0;
+			const start = Math.max(fromIndex, warmScanCursor);
+			const end = Math.min(pages.length, start + 64);
+			let k = start;
+			for (; k < end && queued < ahead; k++) {
+				const p = pages[k]!;
+				if (this.texts.has(p) || this.textPending.has(p)) continue;
+				const s = this.searchFoldKey === foldKey ? this.searchTexts.get(p) : undefined;
+				if (s === undefined) break;
+				if (!s) continue;
+				let mayMatch = s.indexOf(q) !== -1;
+				if (!mayMatch && distance && maxDistance > 0) {
+					const matches = matchPage(s, s.length, q, maxDistance, distance);
+					preScanned.set(p, { text: s, matches });
+					mayMatch = matches.fuzzy.length > 0;
+				}
+				if (mayMatch) {
+					this.requestText(p, 500 + k);
+					queued++;
+				}
+			}
+			warmScanCursor = k;
 		};
 		let lastProgress = performance.now();
 		let sentTotal = 0;
@@ -2314,7 +2347,7 @@ export class ViewerCore {
 				if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i);
 				pageModel = await this.loadText(page);
 				if (this.cancelled.has(id)) throw new Error("cancelled");
-				pageStr = pageModel.haystack(fold).text;
+				pageStr = foldCodes(pageModel.codes, fold);
 				this.cacheSearchText(foldKey, page, pageStr);
 			}
 			const pageLen = pageStr.length;
@@ -2327,6 +2360,7 @@ export class ViewerCore {
 			let nextHay: { text: string; map: Int32Array } | null = null;
 			const ensurePage = async () => {
 				if (!pageModel) {
+					if (distance || exactCount < limit) prefetchWarmMatches(i + 1);
 					pageModel = await this.loadText(page);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
 				}
@@ -2377,13 +2411,15 @@ export class ViewerCore {
 					parts,
 				};
 			};
-			let local: { exact: RawMatch[]; fuzzy: RawMatch[] } | null = null;
+			const cachedScan = preScanned.get(page);
+			if (cachedScan) preScanned.delete(page);
+			let local: { exact: RawMatch[]; fuzzy: RawMatch[] } | null = cachedScan && cachedScan.text === pageStr ? cachedScan.matches : null;
 			if (nextPage >= 0 && q.length > 1) {
 				let nextStr = cachedFolded(nextPage);
 				// Exact-only: check whether page-local hits already exceed `limit` before fetching an unloaded `nextPage`.
 				// Any cross-page match starts after all page-local hits, so it cannot affect `exact` or `hasMoreResults`.
 				if (!distance && nextStr === null && pageLen > 0) {
-					local = matchPage(pageStr, pageLen, q, 0, null);
+					local ??= matchPage(pageStr, pageLen, q, 0, null);
 					if (exactCount + local.exact.length > limit) {
 						const pExact: SearchHit[] = [];
 						let pExactCount = 0;
@@ -2431,12 +2467,17 @@ export class ViewerCore {
 							pExactCount++;
 							if (exact.length + pExact.length < limit) pExact.push(hit);
 						}
+						const previewFuzzyCap = limit - Math.min(exactCount + pExactCount, Math.ceil(limit / 2));
 						for (const m of local.fuzzy) {
-							if (pFuzzy.length < limit || m.score > (pFuzzy[limit - 1]?.score ?? Infinity) || exactCount + pExactCount + fuzzyCount + pFuzzyCount <= limit) {
+							if (
+								pFuzzy.length < previewFuzzyCap ||
+								(previewFuzzyCap > 0 && m.score > (pFuzzy[previewFuzzyCap - 1]?.score ?? Infinity)) ||
+								exactCount + pExactCount + fuzzyCount + pFuzzyCount <= limit
+							) {
 								const hit = await toHit(m, false);
 								if (!hit) continue;
 								pFuzzyCount++;
-								if (limit > 0) insertRanked(pFuzzy, hit, limit);
+								if (previewFuzzyCap > 0) insertRanked(pFuzzy, hit, previewFuzzyCap);
 							} else {
 								pFuzzyCount++;
 							}
@@ -2470,8 +2511,7 @@ export class ViewerCore {
 					if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i + 1);
 					nextModel = await this.loadText(nextPage);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
-					nextHay = nextModel.haystack(fold);
-					nextStr = nextHay.text;
+					nextStr = foldCodes(nextModel.codes, fold);
 					this.cacheSearchText(foldKey, nextPage, nextStr);
 				}
 				sep = pageStr.endsWith(" ") || !pageStr ? 0 : 1;
@@ -2495,8 +2535,13 @@ export class ViewerCore {
 				exactCount++;
 				if (exact.length < limit) exact.push(hit);
 			}
+			const fuzzyCap = limit - Math.min(exactCount, Math.ceil(limit / 2));
 			for (const m of found.fuzzy) {
-				if (fuzzyHits.length < limit || m.score > (fuzzyHits[limit - 1]?.score ?? Infinity) || exactCount + fuzzyCount <= limit) {
+				if (
+					fuzzyHits.length < fuzzyCap ||
+					(fuzzyCap > 0 && m.score > (fuzzyHits[fuzzyCap - 1]?.score ?? Infinity)) ||
+					exactCount + fuzzyCount <= limit
+				) {
 					const hit = await toHit(m, true);
 					if (!hit) continue;
 					fuzzyCount++;
@@ -2931,6 +2976,8 @@ export class ViewerCore {
 			if (total <= budget * 0.8) return;
 			if (pinned(p)) continue;
 			this.texts.delete(p);
+			this.links.delete(p);
+			this.metaLoaded.delete(p);
 			total -= t.byteSize();
 		}
 	}
@@ -2957,33 +3004,47 @@ export class ViewerCore {
 	}
 
 	private requestText(page: number, priority: number) {
+		// Only visible/near pages (priority < 100) need link annotations, form widgets, dark-mode photo boxes,
+		// or worker page LRU residency; offscreen search (priority >= 100) skips them to avoid link/form work and leaks.
+		const wantMeta = priority < 100 && !this.metaLoaded.has(page);
 		if (this.texts.has(page)) {
 			// Refresh LRU order on active use.
 			const hit = this.texts.get(page)!;
 			this.texts.delete(page);
 			this.texts.set(page, hit);
-			return;
+			if (!wantMeta) return;
 		}
-		// Only visible/near pages (priority < 100) need dark-mode photo boxes or stay cached in worker page LRU;
-		// document-wide search (priority >= 500) must never decode offscreen scan bitmaps or bloat worker WASM heaps.
 		const wantImages = this.opts.dark && priority < 100 && !this.imagesLoaded.has(page);
 		const ephemeral = priority >= 100;
 		const queued = this.textPending.get(page);
 		if (queued !== undefined && queued <= priority) return;
 		this.textPending.set(page, priority);
+		const req = {
+			t: "text" as const,
+			page,
+			images: wantImages,
+			...(wantMeta ? {} : { meta: false }),
+			...(ephemeral && { ephemeral: true }),
+		};
 		if (queued !== undefined) {
 			// already requested: only raise its priority (a press is waiting on it)
-			this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, () => {});
+			this.pool.request(`text:${page}`, priority, req, () => {});
 			this.pool.pump();
 			return;
 		}
-		this.pool.request(`text:${page}`, priority, { t: "text", page, images: wantImages, ...(ephemeral && { ephemeral: true }) }, (res) => {
+		this.pool.request(`text:${page}`, priority, req, (res) => {
 			this.textPending.delete(page);
 			if (res.t !== "text") {
 				// Extraction failed: the page has no text, and waiters (search) move on.
 				if (res.t === "error") {
-					this.dropSearchText(page);
-					this.storeText(page, new PageText(new Uint32Array(0), new Float32Array(0)));
+					// Mark metaLoaded so visible frames do not loop re-requesting a permanently failed page,
+					// and preserve already-extracted PageText if only the visible meta:true reload failed.
+					this.metaLoaded.add(page);
+					this.links.delete(page);
+					if (!this.texts.has(page)) {
+						this.dropSearchText(page);
+						this.storeText(page, new PageText(new Uint32Array(0), new Float32Array(0)));
+					}
 					for (const fn of this.textWaiters.get(page) ?? []) fn();
 					this.textWaiters.delete(page);
 					this.textArrived(page);
@@ -2993,8 +3054,15 @@ export class ViewerCore {
 			const r = res as TextResult;
 			if (this.estimated[page]) this.applySizes([[page, r.size.w, r.size.h]]);
 			this.storeText(page, new PageText(r.codes, r.boxes, r.size.h));
-			this.links.set(page, r.links);
-			if (r.widgets?.length) this.widgetsArrived(page, r.widgets);
+			if (r.meta !== false) {
+				this.metaLoaded.add(page);
+				if (r.links.length) this.links.set(page, r.links);
+				else this.links.delete(page);
+				if (r.widgets?.length) this.widgetsArrived(page, r.widgets);
+			} else if (!this.metaLoaded.has(page) && this.canAim() && this.pagesIn(this.viewRect()).includes(page)) {
+				// Page became visible while an offscreen `meta: false` search job was in flight: re-plan to load links/widgets.
+				this.requestFrame();
+			}
 			if (wantImages || r.images.length) {
 				this.imagesLoaded.add(page);
 				if (r.images.length) {

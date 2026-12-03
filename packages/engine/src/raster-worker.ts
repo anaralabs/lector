@@ -408,7 +408,8 @@ function extractText(msg: Extract<ToRaster, { t: "text" }>) {
 		const prev = op;
 		op = "FPDF_LoadPage";
 		const page = P.FPDF_LoadPage(doc, msg.page);
-		if (form) P.FORM_OnAfterLoadPage(page, form);
+		const wantMeta = msg.meta !== false;
+		if (form && wantMeta) P.FORM_OnAfterLoadPage(page, form);
 		op = prev;
 		let trapped = false;
 		try {
@@ -418,7 +419,7 @@ function extractText(msg: Extract<ToRaster, { t: "text" }>) {
 			throw err;
 		} finally {
 			if (!trapped) {
-				if (form) P.FORM_OnBeforeClosePage(page, form);
+				if (form && wantMeta) P.FORM_OnBeforeClosePage(page, form);
 				P.FPDF_ClosePage(page);
 				trimPages();
 			}
@@ -433,7 +434,8 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	op = "FPDFText_LoadPage";
 	const xf = transformFor(msg.page, page);
 	const { codes, boxes } = readCharBoxes(P, heap, page, xf, sizeOf(msg.page));
-	const links = readLinks(page, msg.page, xf);
+	const wantMeta = msg.meta !== false;
+	const links = wantMeta ? readLinks(page, msg.page, xf) : [];
 	// Only decode/classify page images when dark mode needs photo boxes; callers in light mode or offscreen search
 	// pass `images: false` to avoid decoding scanned page bitmaps into the WASM heap.
 	let images: Float32Array;
@@ -446,10 +448,24 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	} else {
 		images = new Float32Array(0);
 	}
-	const ctx = formContext();
+	const ctx = wantMeta ? formContext() : null;
 	const widgets = ctx ? readWidgets(ctx, msg.page, page) : [];
 	send(
-		{ t: "text", id: msg.id, page: msg.page, codes, boxes, links, images, scans, size: sizeOf(msg.page), widgets, ms: performance.now() - t0, ...heapStats() },
+		{
+			t: "text",
+			id: msg.id,
+			page: msg.page,
+			codes,
+			boxes,
+			links,
+			images,
+			scans,
+			size: sizeOf(msg.page),
+			widgets,
+			...(wantMeta ? {} : { meta: false }),
+			ms: performance.now() - t0,
+			...heapStats(),
+		},
 		[codes.buffer, boxes.buffer, images.buffer],
 	);
 }

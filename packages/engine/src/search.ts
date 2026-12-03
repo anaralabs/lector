@@ -74,7 +74,7 @@ function hyphenBreakNext(codes: Uint32Array, i: number): number {
 }
 
 /** Fold one character (a code point as a string) for matching; "" drops it. */
-function foldChar(ch: string, matchDiacritics: boolean, prevBase: string): string {
+function foldChar(ch: string, matchDiacritics: boolean, prevFoldable: boolean): string {
 	const code = ch.codePointAt(0)!;
 	if (code === 0x02 || code === 0xad || isZeroWidth(code)) return ""; // PDFium line-end hyphen, soft hyphen, ZWSP/BOM
 	if (code >= 0xff01 && code <= 0xff5e) ch = String.fromCharCode(code - 0xfee0);
@@ -83,38 +83,52 @@ function foldChar(ch: string, matchDiacritics: boolean, prevBase: string): strin
 	if (q) return q;
 	if (!matchDiacritics) {
 		// A decomposed accent after a Latin/Greek/Cyrillic letter is dropped.
-		if (MARK.test(ch)) return FOLDABLE.test(prevBase) ? "" : ch;
+		if (MARK.test(ch)) return prevFoldable ? "" : ch;
 		const d = ch.normalize("NFD");
 		if (d.length > 1 && FOLDABLE.test(d[0]!)) ch = d.replace(/\p{M}+/gu, "");
 	}
 	return ch.toLowerCase();
 }
 
-/**
- * Folded text of a page's chars with a char map. `codes` are PDFium code
- * points (generated spaces and \r\n line breaks included).
- */
-export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): Haystack {
+function foldCore(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation">, buildMap: boolean): Haystack {
 	const matchDiacritics = options.matchDiacritics !== false;
 	const ignoreHyphenation = !!options.ignoreHyphenation;
 	const n = codes.length;
-	const outCodes: number[] = [];
-	const map: number[] = [];
+	let cap = n > 0 ? n : 0;
+	let outCodes = new Uint16Array(cap);
+	let map = buildMap ? new Int32Array(cap) : null;
+	let outLen = 0;
+	const ensure = (extra: number) => {
+		const need = outLen + extra;
+		if (need <= cap) return;
+		const nextCap = Math.max(need, cap ? cap * 2 : 16);
+		const nextOut = new Uint16Array(nextCap);
+		nextOut.set(outCodes.subarray(0, outLen));
+		outCodes = nextOut;
+		if (map) {
+			const nextMap = new Int32Array(nextCap);
+			nextMap.set(map.subarray(0, outLen));
+			map = nextMap;
+		}
+		cap = nextCap;
+	};
 	let space = false;
-	let prevBase = "";
+	let prevFoldable = false;
 	for (let i = 0; i < n; i++) {
 		const c = codes[i]!;
 		// Fast ASCII + Fullwidth ASCII (U+FF01..U+FF5E) path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase().
 		const ac = c >= 0xff01 && c <= 0xff5e ? c - 0xfee0 : c;
 		if (ac < 0x80) {
 			if (ac === 0x02) {
-				prevBase = "\x02";
+				prevFoldable = false;
 				continue; // PDFium line-end hyphen marker
 			}
 			if (ac === 0 || ac === 0x20 || ac === 0x0a || ac === 0x0d || ac === 0x09 || ac === 0x0c || ac === 0x0b) {
-				if (!space && outCodes.length > 0) {
-					outCodes.push(0x20);
-					map.push(i);
+				if (!space && outLen > 0) {
+					ensure(1);
+					outCodes[outLen] = 0x20;
+					if (map) map[outLen] = i;
+					outLen++;
 				}
 				space = true;
 				continue;
@@ -127,22 +141,26 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 				}
 			}
 			const mapped = ac === 0x60 ? 0x27 : ac >= 0x41 && ac <= 0x5a ? ac + 32 : ac;
-			prevBase = String.fromCharCode(ac);
+			prevFoldable = (ac >= 0x41 && ac <= 0x5a) || (ac >= 0x61 && ac <= 0x7a);
 			space = false;
-			outCodes.push(mapped);
-			map.push(i);
+			ensure(1);
+			outCodes[outLen] = mapped;
+			if (map) map[outLen] = i;
+			outLen++;
 			continue;
 		}
 		// Strip zero-width invisible format markers (ZWSP, BOM/ZWNBSP) before SPACE.test so U+FEFF never inserts a space mid-token.
 		if (isZeroWidth(c)) {
-			prevBase = String.fromCharCode(c);
+			prevFoldable = false;
 			continue;
 		}
 		const ch = String.fromCodePoint(c);
 		if (SPACE.test(ch)) {
-			if (!space && outCodes.length > 0) {
-				outCodes.push(0x20);
-				map.push(i);
+			if (!space && outLen > 0) {
+				ensure(1);
+				outCodes[outLen] = 0x20;
+				if (map) map[outLen] = i;
+				outLen++;
 			}
 			space = true;
 			continue;
@@ -154,27 +172,42 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 				continue;
 			}
 		}
-		const folded = foldChar(ch, matchDiacritics, prevBase);
-		if (!MARK.test(ch)) prevBase = ch;
+		const folded = foldChar(ch, matchDiacritics, prevFoldable);
+		if (!matchDiacritics && !MARK.test(ch)) prevFoldable = FOLDABLE.test(ch);
 		if (!folded) continue;
 		space = false;
+		ensure(folded.length);
 		for (let k = 0; k < folded.length; k++) {
-			outCodes.push(folded.charCodeAt(k));
-			map.push(i);
+			outCodes[outLen] = folded.charCodeAt(k);
+			if (map) map[outLen] = i;
+			outLen++;
 		}
 	}
 	// Chunked String.fromCharCode avoids call-stack limits on very dense pages.
 	let text = "";
-	for (let i = 0; i < outCodes.length; i += 8192) {
-		text += String.fromCharCode(...outCodes.slice(i, i + 8192));
+	for (let i = 0; i < outLen; i += 8192) {
+		text += String.fromCharCode.apply(null, outCodes.subarray(i, Math.min(outLen, i + 8192)) as unknown as number[]);
 	}
-	return { text, map: Int32Array.from(map) };
+	return { text, map: map ? (outLen === map.length ? map : map.slice(0, outLen)) : new Int32Array(0) };
+}
+
+/**
+ * Folded text of a page's chars with a char map. `codes` are PDFium code
+ * points (generated spaces and \r\n line breaks included).
+ */
+export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): Haystack {
+	return foldCore(codes, options, true);
+}
+
+/** Folded text only (skips allocating the UTF-16 -> char index map for non-matching search pre-scans). */
+export function foldCodes(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): string {
+	return foldCore(codes, options, false).text;
 }
 
 /** The query folded like page text. */
 export function foldQuery(query: string, options: Pick<SearchOptions, "matchDiacritics"> = {}) {
 	const codes = Uint32Array.from(Array.from(query.trim(), (c) => c.codePointAt(0)!));
-	return buildHaystack(codes, { matchDiacritics: options.matchDiacritics }).text.trim();
+	return foldCodes(codes, { matchDiacritics: options.matchDiacritics }).trim();
 }
 
 /** Edit distance of `query` against text at `offset` (same length), giving up past `max`. Two reused rows, band only. */
