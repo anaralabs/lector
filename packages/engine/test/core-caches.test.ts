@@ -1452,9 +1452,10 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 		const dispatchOff = (page: number, wasmMB: number) => {
 			internal.pool.request(`off-${page}`, 1, { t: "tile", page, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
 			internal.pool.pump();
-			const j = ports.flatMap((p) => p.sent).find((m) => m.t === "tile" && m.page === page)! as Extract<ToRaster, { t: "tile" }>;
-			const port = ports.find((p) => p.sent.includes(j))!;
-			port.reply({ t: "tile", id: j.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: wasmMB * MB, wasmBytes: wasmMB * MB, cacheBytes: 0 });
+			const all = ports.flatMap((p) => p.sent.map((m) => ({ p, m }))).filter(({ m }) => m.t === "tile" && m.page === page);
+			const last = all[all.length - 1]!;
+			const j = last.m as Extract<ToRaster, { t: "tile" }>;
+			last.p.reply({ t: "tile", id: j.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 20, heap: wasmMB * MB, wasmBytes: wasmMB * MB, cacheBytes: 0 });
 		};
 		return { core, ports, events, internal, seedBoth, dispatchOff };
 	};
@@ -1521,5 +1522,70 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 		assert.equal(restartCount(), 1, "desktop 380 MiB (> 320 MiB active threshold) recycles bloated offscreen lane");
 	} finally {
 		desk.core.dispose();
+	}
+
+	// 3. Idle recycle timer resets whenever new tile work completes: a tile completing at t=2900ms must NOT
+	//    allow an earlier t=0 idle timer to recycle the sole visible-page holder at t=3000ms (100ms later).
+	const origNow = performance.now.bind(performance);
+	const origSetTimeout = globalThis.setTimeout;
+	const origClearTimeout = globalThis.clearTimeout;
+	let fakeNow = 10_000;
+	let nextTimerId = 1;
+	const timers = new Map<number, { at: number; fn: () => void }>();
+	performance.now = () => fakeNow;
+	globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+		const id = nextTimerId++;
+		timers.set(id, { at: fakeNow + Math.max(0, ms), fn });
+		return id as unknown as ReturnType<typeof setTimeout>;
+	}) as typeof setTimeout;
+	globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+		timers.delete(id as unknown as number);
+	}) as typeof clearTimeout;
+	const advanceTo = (target: number) => {
+		while (true) {
+			let nextId = -1;
+			let nextAt = target + 1;
+			for (const [id, t] of timers) {
+				if (t.at <= target && t.at < nextAt) {
+					nextAt = t.at;
+					nextId = id;
+				}
+			}
+			if (nextId < 0) break;
+			const entry = timers.get(nextId)!;
+			timers.delete(nextId);
+			fakeNow = entry.at;
+			entry.fn();
+		}
+		fakeNow = target;
+	};
+	const idleCase = runCase(384);
+	try {
+		const restartCount = () => idleCase.events.filter((e) => e.type === "raster-worker" && e.action === "restart").length;
+		idleCase.internal.painted = true;
+		// At t=10_000: sole visible page 0 at 260 MiB on lane 0, offscreen page 11 at 40 MiB on lane 1 (total 300 MiB > 256 MiB idle threshold).
+		// Idle timer arms for t=13_000.
+		idleCase.seedBoth(0, 260, 11, 40);
+		assert.equal(restartCount(), 0, "idle timer armed, no immediate recycle of sole visible holder");
+
+		// At t=12_900 (2900ms later), a new tile on page 0 completes -> resets the 3000ms idle window to t=15_900.
+		advanceTo(12_900);
+		idleCase.dispatchOff(0, 260);
+		assert.equal(restartCount(), 0);
+
+		// At t=13_000 (100ms after the t=12_900 tile), the sole visible-page holder must STILL be alive!
+		advanceTo(13_000);
+		assert.equal(restartCount(), 0, "idle timer must reset when work resumes; must not recycle 100ms after tile completion");
+
+		// At t=15_899 (2999ms idle), still alive; at t=15_900 (full 3000ms idle), recycles cleanly.
+		advanceTo(15_899);
+		assert.equal(restartCount(), 0, "must wait the full 3000ms idle window");
+		advanceTo(15_900);
+		assert.equal(restartCount(), 1, "recycles bloated sole visible holder after a full 3000ms true idle window");
+	} finally {
+		idleCase.core.dispose();
+		performance.now = origNow;
+		globalThis.setTimeout = origSetTimeout;
+		globalThis.clearTimeout = origClearTimeout;
 	}
 });

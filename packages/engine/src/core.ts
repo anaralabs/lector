@@ -631,6 +631,7 @@ export class ViewerCore {
 	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
 	private recycleTimer: ReturnType<typeof setTimeout> | null = null;
 	private lastRecycleAt = -1e9;
+	private lastPoolActivityAt = -1e9;
 	private static readonly WASM_RECYCLE_BYTES = 256 * 1024 * 1024;
 	private static readonly WASM_RECYCLE_LOW_BYTES = 144 * 1024 * 1024;
 	private static readonly WASM_WORKER_FLOOR_BYTES = 96 * 1024 * 1024;
@@ -834,36 +835,47 @@ export class ViewerCore {
 	}
 
 	private maybeRecycleActive() {
+		const now = performance.now();
+		this.lastPoolActivityAt = Math.max(this.lastPoolActivityAt, now);
+		if (this.recycleTimer) {
+			clearTimeout(this.recycleTimer);
+			this.recycleTimer = null;
+		}
 		if (this.disposed || !this.painted || this.flight) return;
 		if (this.pool.affinity && this.sharpWait !== null) return;
 		const activeThreshold = Math.round(this.wasmRecycleThreshold() * ViewerCore.WASM_ACTIVE_MULT);
 		if (this.pool.wasmHeapBytes <= activeThreshold) return;
-		const now = performance.now();
 		if (now - this.lastRecycleAt < ViewerCore.RECYCLE_COOLDOWN_MS) return;
 		const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
 		if (this.pool.recycleBloated(activeThreshold, visible, false, this.wasmWorkerFloor(), false)) {
 			this.lastRecycleAt = now;
-			if (this.recycleTimer) {
-				clearTimeout(this.recycleTimer);
-				this.recycleTimer = null;
-			}
 		}
 	}
 
-	private scheduleRecycle() {
-		if (this.recycleTimer || this.disposed || !this.painted) return;
+	private scheduleRecycle(delayMs = ViewerCore.RECYCLE_IDLE_MS, resetActivity = true) {
+		if (this.recycleTimer) {
+			clearTimeout(this.recycleTimer);
+			this.recycleTimer = null;
+		}
+		if (this.disposed || !this.painted) return;
 		const threshold = this.wasmRecycleThreshold();
 		if (this.pool.wasmHeapBytes <= threshold) return;
+		if (resetActivity) this.lastPoolActivityAt = Math.max(this.lastPoolActivityAt, performance.now());
 		this.recycleTimer = setTimeout(() => {
 			this.recycleTimer = null;
 			if (this.disposed || !this.painted || this.pool.pending > 0 || this.animating) return;
+			const idleFor = performance.now() - Math.max(this.lastPoolActivityAt, this.lastMoveAt, this.lastZoomChange);
+			if (idleFor < ViewerCore.RECYCLE_IDLE_MS - 1) {
+				this.scheduleRecycle(Math.ceil(ViewerCore.RECYCLE_IDLE_MS - idleFor), false);
+				return;
+			}
 			const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
 			const recycled = this.pool.recycleBloated(threshold, visible, false, this.wasmWorkerFloor(), true);
 			if (recycled) {
 				this.lastRecycleAt = performance.now();
 				if (this.pool.wasmHeapBytes > threshold) this.scheduleRecycle();
 			}
-		}, ViewerCore.RECYCLE_IDLE_MS);
+		}, delayMs);
 	}
 
 	private shedHiddenMemory() {
