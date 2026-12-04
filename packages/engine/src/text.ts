@@ -48,7 +48,7 @@ export interface SelectionTextOptions {
 }
 
 export class PageText {
-	readonly lines: Line[] = [];
+	private linesCache: Line[] | null = null;
 
 	readonly codes: Uint32Array;
 	readonly boxes: Float32Array;
@@ -60,7 +60,12 @@ export class PageText {
 		this.codes = codes;
 		this.boxes = boxes;
 		this.pageHeight = pageHeight;
-		this.buildLines();
+	}
+
+	/** Lines grouped from char boxes in PDFium logical order (built on first use). */
+	get lines(): Line[] {
+		if (!this.linesCache) this.linesCache = this.buildLines();
+		return this.linesCache;
 	}
 
 	get length() {
@@ -69,16 +74,18 @@ export class PageText {
 
 	/** Estimated JS heap bytes held by this page's text arrays, lines and derived caches. */
 	byteSize(): number {
-		let bytes = this.codes.byteLength + this.boxes.byteLength + this.lines.length * 64;
+		const lineCount = this.linesCache ? this.linesCache.length : 0;
+		let bytes = this.codes.byteLength + this.boxes.byteLength + lineCount * 64;
 		for (const h of this.haystacks.values()) bytes += h.text.length * 2 + h.map.byteLength;
-		if (this.layoutCache) bytes += this.lines.length * 96 + this.codes.length * 4;
+		if (this.layoutCache) bytes += lineCount * 96 + this.codes.length * 4;
 		return bytes;
 	}
 
-	/** Drops rebuildable derived caches (search haystacks and column layout) to shed memory. */
+	/** Drops rebuildable derived caches (search haystacks, line boxes and column layout) to shed memory. */
 	trimDerived() {
 		this.haystacks.clear();
 		this.layoutCache = null;
+		this.linesCache = null;
 	}
 
 	private hasBox(i: number) {
@@ -96,8 +103,9 @@ export class PageText {
 	 * char sits below the first, in the same column, is vertical (CJK top to
 	 * bottom) and continues while chars keep going down that column.
 	 */
-	private buildLines() {
+	private buildLines(): Line[] {
 		const { codes, boxes } = this;
+		const lines: Line[] = [];
 		let line: Line | null = null;
 		/** the line's direction is settled (first strong char seen / orientation known) */
 		let dirSet = false;
@@ -114,7 +122,7 @@ export class PageText {
 		 */
 		let run = null as { floor: number; edge: number } | null;
 		const close = () => {
-			if (line) this.lines.push(line);
+			if (line) lines.push(line);
 			line = null;
 		};
 		for (let i = 0; i < codes.length; i++) {
@@ -229,6 +237,7 @@ export class PageText {
 			lastB = b;
 		}
 		close();
+		return lines;
 	}
 
 	/** Is char `i` right-to-left (Hebrew, Arabic, Syriac, Thaana, N'Ko, ...)? */

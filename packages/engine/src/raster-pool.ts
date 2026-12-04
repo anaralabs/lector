@@ -315,7 +315,11 @@ export class RasterPool {
 		const queued = this.queue.get(key);
 		if (queued) {
 			queued.priority = priority;
-			if (queued.msg.t === "text" && msg.t === "text" && !msg.ephemeral) queued.msg.ephemeral = false;
+			if (queued.msg.t === "text" && msg.t === "text") {
+				if (!msg.ephemeral) queued.msg.ephemeral = false;
+				if (msg.meta !== false) queued.msg.meta = true;
+				if (msg.images) queued.msg.images = true;
+			}
 			return;
 		}
 		for (const job of this.inflight.values()) {

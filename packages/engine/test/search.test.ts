@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { performance } from "node:perf_hooks";
-import { boundedDistance, buildHaystack, extendMatchPage, foldQuery, matchPage, type RawMatch } from "../src/search.ts";
+import { boundedDistance, buildHaystack, extendMatchPage, foldCodes, foldQuery, matchPage, type RawMatch } from "../src/search.ts";
 
 /** Reference brute-force matcher (pre-prefilter algorithm) for exact-equivalence testing. */
 function bruteMatchPage(text: string, pageEnd: number, query: string, maxDistance: number) {
@@ -236,4 +236,22 @@ test("buildHaystack adversarial micro-fuzz: 32k fullwidth, ZWSP/BOM, and hyphen-
 	assert.equal(hZw.text.length, n / 4);
 	assert.ok(hHy.text.length > 0);
 	assert.ok(cpuMs < 50, `buildHaystack adversarial 3x32k fuzz took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
+});
+
+test("foldCodes and buildHaystack match frozen reference outputs across ASCII, ligatures, quotes, combining marks, and hyphenation", () => {
+	const cases: { input: string; opts: { matchDiacritics: boolean; ignoreHyphenation: boolean }; expected: string }[] = [
+		{ input: "Hello World!  Foo\r\nBar\tBaz", opts: { matchDiacritics: false, ignoreHyphenation: false }, expected: "hello world! foo bar baz" },
+		{ input: "re\u0301sume\u0301 café \uFB01le \uFB03ce “quotes” ‘ticks’ — dash `backtick`", opts: { matchDiacritics: false, ignoreHyphenation: false }, expected: "resume cafe file ffice \"quotes\" 'ticks' - dash 'backtick'" },
+		{ input: "re\u0301sume\u0301 café", opts: { matchDiacritics: true, ignoreHyphenation: false }, expected: "re\u0301sume\u0301 café" },
+		{ input: "pro-\r\ngram pro\u2010\r\ngram pro\uFF0D\r\n\uFF47ram \u200B\uFEFF", opts: { matchDiacritics: false, ignoreHyphenation: true }, expected: "program program program " },
+		{ input: "pro-\r\ngram", opts: { matchDiacritics: false, ignoreHyphenation: false }, expected: "pro- gram" },
+		{ input: "a\u0002\u0301 e\u0301 \u0391\u0301 \u0410\u0301 \u4E2D\u0301", opts: { matchDiacritics: false, ignoreHyphenation: false }, expected: "a\u0301 e α а 中\u0301" },
+		{ input: "𝐀𝐁𝐂 😀 \uFF21\uFF42\uFF11\uFF12", opts: { matchDiacritics: false, ignoreHyphenation: false }, expected: "𝐀𝐁𝐂 😀 ab12" },
+	];
+	for (const { input, opts, expected } of cases) {
+		const codes = Uint32Array.from(Array.from(input, (ch) => ch.codePointAt(0)!));
+		const h = buildHaystack(codes, opts);
+		assert.equal(h.text, expected, `buildHaystack frozen output mismatch for ${JSON.stringify(input)}`);
+		assert.equal(foldCodes(codes, opts), expected, `foldCodes frozen output mismatch for ${JSON.stringify(input)}`);
+	}
 });

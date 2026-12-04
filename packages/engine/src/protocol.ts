@@ -100,6 +100,8 @@ export type ToRaster =
 			page: number;
 			/** also read raster image boxes for dark-mode photo preservation (default true) */
 			images?: boolean;
+			/** also read link annotations and AcroForm widgets (default true; false during offscreen search) */
+			meta?: boolean;
 			/** close the page immediately after extraction if not already cached (keeps offscreen search from bloating worker page LRU) */
 			ephemeral?: boolean;
 	  }
@@ -231,6 +233,8 @@ export type FromRaster =
 			size: PageSize;
 			/** form field widgets (AcroForm documents) */
 			widgets: FormWidget[];
+			/** false when link annotations and form widgets were skipped (offscreen search) */
+			meta?: boolean;
 			ms: number;
 			heap: number;
 			wasmBytes?: number;
