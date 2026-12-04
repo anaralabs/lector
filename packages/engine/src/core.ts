@@ -795,14 +795,21 @@ export class ViewerCore {
 		if (this.disposed) return;
 		const next = this.recovery.swap(canvas, (c) => new Canvas2DCompositor(c, true));
 		if (!next) return;
+		const prev = this.gl;
 		for (const tile of this.tiles.values()) {
 			if (tile.tex) {
-				if (this.gl.kind === "canvas2d") this.gl.free(tile.tex, tile.w, tile.h);
+				if (prev.kind === "canvas2d") prev.free(tile.tex, tile.w, tile.h);
 				tile.tex = null;
 				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
 			}
 		}
-		this.gl.dispose();
+		prev.onLost = () => {};
+		prev.onRestored = () => {};
+		try {
+			prev.dispose();
+		} catch {
+			// A broken GPU context's teardown must never abort the Canvas 2D switch.
+		}
 		this.gl = next;
 		this.bindCompositor();
 		this.drawnDpr = this.dpr;
