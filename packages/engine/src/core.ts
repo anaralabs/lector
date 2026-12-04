@@ -1443,7 +1443,10 @@ export class ViewerCore {
 		this.sharpWait = { cause: "zoom", since: this.lastZoomChange };
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		if (this.disposed) return;
-		this.settleTimer = setTimeout(() => this.requestFrame(), ZOOM_SETTLE_MS + 10);
+		this.settleTimer = setTimeout(() => {
+			this.settleTimer = null;
+			this.requestFrame();
+		}, ZOOM_SETTLE_MS + 10);
 		this.requestFrame();
 	}
 
@@ -3262,11 +3265,15 @@ export class ViewerCore {
 		const cam = flight ? flight.to : this.cam;
 		const S = cam.zoom * this.motionDpr(now);
 		const zooming = !flight && now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		// If settleTimer already fired but rAF `now` lagged performance.now() behind ZOOM_SETTLE_MS,
+		// request one follow-up frame so zoom settles to exact S instead of stalling on the pyramid scale.
+		if (zooming && !this.settleTimer) this.requestFrame();
 		const adaptive = this.adaptive;
 		const moving = this.moving(now);
-		// While the zoom is moving, use a power-of-two pyramid so tiles are
-		// reused across frames; once it settles, render at the exact scale.
-		const raw = zooming ? 2 ** Math.ceil(Math.log2(S) - 0.05) : S;
+		// While the zoom is moving, quantize down to a half-octave pyramid (sqrt(2) steps) so
+		// tiles are reused across frames without 2x-linear (up to 3.7x-area) VRAM oversampling;
+		// once zoom settles, render at the exact scale.
+		const raw = zooming ? 2 ** (Math.floor(Math.log2(S) * 2 + 1e-6) / 2) : S;
 		this.targetScale = Math.round(raw * 4096) / 4096;
 		const keep = new Set<string>();
 		this.pinned.clear();
@@ -3319,21 +3326,25 @@ export class ViewerCore {
 		}
 
 		// 1. a whole-page base bitmap for everything near the viewport: never blank.
-		// Pages past the look-ahead come after the visible sharp tiles.
+		// Visible base tiles run first (0); offscreen look-ahead base tiles run after visible sharp tiles (10).
 		const pad = remoteBusy ? 0 : remote ? 1 : 3;
 		const first = Math.max(0, (near[0] ?? 0) - pad);
 		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + pad);
 		const nearSet = new Set(near);
-		for (let p = first; p <= last; p++) baseTile(p, (nearSet.has(p) ? 0 : 25) + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6);
+		for (let p = first; p <= last; p++) {
+			const basePrio = shown.has(p) ? 0 : nearSet.has(p) ? 15 : 25;
+			baseTile(p, basePrio + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6);
+		}
 
 		// 2. sharp tiles: visible first (by distance from centre), then look-ahead.
 		// In flight, what passes by mid-way comes after the destination (skipped while remote to protect destination bandwidth).
 		const passing = !remote && flight && flight.to.zoom === this.cam.zoom ? ([visible, this.viewRect(), 20] as const) : null;
-		// 2D: raster spent mid-zoom or far ahead of a moving camera takes the CPU the frames need.
+		// Skip throwaway offscreen sharp look-ahead during active zoom (scale changes again at ZOOM_SETTLE_MS)
+		// and on 2D adaptive motion where raster competes with frame blits.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
 			...(passing ? [passing] : []),
-			...(remoteBusy || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
+			...(remoteBusy || zooming || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
@@ -3568,7 +3579,7 @@ export class ViewerCore {
 		if (this.marksAnimating(now)) moving = true;
 		this.evict(this.frameId);
 		const fullDpr = this.motionDpr(now) === this.dpr;
-		this.reportSharp(sharp && fullDpr, settled && fullDpr);
+		this.reportSharp(sharp && fullDpr, settled && fullDpr, now);
 
 		this.cpuTimes.push(performance.now() - cpu0);
 		this.reportView(visible);
@@ -3621,14 +3632,14 @@ export class ViewerCore {
 		if (ms > 100) this.over100++;
 	}
 
-	private reportSharp(sharp: boolean, settled: boolean) {
+	private reportSharp(sharp: boolean, settled: boolean, now: number) {
 		const wait = this.sharpWait;
 		if (!wait || this.flight) return;
 		const t = performance.now();
 		if (t - wait.since > 15000) {
 			this.sharpWait = null;
 			if (this.pool.affinity) this.requestFrame();
-		} else if (t - this.lastZoomChange >= ZOOM_SETTLE_MS) {
+		} else if (now - this.lastZoomChange >= ZOOM_SETTLE_MS) {
 			if (sharp) {
 				this.sharpWait = null;
 				this.emit({ type: "sharp", cause: wait.cause, ms: t - wait.since });
