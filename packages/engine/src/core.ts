@@ -630,8 +630,15 @@ export class ViewerCore {
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
 	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
 	private recycleTimer: ReturnType<typeof setTimeout> | null = null;
+	private lastRecycleAt = -1e9;
+	private lastPoolActivityAt = -1e9;
 	private static readonly WASM_RECYCLE_BYTES = 256 * 1024 * 1024;
+	private static readonly WASM_RECYCLE_LOW_BYTES = 144 * 1024 * 1024;
 	private static readonly WASM_WORKER_FLOOR_BYTES = 96 * 1024 * 1024;
+	private static readonly WASM_WORKER_FLOOR_LOW_BYTES = 64 * 1024 * 1024;
+	private static readonly WASM_ACTIVE_MULT = 1.25;
+	private static readonly RECYCLE_IDLE_MS = 3_000;
+	private static readonly RECYCLE_COOLDOWN_MS = 2_000;
 	private motion!: MotionPolicy;
 	private minDrawnDpr = Infinity;
 	private settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -771,6 +778,7 @@ export class ViewerCore {
 		this.pool.onRestart = (index, lowMemory) => this.emit({ type: "raster-worker", index, action: "restart", lowMemory });
 		this.pool.onRetire = (index) => this.emit({ type: "raster-worker", index, action: "retire", lowMemory: false });
 		this.pool.onIdle = () => this.scheduleRecycle();
+		this.pool.onMemoryCheck = () => this.maybeRecycleActive();
 		this.bindCompositor();
 		if (this.opts.compositor !== "auto" && this.gl.kind !== this.opts.compositor) queueMicrotask(() => this.emit({ type: "compositor", kind: this.gl.kind, reason: "unavailable" }));
 	}
@@ -818,16 +826,60 @@ export class ViewerCore {
 		}
 	}
 
-	private scheduleRecycle() {
-		if (this.recycleTimer || this.disposed) return;
-		if (this.pool.wasmHeapBytes <= ViewerCore.WASM_RECYCLE_BYTES) return;
+	private wasmRecycleThreshold() {
+		return this.opts.textureBudgetMB <= 128 ? ViewerCore.WASM_RECYCLE_LOW_BYTES : ViewerCore.WASM_RECYCLE_BYTES;
+	}
+
+	private wasmWorkerFloor() {
+		return this.opts.textureBudgetMB <= 128 ? ViewerCore.WASM_WORKER_FLOOR_LOW_BYTES : ViewerCore.WASM_WORKER_FLOOR_BYTES;
+	}
+
+	private maybeRecycleActive() {
+		const now = performance.now();
+		this.lastPoolActivityAt = Math.max(this.lastPoolActivityAt, now);
+		if (this.recycleTimer) {
+			clearTimeout(this.recycleTimer);
+			this.recycleTimer = null;
+		}
+		if (this.disposed || !this.painted || this.flight) return;
+		if (this.pool.affinity && this.sharpWait !== null) return;
+		const activeThreshold = Math.round(this.wasmRecycleThreshold() * ViewerCore.WASM_ACTIVE_MULT);
+		if (this.pool.wasmHeapBytes <= activeThreshold) return;
+		if (now - this.lastRecycleAt < ViewerCore.RECYCLE_COOLDOWN_MS) return;
+		const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
+		if (this.pool.recycleBloated(activeThreshold, visible, false, this.wasmWorkerFloor(), false)) {
+			this.lastRecycleAt = now;
+		}
+	}
+
+	private scheduleRecycle(delayMs = ViewerCore.RECYCLE_IDLE_MS, resetActivity = true) {
+		if (this.recycleTimer) {
+			clearTimeout(this.recycleTimer);
+			this.recycleTimer = null;
+		}
+		if (this.disposed || !this.painted) return;
+		const threshold = this.wasmRecycleThreshold();
+		if (this.pool.wasmHeapBytes <= threshold) return;
+		if (resetActivity) this.lastPoolActivityAt = Math.max(this.lastPoolActivityAt, performance.now());
 		this.recycleTimer = setTimeout(() => {
 			this.recycleTimer = null;
-			if (this.disposed || this.pool.pending > 0 || this.animating) return;
+			if (this.disposed || !this.painted || this.pool.pending > 0) return;
+			if (this.animating) {
+				this.scheduleRecycle(ViewerCore.RECYCLE_IDLE_MS, false);
+				return;
+			}
+			const idleFor = performance.now() - Math.max(this.lastPoolActivityAt, this.lastMoveAt, this.lastZoomChange);
+			if (idleFor < ViewerCore.RECYCLE_IDLE_MS - 1) {
+				this.scheduleRecycle(Math.ceil(ViewerCore.RECYCLE_IDLE_MS - idleFor), false);
+				return;
+			}
 			const visible = new Set(this.canAim() ? this.pagesIn(this.viewRect()) : []);
-			const recycled = this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, false, ViewerCore.WASM_WORKER_FLOOR_BYTES);
-			if (recycled && this.pool.wasmHeapBytes > ViewerCore.WASM_RECYCLE_BYTES) this.scheduleRecycle();
-		}, 10_000);
+			const recycled = this.pool.recycleBloated(threshold, visible, false, this.wasmWorkerFloor(), true);
+			if (recycled) {
+				this.lastRecycleAt = performance.now();
+				if (this.pool.wasmHeapBytes > threshold) this.scheduleRecycle();
+			}
+		}, delayMs);
 	}
 
 	private shedHiddenMemory() {
@@ -848,7 +900,9 @@ export class ViewerCore {
 		this.searchTexts.clear();
 		this.searchTextBytes = 0;
 		this.pool.trim();
-		while (this.pool.recycleBloated(ViewerCore.WASM_RECYCLE_BYTES, visible, true, ViewerCore.WASM_WORKER_FLOOR_BYTES)) {
+		const threshold = this.wasmRecycleThreshold();
+		const floor = this.wasmWorkerFloor();
+		while (this.pool.recycleBloated(threshold, visible, true, floor)) {
 			// Recycle every eligible idle bloated worker when the tab is hidden.
 		}
 	}

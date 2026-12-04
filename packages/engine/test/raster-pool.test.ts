@@ -1034,3 +1034,112 @@ test("cold-page probe holds sibling tiles and text in RAM/Range mode without sta
 	hPool.pump();
 	assert.equal(helperPort.sent.some((m) => m.t === "cancel"), true, "unwanted eager helper tile must be cancelled when replaced by a new urgent tile");
 });
+
+test("onMemoryCheck fires before pump() so a bloated offscreen lane is recycled before receiving the next job, guards concurrent/baseline/dead-boot recycling, and handles redundant visible pages", () => {
+	const ports = Array.from({ length: 4 }, () => new FakePort());
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const restarts: number[] = [];
+	pool.onRestart = (idx) => restarts.push(idx);
+	const MB = 1024 * 1024;
+	// Open lanes 0..2 at realistic 20 MiB baseline; leave lane 3 permanently unbooted (ready: false, retired: false) to verify it never deadlocks recycling.
+	for (let i = 0; i < 3; i++) {
+		ports[i]!.reply({ t: "opened", pageCount: 20, sizes: [[0, 612, 792]], info: { pageCount: 20, encrypted: false, hasForm: false }, heap: 20 * MB, wasmBytes: 20 * MB, cacheBytes: 0 });
+	}
+	// Seed lanes 0..2 with real post-open WASM growth (110 MiB each -> 330 MiB total).
+	pool.request("p5-base", 10, { t: "tile", page: 5, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p6-base", 15, { t: "tile", page: 6, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p7-base", 16, { t: "tile", page: 7, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	ports[0]!.reply({ t: "tile", id: ports[0]!.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 10, heap: 110 * MB, wasmBytes: 110 * MB, cacheBytes: 0 });
+	ports[1]!.reply({ t: "tile", id: ports[1]!.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 10, heap: 110 * MB, wasmBytes: 110 * MB, cacheBytes: 0 });
+	ports[2]!.reply({ t: "tile", id: ports[2]!.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 10, heap: 110 * MB, wasmBytes: 110 * MB, cacheBytes: 0 });
+
+	// Now queue 4 jobs across the 3 ready lanes so p8 waits in queue; enable onMemoryCheck.
+	pool.request("p5-t2", 10, { t: "tile", page: 5, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p6-t2", 15, { t: "tile", page: 6, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p7-t2", 16, { t: "tile", page: 7, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p8-base", 17, { t: "tile", page: 8, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	const p5Job = ports[0]!.busy!;
+	pool.onMemoryCheck = () => {
+		pool.recycleBloated(320 * MB, new Set([0]), false, 96 * MB);
+	};
+	// Lane 0 finishes p5 at 140 MiB (total 360 MiB > 320 MiB): onMemoryCheck runs BEFORE pump() so lane 0 is recycled instead of taking p8,
+	// even though lane 3 never booted.
+	ports[0]!.reply({ t: "tile", id: p5Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 30, heap: 140 * MB, wasmBytes: 140 * MB, cacheBytes: 0 });
+	assert.deepEqual(restarts, [0], "bloated idle lane 0 recycled before pump() dispatched queued p8 to it");
+	assert.equal(ports[0]!.sent.some((m) => m.t === "tile" && m.page === 8), false, "recycled lane 0 must not receive p8");
+
+	// Replace lane 0 (still unready/restarting): foreground recycleBloated must NOT recycle lane 1 concurrently.
+	const fresh0 = new FakePort();
+	pool.replace(0, fresh0 as unknown as MessagePort);
+	const p6Job = ports[1]!.busy!;
+	ports[1]!.reply({ t: "tile", id: p6Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 30, heap: 230 * MB, wasmBytes: 230 * MB, cacheBytes: 0 });
+	assert.deepEqual(restarts, [0], "must not recycle lane 1 concurrently while recycled lane 0 is still restarting");
+	assert.equal(ports[1]!.sent.some((m) => m.t === "tile" && m.page === 8), true, "remaining ready lane 1 takes queued p8");
+
+	// Once replacement lane 0 opens (even with a high 120 MiB openWasmBytes baseline!) and pool goes idle, onIdle fires,
+	// lane 0 is skipped (0 growth above openWasmBytes), and lane 1 can be recycled.
+	let idles = 0;
+	pool.onIdle = () => idles++;
+	const p7Job = ports[2]!.busy!;
+	const p8Job = ports[1]!.busy!;
+	ports[2]!.reply({ t: "tile", id: p7Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 5, heap: 110 * MB, wasmBytes: 110 * MB, cacheBytes: 0 });
+	ports[1]!.reply({ t: "tile", id: p8Job.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 5, heap: 230 * MB, wasmBytes: 230 * MB, cacheBytes: 0 });
+	const beforeOpenIdles = idles;
+	fresh0.reply({ t: "opened", pageCount: 20, sizes: [[0, 612, 792]], info: { pageCount: 20, encrypted: false, hasForm: false }, heap: 120 * MB, wasmBytes: 120 * MB, cacheBytes: 0 });
+	assert.equal(idles, beforeOpenIdles + 1, "replacement lane opening when pool is idle triggers onIdle");
+	assert.equal(pool.recycleBloated(320 * MB, new Set([0]), false, 96 * MB), true, "once replacement lane 0 is ready, bloated lane 1 recycles");
+	assert.deepEqual(restarts, [0, 1]);
+
+	// Baseline guard: when all ready lanes are at their openWasmBytes baseline, recycleBloated must return false (no infinite respawn loop).
+	const fresh1 = new FakePort();
+	pool.replace(1, fresh1 as unknown as MessagePort);
+	fresh1.reply({ t: "opened", pageCount: 20, sizes: [[0, 612, 792]], info: { pageCount: 20, encrypted: false, hasForm: false }, heap: 120 * MB, wasmBytes: 120 * MB, cacheBytes: 0 });
+	// Sole holder of visible page 7 (lane 2, +90 MiB growth) must NOT be recycled with allowIdleVisible=false even when pool is idle (pending === 0).
+	pool.onMemoryCheck = () => {};
+	assert.equal(pool.pending, 0);
+	assert.equal(pool.recycleBloated(200 * MB, new Set([7]), false, 96 * MB, false), false, "sole visible-page holder must not be recycled on transient pending===0 when allowIdleVisible=false");
+	// Redundant warm copy check WHILE pending > 0: load light visible page 3 onto both ports[2] (already bloated at 110 MiB, +5 MiB < HEAVY_PAGE_WASM_DELTA)
+	// and fresh0 so both hold visible page 3, then keep fresh1 busy on page 9 (pending > 0) and prove Pass 2 recycles bloated lane 2 via redundant-copy branch.
+	pool.request("p3-a", 10, { t: "tile", page: 3, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	const p3Base = [fresh0, fresh1, ports[2]!].find((p) => p.busy?.page === 3)!;
+	p3Base.reply({ t: "tile", id: p3Base.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 5, heap: (p3Base === ports[2] ? 112 : 122) * MB, wasmBytes: (p3Base === ports[2] ? 112 : 122) * MB, cacheBytes: 0 });
+	// Now page 3 is known light (0 overhead): queue 3 concurrent sharp tiles so ALL 3 ready lanes (including bloated lane 2) load page 3.
+	pool.request("p3-s0", 10, { t: "tile", page: 3, scale: 2, x: 0, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	pool.request("p3-s1", 10, { t: "tile", page: 3, scale: 2, x: 64, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	pool.request("p3-s2", 10, { t: "tile", page: 3, scale: 2, x: 128, y: 0, w: 64, h: 64 }, () => {}, 0.25);
+	pool.pump();
+	const p3Lanes = [fresh0, fresh1, ports[2]!].filter((p) => p.busy?.page === 3);
+	assert.equal(p3Lanes.length, 3, "all 3 ready lanes must load light visible page 3 to create redundant warm copies");
+	// Complete page 3 on lane 2 and one other lane while leaving the 3rd lane busy (pending > 0).
+	ports[2]!.reply({ t: "tile", id: ports[2]!.busy!.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 115 * MB, wasmBytes: 115 * MB, cacheBytes: 0 });
+	fresh0.reply({ t: "tile", id: fresh0.busy!.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 122 * MB, wasmBytes: 122 * MB, cacheBytes: 0 });
+	assert.ok(pool.pending > 0, "pool must remain active (pending > 0) to prove redundant-copy branch independently of idle");
+	// Note: lane 2 holds visible page 3 (redundant with fresh0) and page 7 (not in visible set [3]), and grew +95 MiB over open baseline.
+	assert.equal(pool.recycleBloated(200 * MB, new Set([3]), false, 96 * MB, false), true, "Pass 2 recycles bloated lane 2 while pending > 0 because fresh0 redundantly holds visible page 3");
+	assert.deepEqual(restarts, [0, 1, 2]);
+
+	// Failed voluntary recycle: loadFailed retires the restarting lane, clears restarting, and fires onIdle when pending===0
+	// so future recycles are never deadlocked.
+	for (const p of [fresh0, fresh1]) {
+		if (p.busy) p.reply({ t: "tile", id: p.busy.id, buf: new ArrayBuffer(0), w: 64, h: 64, ms: 5, heap: 160 * MB, wasmBytes: 160 * MB, cacheBytes: 0 });
+	}
+	const doomed2 = new FakePort();
+	pool.replace(2, doomed2 as unknown as MessagePort);
+	assert.equal(pool.recycleBloated(200 * MB, new Set([99]), false, 96 * MB, false), false, "restarting lane 2 blocks concurrent recycle before loadFailed");
+	const beforeFailIdles = idles;
+	doomed2.reply({ t: "error", message: "worker load failed", code: "wasm", phase: "engine-load" });
+	assert.equal(idles, beforeFailIdles + 1, "loadFailed retiring a restarting lane triggers onIdle when pending === 0");
+	// Put page 11 exclusively on one lane (while the other holds page 3) so both ready lanes are sole holders of visible pages [3, 11]:
+	// allowIdleVisible=false must refuse, and allowIdleVisible=true must recycle the heavier bloated one when truly idle.
+	pool.request("p11-sole", 10, { t: "tile", page: 11, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	const p11Lane = [fresh0, fresh1].find((p) => p.busy?.page === 11)!;
+	// 200 MiB >= WASM_CACHE_HARD_BYTES (192 MiB) shrinks p11Lane's LRU to [11] only, making [11] and [3] strictly disjoint sole holders.
+	p11Lane.reply({ t: "tile", id: p11Lane.busy!.id, buf: new ArrayBuffer(0), w: 256, h: 256, ms: 5, heap: 200 * MB, wasmBytes: 200 * MB, cacheBytes: 0 });
+	assert.equal(pool.recycleBloated(200 * MB, new Set([3, 11]), false, 96 * MB, false), false, "sole visible-page holders must not recycle when allowIdleVisible=false");
+	assert.equal(pool.recycleBloated(200 * MB, new Set([3, 11]), false, 96 * MB, true), true, "after failed recycle retires, truly-idle allowIdleVisible=true recycles sole visible-page holder");
+	assert.equal(restarts.length, 4);
+});
