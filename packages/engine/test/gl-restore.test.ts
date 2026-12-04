@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import { register } from "node:module";
 import { test } from "node:test";
+import type { CoreEvent } from "../src/core.ts";
 import { GLCompositor } from "../src/gl.ts";
+
+// src/ imports without extensions (bundler style); resolve them for Node.
+register(
+	`data:text/javascript,${encodeURIComponent(
+		"export async function resolve(s, c, n) { try { return await n(s, c); } catch (e) { if (s.startsWith('.') && !s.endsWith('.ts')) return n(s + '.ts', c); throw e; } }",
+	)}`,
+);
+const { ViewerCore } = await import("../src/core.ts");
 
 function fakeCanvas(state: { compiles: boolean; log: string | null }) {
 	const gl = new Proxy(
@@ -167,4 +177,58 @@ test("GLCompositor pools 512x512 textures, tracks pooled VRAM, prevents double-f
 	assert.equal(deletedProgs - delProgsBeforeFail, createdProgs - progsBeforeFail, "all failed programs deleted");
 	assert.equal(deletedShaders - delShadersBeforeFail, createdShaders - shadersBeforeFail, "all failed shaders deleted");
 	comp.dispose();
+});
+
+test("ViewerCore.swapCanvas still switches to Canvas 2D and emits compositor when the old WebGL dispose throws", () => {
+	let prevGl: GLCompositor | null = null;
+	const throwingGl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			deleteProgram: () => {
+				prevGl?.onLost();
+				prevGl?.onRestored();
+				throw new Error("GPU process died during teardown");
+			},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const oldCanvas = Object.assign(new EventTarget(), {
+		width: 400,
+		height: 300,
+		getContext: (kind: string) => (kind === "webgl2" ? throwingGl : null),
+	}) as unknown as OffscreenCanvas;
+	const ctx2d = new Proxy(
+		{ isContextLost: () => false } as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const freshCanvas = Object.assign(new EventTarget(), {
+		width: 400,
+		height: 300,
+		getContext: (kind: string) => (kind === "2d" ? ctx2d : null),
+	}) as unknown as OffscreenCanvas;
+
+	const ch = new MessageChannel();
+	const events: CoreEvent[] = [];
+	const core = new ViewerCore(oldCanvas, [ch.port1], (e) => events.push(e), () => {}, { compositor: "webgl2" });
+	prevGl = (core as unknown as { gl: GLCompositor }).gl;
+	try {
+		assert.doesNotThrow(() => core.swapCanvas(freshCanvas));
+		assert.deepEqual(events, [{ type: "compositor", kind: "canvas2d", reason: "context-lost" }]);
+		// Even direct callback invocations on the disposed compositor must stay silent.
+		prevGl.onLost();
+		prevGl.onRestored();
+		assert.deepEqual(events, [{ type: "compositor", kind: "canvas2d", reason: "context-lost" }]);
+	} finally {
+		core.dispose();
+		ch.port2.close();
+	}
 });
