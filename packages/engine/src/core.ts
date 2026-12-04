@@ -232,6 +232,7 @@ export type Request =
 	/** lines of text with their boxes, for the hidden DOM text layer */
 	| { type: "text-layer"; page: number }
 	| { type: "thumbnail"; page: number; width: number }
+	| { type: "viewport-snapshot"; maxWidth: number; mode?: "viewport" | "smart" }
 	/** the document bytes with the form edits made so far */
 	| { type: "save-document" };
 
@@ -899,6 +900,7 @@ export class ViewerCore {
 		}
 		this.searchTexts.clear();
 		this.searchTextBytes = 0;
+		this.thumbCache.clear();
 		this.pool.trim();
 		const threshold = this.wasmRecycleThreshold();
 		const floor = this.wasmWorkerFloor();
@@ -945,6 +947,7 @@ export class ViewerCore {
 		for (const tile of this.tiles.values()) if (tile.tex) this.gl.free(tile.tex, tile.w, tile.h);
 		this.tiles.clear();
 		this.tilesByPage.clear();
+		this.thumbCache.clear();
 		this.placeholders.clear();
 		for (const { pixels } of this.arrived) this.release(pixels, true);
 		this.arrived = [];
@@ -2237,6 +2240,7 @@ export class ViewerCore {
 	private annotations = new Map<number, Promise<PdfAnnotation[]>>();
 	private figures = new Map<number, Promise<PageFigure[]>>();
 	private thumbs = new Map<string, { promise: Promise<{ buf: ArrayBuffer; w: number; h: number } | null>; waiters: number }>();
+	private thumbCache = new Map<string, { buf: ArrayBuffer; w: number; h: number }>();
 
 	private trimSettledCache<T>(map: Map<number, Promise<T>>, prefix: string, limit: number) {
 		if (map.size <= limit) return;
@@ -2657,33 +2661,24 @@ export class ViewerCore {
 				const text = await this.loadText(req.page);
 				return text.layerLines();
 			}
-			case "thumbnail": {
-				if (this.estimated[req.page]) await this.knownSize(req.page);
-				const size = this.pages[req.page];
-				if (!size) throw new Error(`no page ${req.page}`);
-				const scale = req.width / size.w;
-				const w = Math.max(1, Math.round(size.w * scale));
-				const h = Math.max(1, Math.round(size.h * scale));
-				// Concurrent requests for one thumbnail share a job (the pool keeps one
-				// callback per key). Callers only read the pixels.
-				const key = `thumb:${req.page}:${w}`;
-				let entry = this.thumbs.get(key);
-				if (!entry) {
-					const promise = new Promise<{ buf: ArrayBuffer; w: number; h: number } | null>((resolve) => {
-						this.pool.request(key, 600 + req.page, { t: "tile", page: req.page, scale, x: 0, y: 0, w, h }, (res) => {
-							this.thumbs.delete(key);
-							resolve(res.t === "tile" && res.buf ? { buf: res.buf, w: res.w, h: res.h } : null);
-						});
-						this.pool.pump();
-					});
-					entry = { promise, waiters: 0 };
-					this.thumbs.set(key, entry);
+			case "thumbnail":
+				return this.renderThumbnail(req.page, req.width);
+			case "viewport-snapshot": {
+				if (!Number.isFinite(req.maxWidth) || req.maxWidth <= 0) return null;
+				if (!this.canAim() || this.vw <= 0 || this.vh <= 0 || !Number.isFinite(this.cam.zoom) || this.cam.zoom <= 0) return null;
+				const maxWidth = Math.min(req.maxWidth, 4096);
+				const view = this.viewRect();
+				const analysis = this.analyzeViewport(view);
+				if (!analysis) return null;
+				const mode = req.mode ?? "viewport";
+				if (mode === "viewport" || analysis.isCroppedOrSplit) {
+					const fast = this.readViewportFromTiles(view, analysis.entries, maxWidth);
+					if (fast) return { ...fast, mode: "viewport" as const, pages: analysis.pages };
+					if (mode === "viewport") return null;
 				}
-				entry.waiters++;
-				const res = await entry.promise;
-				if (!res) return null;
-				// Concurrent callers share one raster job: clone the buffer so transferring one response does not detach another's.
-				return entry.waiters > 1 ? { buf: res.buf.slice(0), w: res.w, h: res.h } : res;
+				const pageImg = await this.renderThumbnail(analysis.primaryPage, maxWidth);
+				if (!pageImg) return null;
+				return { ...pageImg, mode: "page" as const, pages: [analysis.primaryPage] };
 			}
 			case "save-document":
 				return new Uint8Array(await this.pool.save());
@@ -3170,6 +3165,243 @@ export class ViewerCore {
 	private hasPageBitmap(page: number) {
 		const s = this.baseScale(page);
 		return !!(this.tiles.get(this.tileKey(page, s, 0, 0))?.tex || this.tiles.get(this.tileKey(page, s / PREVIEW_DIV, 0, 0))?.tex);
+	}
+
+	private async renderThumbnail(page: number, width: number): Promise<{ buf: ArrayBuffer; w: number; h: number } | null> {
+		if (this.estimated[page]) await this.knownSize(page);
+		const size = this.pages[page];
+		if (!size) throw new Error(`no page ${page}`);
+		if (!Number.isFinite(width) || width <= 0 || size.w <= 0 || size.h <= 0) return null;
+		const scale = width / size.w;
+		const w = Math.max(1, Math.round(size.w * scale));
+		const h = Math.max(1, Math.round(size.h * scale));
+		const fast = this.readPageFromTiles(page, scale, w, h);
+		if (fast) return fast;
+		const editVersion = this.dirt.edited(page) ? this.dirt.version(page, null) : 0;
+		const cacheKey = `${page}:${w}#${editVersion}`;
+		const cached = this.thumbCache.get(cacheKey);
+		if (cached) {
+			this.thumbCache.delete(cacheKey);
+			this.thumbCache.set(cacheKey, cached);
+			return { buf: cached.buf.slice(0), w: cached.w, h: cached.h };
+		}
+		// Concurrent requests for one thumbnail share a job (the pool keeps one
+		// callback per key). Callers only read the pixels.
+		const key = `thumb:${cacheKey}`;
+		let entry = this.thumbs.get(key);
+		if (!entry) {
+			const priority = this.pagesIn(this.viewRect()).includes(page) ? 15 : 600 + page;
+			const promise = new Promise<{ buf: ArrayBuffer; w: number; h: number } | null>((resolve) => {
+				this.pool.request(key, priority, { t: "tile", page, scale, x: 0, y: 0, w, h }, (res) => {
+					this.thumbs.delete(key);
+					const out = res.t === "tile" && res.buf ? { buf: res.buf, w: res.w, h: res.h } : null;
+					if (out && !this.disposed && out.buf.byteLength <= 12 * 1024 * 1024) {
+						this.thumbCache.delete(cacheKey);
+						this.thumbCache.set(cacheKey, { buf: out.buf.slice(0), w: out.w, h: out.h });
+						while (this.thumbCache.size > 2) {
+							const oldest = this.thumbCache.keys().next().value;
+							if (oldest === undefined) break;
+							this.thumbCache.delete(oldest);
+						}
+					}
+					resolve(out);
+				});
+				this.pool.pump();
+			});
+			entry = { promise, waiters: 0 };
+			this.thumbs.set(key, entry);
+		}
+		entry.waiters++;
+		const res = await entry.promise;
+		if (!res) return null;
+		// Concurrent callers share one raster job: clone the buffer so transferring one response does not detach another's.
+		return entry.waiters > 1 ? { buf: res.buf.slice(0), w: res.w, h: res.h } : res;
+	}
+
+	private analyzeViewport(view: { x0: number; y0: number; x1: number; y1: number }) {
+		const visible = this.pagesIn(view);
+		if (visible.length === 0) return null;
+		const entries: { p: number; r: { x: number; y: number; w: number; h: number }; visW: number; visH: number; visArea: number }[] = [];
+		let totalArea = 0;
+		for (const p of visible) {
+			const r = this.layout[p];
+			if (!r || r.w <= 0 || r.h <= 0) continue;
+			const visW = Math.max(0, Math.min(r.x + r.w, view.x1) - Math.max(r.x, view.x0));
+			const visH = Math.max(0, Math.min(r.y + r.h, view.y1) - Math.max(r.y, view.y0));
+			const visArea = visW * visH;
+			if (visArea <= 0) continue;
+			entries.push({ p, r, visW, visH, visArea });
+			totalArea += visArea;
+		}
+		if (entries.length === 0 || totalArea <= 0) return null;
+		entries.sort((a, b) => b.visArea - a.visArea || a.p - b.p);
+		const primary = entries[0]!;
+		const primaryShare = primary.visArea / totalArea;
+		const widthRatio = primary.visW / primary.r.w;
+		const heightRatio = primary.visH / primary.r.h;
+		const isCroppedOrSplit = (entries.length > 1 && primaryShare < 0.75) || widthRatio < 0.75 || heightRatio < 0.5;
+		return { entries, primaryPage: primary.p, pages: entries.map((e) => e.p), isCroppedOrSplit };
+	}
+
+	private readViewportFromTiles(
+		view: { x0: number; y0: number; x1: number; y1: number },
+		entries: readonly { p: number; r: { x: number; y: number; w: number; h: number } }[],
+		maxWidth: number,
+	): { buf: ArrayBuffer; w: number; h: number } | null {
+		if (!Number.isFinite(maxWidth) || maxWidth <= 0 || this.gl.lost || typeof this.gl.readTextures !== "function") return null;
+		if (this.gl.kind === "canvas2d" && this.opts.dark) return null;
+
+		let minX = Infinity;
+		let minY = Infinity;
+		let maxX = -Infinity;
+		let maxY = -Infinity;
+		for (const { r } of entries) {
+			if (r.x < minX) minX = r.x;
+			if (r.y < minY) minY = r.y;
+			if (r.x + r.w > maxX) maxX = r.x + r.w;
+			if (r.y + r.h > maxY) maxY = r.y + r.h;
+		}
+		const cropX0 = Math.max(view.x0, minX);
+		const cropY0 = Math.max(view.y0, minY);
+		const cropX1 = Math.min(view.x1, maxX);
+		const cropY1 = Math.min(view.y1, maxY);
+		const cropW = cropX1 - cropX0;
+		const cropH = cropY1 - cropY0;
+		if (!Number.isFinite(cropW) || !Number.isFinite(cropH) || cropW <= 0 || cropH <= 0) return null;
+
+		const maxH = Math.max(1, Math.round(maxWidth * 1.5));
+		const scaleToOut = Math.min(maxWidth / cropW, maxH / cropH);
+		const outW = Math.max(1, Math.round(cropW * scaleToOut));
+		const outH = Math.max(1, Math.round(cropH * scaleToOut));
+		const kx = outW / cropW;
+		const ky = outH / cropH;
+		const target = this.targetScale;
+
+		const draw: { tex: unknown; x: number; y: number; w: number; h: number }[] = [];
+		const orderedPages = [...entries].sort((a, b) => a.p - b.p);
+		for (const { p, r } of orderedPages) {
+			const pageTiles = this.tilesByPage.get(p);
+			if (!pageTiles || pageTiles.size === 0) return null;
+			const vx0 = cropX0 - r.x;
+			const vy0 = cropY0 - r.y;
+			const vx1 = cropX1 - r.x;
+			const vy1 = cropY1 - r.y;
+			const lx0 = Math.max(0, vx0);
+			const ly0 = Math.max(0, vy0);
+			const lx1 = Math.min(r.w, vx1);
+			const ly1 = Math.min(r.h, vy1);
+			if (lx1 <= lx0 || ly1 <= ly0) continue;
+
+			const ready: Tile[] = [];
+			const scales = new Set<number>();
+			for (const t of pageTiles) {
+				if (!t.tex) continue;
+				if (t.key !== this.tileKey(p, t.scale, t.x, t.y)) continue;
+				if (t.x / t.scale >= lx1 || (t.x + t.w) / t.scale <= lx0 || t.y / t.scale >= ly1 || (t.y + t.h) / t.scale <= ly0) continue;
+				ready.push(t);
+				scales.add(t.scale);
+			}
+			if (ready.length === 0) return null;
+
+			const base = this.baseScale(p);
+			let covered = false;
+			for (const s of scales) {
+				if (s <= base) {
+					if (this.tiles.get(this.tileKey(p, s, 0, 0))?.tex) {
+						covered = true;
+						break;
+					}
+					continue;
+				}
+				const pw = Math.round(r.w * s);
+				const ph = Math.round(r.h * s);
+				const px0 = Math.max(0, lx0 * s);
+				const py0 = Math.max(0, ly0 * s);
+				const px1 = Math.min(pw, lx1 * s);
+				const py1 = Math.min(ph, ly1 * s);
+				let complete = px1 > px0 && py1 > py0;
+				for (let ty = Math.floor(py0 / TILE); ty * TILE < py1 && complete; ty++) {
+					for (let tx = Math.floor(px0 / TILE); tx * TILE < px1; tx++) {
+						if (!this.tiles.get(this.tileKey(p, s, tx * TILE, ty * TILE))?.tex) {
+							complete = false;
+							break;
+						}
+					}
+				}
+				if (complete) {
+					covered = true;
+					break;
+				}
+			}
+			if (!covered) return null;
+
+			ready.sort((a, b) => (a.scale === target ? 1 : 0) - (b.scale === target ? 1 : 0) || a.scale - b.scale);
+			const sx = (r.x - cropX0) * kx;
+			const sy = (r.y - cropY0) * ky;
+			for (const t of ready) {
+				draw.push({
+					tex: t.tex,
+					x: sx + (t.x / t.scale) * kx,
+					y: sy + (t.y / t.scale) * ky,
+					w: (t.w / t.scale) * kx,
+					h: (t.h / t.scale) * ky,
+				});
+			}
+		}
+		if (draw.length === 0) return null;
+		const clear: readonly [number, number, number] | undefined = entries.length > 1 ? [0.94, 0.94, 0.95] : undefined;
+		const buf = this.gl.readTextures(draw, outW, outH, clear);
+		return buf ? { buf, w: outW, h: outH } : null;
+	}
+
+	/** Composite `page` from already-uploaded light-mode tiles when a complete set covers it at >= 85% of `reqScale`. */
+	private readPageFromTiles(page: number, reqScale: number, w: number, h: number): { buf: ArrayBuffer; w: number; h: number } | null {
+		if (!Number.isFinite(reqScale) || reqScale <= 0 || this.gl.lost || typeof this.gl.readTextures !== "function") return null;
+		if (this.gl.kind === "canvas2d" && this.opts.dark) return null;
+		const size = this.pages[page];
+		const pageTiles = this.tilesByPage.get(page);
+		if (!size || !pageTiles || pageTiles.size === 0) return null;
+
+		const minScale = reqScale * 0.85;
+		const scales = new Set<number>();
+		for (const tile of pageTiles) {
+			if (tile.tex && tile.scale >= minScale) scales.add(tile.scale);
+		}
+		if (scales.size === 0) return null;
+
+		const base = this.baseScale(page);
+		const sorted = [...scales].sort((a, b) => a - b);
+		for (const s of sorted) {
+			if (s <= base) {
+				const tile = this.tiles.get(this.tileKey(page, s, 0, 0));
+				if (!tile?.tex) continue;
+				const buf = this.gl.readTextures([{ tex: tile.tex, x: 0, y: 0, w, h }], w, h);
+				if (buf) return { buf, w, h };
+				continue;
+			}
+			const pw = Math.round(size.w * s);
+			const ph = Math.round(size.h * s);
+			const cols = Math.ceil(pw / TILE);
+			const rows = Math.ceil(ph / TILE);
+			const kx = w / pw;
+			const ky = h / ph;
+			const draw: { tex: unknown; x: number; y: number; w: number; h: number }[] = [];
+			let complete = true;
+			for (let ty = 0; ty < rows && complete; ty++) {
+				for (let tx = 0; tx < cols; tx++) {
+					const tile = this.tiles.get(this.tileKey(page, s, tx * TILE, ty * TILE));
+					if (!tile?.tex) {
+						complete = false;
+						break;
+					}
+					draw.push({ tex: tile.tex, x: tile.x * kx, y: tile.y * ky, w: tile.w * kx, h: tile.h * ky });
+				}
+			}
+			if (!complete || draw.length === 0) continue;
+			const buf = this.gl.readTextures(draw, w, h);
+			if (buf) return { buf, w, h };
+		}
+		return null;
 	}
 
 	private tileKey(page: number, scale: number, x: number, y: number) {

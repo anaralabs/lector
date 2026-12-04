@@ -212,6 +212,8 @@ export interface Viewer {
 	rects(page: number, from: number, to: number): Promise<Rect[]>;
 	/** a rendered page at `width` device pixels, for thumbnails */
 	thumbnail(page: number, width: number): Promise<ImageBitmap | null>;
+	/** light-mode snapshot of the visible viewport (or smart hybrid of full page vs cropped/split viewport) */
+	viewportSnapshot(maxWidth: number, options?: ViewportSnapshotOptions): Promise<ViewportSnapshot | null>;
 	/** a copy of the document bytes, as loaded (form edits not included; see `saveDocument`) */
 	getData(): Promise<Uint8Array>;
 	/** the document bytes with the form fields as filled in (an open field edit is committed first) */
@@ -228,6 +230,18 @@ export interface Viewer {
 	/** text of the current selection ("" when nothing is selected) */
 	readonly selectedText: string;
 	destroy(): void;
+}
+
+export interface ViewportSnapshotOptions {
+	/** `"viewport"` (default) always captures the visible camera rect; `"smart"` uses full page unless straddling pages or zoomed in. */
+	mode?: "viewport" | "smart";
+}
+
+export interface ViewportSnapshot {
+	bitmap: ImageBitmap;
+	mode: "viewport" | "page";
+	/** 0-based page indices covered by the snapshot (primary page first, sorted by visible area descending). */
+	pages: number[];
 }
 
 export interface RevealOptions {
@@ -2937,6 +2951,16 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				const res = await request<{ buf: ArrayBuffer; w: number; h: number } | null>({ type: "thumbnail", page, width });
 				if (!res) return null;
 				return createImageBitmap(new ImageData(new Uint8ClampedArray(res.buf), res.w, res.h));
+			},
+			viewportSnapshot: async (maxWidth, options) => {
+				const res = await request<{ buf: ArrayBuffer; w: number; h: number; mode: "viewport" | "page"; pages: number[] } | null>({
+					type: "viewport-snapshot",
+					maxWidth,
+					mode: options?.mode,
+				});
+				if (!res) return null;
+				const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(res.buf), res.w, res.h));
+				return { bitmap, mode: res.mode, pages: res.pages };
 			},
 			setHighlights: (items) => command({ type: "highlights", items }),
 			clearSelection: () => command({ type: "clear-selection" }),
