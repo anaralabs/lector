@@ -82,5 +82,20 @@ export function createRecolorCanvasFactory(mapRef: RenderColorMapRef) {
 			canvasAndContext.canvas = null;
 			canvasAndContext.context = null;
 		}
+
+		/**
+		 * pdf.js 6.5 and later get the page canvas's context from the factory instead of calling `getContext` themselves.
+		 * Without this method every `page.render()` throws a TypeError and the canvas stays blank.
+		 * Earlier versions never call it.
+		 *
+		 * Same behavior as pdf.js's `BaseCanvasFactory#getNoAlphaContext`.
+		 * The render hooks create and recolor the page canvas's context before `render()`, and `getContext` returns that same context, so recoloring still applies.
+		 */
+		getNoAlphaContext(canvas: HTMLCanvasElement) {
+			return canvas.getContext("2d", {
+				alpha: false,
+				willReadFrequently: !this.#enableHWA,
+			});
+		}
 	};
 }
