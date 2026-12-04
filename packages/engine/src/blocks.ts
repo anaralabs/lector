@@ -18,8 +18,8 @@ export interface BlockCacheOptions {
 	maxRun?: number;
 	/** unit the cache stores and accepts seeds in; divides every block size */
 	granule?: number;
-	/** called with the bytes of every request (not seeds), e.g. to share them */
-	onFetched?: (start: number, data: Uint8Array) => void;
+	/** called with the bytes of every request (not seeds), e.g. to share them; `owned` is true when `data.buffer` is unaliased by the cache and safe to transfer */
+	onFetched?: (start: number, data: Uint8Array, owned: boolean) => void;
 }
 
 export class BlockCache {
@@ -34,7 +34,7 @@ export class BlockCache {
 	private max: number;
 	private maxRun: number;
 	private granule: number;
-	private onFetched?: (start: number, data: Uint8Array) => void;
+	private onFetched?: (start: number, data: Uint8Array, owned: boolean) => void;
 	/** where the last fetch ended, and how many blocks the next miss there reads */
 	private nextSequential = -1;
 	private ahead = 0;
@@ -82,27 +82,30 @@ export class BlockCache {
 		this.trim();
 	}
 
-	private store(start: number, data: Uint8Array) {
+	private store(start: number, data: Uint8Array): boolean {
 		const g = this.granule;
 		const end = start + data.length;
 		const first = Math.ceil(start / g) * g;
-		if (first >= end) return;
+		if (first >= end) return false;
 		// When a single read exceeds the cache cap, only copy the trailing granules that survive trim().
 		const maxGranules = Math.max(1, Math.floor(this.max / g));
 		const lastFull = Math.floor((end - 1) / g) * g;
 		const last = Math.min(this.length, lastFull + g) <= end ? lastFull : lastFull - g;
-		if (last < first) return;
+		if (last < first) return false;
 		const begin = Math.max(first, last - (maxGranules - 1) * g);
 		// Slice granules out of multi-granule backing buffers so one surviving granule never pins a 256KB-1MB ArrayBuffer.
 		const copy = data.buffer.byteLength > g;
+		let aliased = false;
 		for (let s = begin; s <= last; s += g) {
 			const e = Math.min(this.length, s + g);
 			if (e > end || this.blocks.has(s)) continue;
 			const off = s - start;
 			const to = e - start;
 			this.blocks.set(s, copy ? data.slice(off, to) : data.subarray(off, to));
+			if (!copy) aliased = true;
 			this.bytes += e - s;
 		}
+		return aliased;
 	}
 
 	private trim() {
@@ -163,14 +166,15 @@ export class BlockCache {
 			this.fetched += data.length;
 			this.nextSequential = end;
 			if (data.length !== end - start) return false;
-			this.store(start, data);
-			this.onFetched?.(start, data);
-			this.trim();
+			const aliased = this.store(start, data);
 			const k = Math.min(n, end - pos);
 			out.set(data.subarray(pos - start, pos - start + k), at);
 			pos += k;
 			at += k;
 			n -= k;
+			const owned = !aliased && data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+			this.onFetched?.(start, data, owned);
+			this.trim();
 		}
 		return true;
 	}

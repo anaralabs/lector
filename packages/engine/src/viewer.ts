@@ -1886,6 +1886,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			workerRequests++;
 			workerBytes += ev.data.data.length;
 			if (rangeXref) markKnownGranules(rangeXref.known, ev.data.start, ev.data.data.length, rangeXref.length, rangeXref.pages);
+			if (blob) return;
 			recordShared(ev.data.start, ev.data.data);
 			for (const w of rasterWorkers) if (w() !== ev.target) w().postMessage(ev.data);
 		};

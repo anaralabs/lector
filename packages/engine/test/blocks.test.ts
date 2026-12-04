@@ -260,3 +260,62 @@ test("oversized read past cache cap avoids storing immediately-evicted granules 
 	const blocks = (cache as unknown as { blocks: Map<number, Uint8Array> }).blocks;
 	for (const v of blocks.values()) assert.equal(v.buffer.byteLength, G);
 });
+
+test("onFetched passes owned=true for unaliased multi-granule fetches after filling out, and owned=false when cached or sub-viewed", () => {
+	const G = 16 * 1024;
+	const out = new Uint8Array(64 * 1024);
+	const seen: { start: number; owned: boolean; outFilled: boolean }[] = [];
+	const cache = new BlockCache(
+		file.length,
+		{ size: () => 64 * 1024, fetch: (s, e) => file.slice(s, e) },
+		{
+			max: 512 * 1024,
+			granule: G,
+			onFetched: (start, data, owned) => {
+				const outFilled = out[0] === file[0] && out[out.length - 1] === file[out.length - 1];
+				seen.push({ start, owned, outFilled });
+				if (owned) {
+					// Simulate transferable postMessage detaching data.buffer immediately inside onFetched.
+					structuredClone(data.buffer, { transfer: [data.buffer] });
+					assert.equal(data.buffer.byteLength, 0);
+				}
+			},
+		},
+	);
+	assert.ok(cache.read(0, out.length, out, 0));
+	assert.deepEqual(out, file.subarray(0, out.length));
+	assert.deepEqual(seen, [{ start: 0, owned: true, outFilled: true }]);
+	// Cached granules must survive detachment of the original fetch buffer.
+	assert.deepEqual(read(cache, G + 13, 128), file.subarray(G + 13, G + 141));
+
+	// Single-granule fetch (e.g., Blob 256 KiB granule matching 256 KiB block) aliases data.buffer directly (zero copy, owned=false).
+	const blobGranule = 256 * 1024;
+	let lastFetchedBuf: ArrayBuffer | null = null;
+	const blobOwned: boolean[] = [];
+	const blobCache = new BlockCache(
+		file.length,
+		{
+			size: () => blobGranule,
+			fetch: (s, e) => {
+				const slice = file.slice(s, e);
+				lastFetchedBuf = slice.buffer;
+				return slice;
+			},
+		},
+		{ max: 1024 * 1024, granule: blobGranule, onFetched: (_s, _d, owned) => blobOwned.push(owned) },
+	);
+	assert.deepEqual(read(blobCache, 10, 64), file.subarray(10, 74));
+	assert.deepEqual(blobOwned, [false]);
+	const storedBlob = (blobCache as unknown as { blocks: Map<number, Uint8Array> }).blocks.get(0)!;
+	assert.equal(storedBlob.buffer, lastFetchedBuf, "single-granule Blob block stored zero-copy without slicing");
+
+	// Subarray view of a larger backing buffer must never report owned=true.
+	const subOwned: boolean[] = [];
+	const subCache = new BlockCache(
+		file.length,
+		{ size: () => 64 * 1024, fetch: (s, e) => file.subarray(s, e) },
+		{ max: 512 * 1024, granule: G, onFetched: (_s, _d, owned) => subOwned.push(owned) },
+	);
+	assert.deepEqual(read(subCache, 0, 128), file.subarray(0, 128));
+	assert.deepEqual(subOwned, [false]);
+});
