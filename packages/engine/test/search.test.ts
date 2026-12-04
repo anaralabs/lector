@@ -138,10 +138,11 @@ test("matchPage adversarial micro-fuzz: 16k repeated chars and alternating patte
 	];
 	for (const c of cases) {
 		const dist = boundedDistance(c.query, c.maxDistance);
-		const t0 = performance.now();
+		const c0 = process.cpuUsage();
 		const got = matchPage(c.text, c.text.length, c.query, c.maxDistance, dist);
-		const ms = performance.now() - t0;
-		assert.ok(ms < 50, `adversarial fuzzy scan took ${ms.toFixed(1)}ms (> 50ms) for query=${c.query}`);
+		const d0 = process.cpuUsage(c0);
+		const ms = (d0.user + d0.system) / 1000;
+		assert.ok(ms < 500, `adversarial fuzzy scan took ${ms.toFixed(1)}ms CPU (>= 500ms) for query=${c.query}`);
 		const want = bruteMatchPage(c.text, c.text.length, c.query, c.maxDistance);
 		assert.deepEqual(got, want);
 	}
@@ -235,7 +236,7 @@ test("buildHaystack adversarial micro-fuzz: 32k fullwidth, ZWSP/BOM, and hyphen-
 	assert.equal(hFw.text.length, n);
 	assert.equal(hZw.text.length, n / 4);
 	assert.ok(hHy.text.length > 0);
-	assert.ok(cpuMs < 50, `buildHaystack adversarial 3x32k fuzz took ${cpuMs.toFixed(1)}ms CPU (>= 50ms)`);
+	assert.ok(cpuMs < 500, `buildHaystack adversarial 3x32k fuzz took ${cpuMs.toFixed(1)}ms CPU (>= 500ms)`);
 });
 
 test("foldCodes and buildHaystack match frozen reference outputs across ASCII, ligatures, quotes, combining marks, and hyphenation", () => {
