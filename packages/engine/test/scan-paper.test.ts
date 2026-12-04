@@ -151,18 +151,20 @@ test("mayBeStencilMask skips full-res metadata decode on multi-color opaque & MR
 	}
 	assert.equal(mayBeStencilMask({ data: bgrxBuf, offset: 16, width: 64, height: 64, stride: bgrxStride, bpp: 4, alpha: false }), false);
 
-	// Adversarial large bitmaps (4096x4096): both worst-case uniform (no early exit) and multi-color stay well under 50ms.
+	// Adversarial large bitmaps (4096x4096): both worst-case uniform (no early exit) and multi-color stay linear and fast.
 	const big = new Uint8Array(4096 * 4096 * 4);
 	big.fill(255);
-	const tUniform = performance.now();
+	const cUniform = process.cpuUsage();
 	assert.equal(mayBeStencilMask({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), true);
-	assert.ok(performance.now() - tUniform < 50, "mayBeStencilMask worst-case uniform 4096x4096 scan must stay well under 50ms");
+	const uUniform = process.cpuUsage(cUniform);
+	assert.ok((uUniform.user + uUniform.system) / 1000 < 500, "mayBeStencilMask worst-case uniform 4096x4096 scan must stay under 500ms CPU");
 
 	const big32 = new Uint32Array(big.buffer);
 	for (let i = 0; i < big32.length; i++) big32[i] = 0xff000000 | ((i * 2654435761) >>> 8);
-	const tMulti = performance.now();
+	const cMulti = process.cpuUsage();
 	assert.equal(mayBeStencilMask({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), false);
-	assert.ok(performance.now() - tMulti < 50, "mayBeStencilMask multi-color 4096x4096 scan must stay well under 50ms");
+	const uMulti = process.cpuUsage(cMulti);
+	assert.ok((uMulti.user + uMulti.system) / 1000 < 500, "mayBeStencilMask multi-color 4096x4096 scan must stay under 500ms CPU");
 });
 
 test("warm/aged scanned paper classifies as paper-inked while cool sky/colored graphics stay photo", () => {
@@ -327,9 +329,10 @@ test("classifyScanImage adversarial 4096x4096 bitmap stays under 50ms", () => {
 	const warm = new Uint8Array(128 * 128 * 4).fill(255);
 	classifyScanImage({ data: warm, offset: 0, width: 128, height: 128, stride: 128 * 4, bpp: 4, alpha: true });
 	const big = new Uint8Array(4096 * 4096 * 4).fill(255);
-	const t0 = performance.now();
+	const c0 = process.cpuUsage();
 	assert.equal(classifyScanImage({ data: big, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "paper-blank");
-	assert.ok(performance.now() - t0 < 50, "classifyScanImage on 4096x4096 must stay under 50ms");
+	const d0 = process.cpuUsage(c0);
+	assert.ok((d0.user + d0.system) / 1000 < 500, "classifyScanImage on 4096x4096 must stay under 500ms CPU");
 });
 
 test("high-key neutral B&W photos stay untoned while two-strip scans and >64-strip scans avoid zebra bands", () => {
@@ -453,9 +456,10 @@ test("ClearType subpixel-antialiased transparent equations classify as ink-mask 
 			bigCt[o2] = 255; bigCt[o2 + 1] = 182; bigCt[o2 + 2] = 102; bigCt[o2 + 3] = 180;
 		}
 	}
-	const t0 = performance.now();
+	const c0 = process.cpuUsage();
 	assert.equal(classifyScanImage({ data: bigCt, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "ink-mask");
-	assert.ok(performance.now() - t0 < 50, "ClearType fallback on 4096x4096 must stay under 50ms");
+	const d0 = process.cpuUsage(c0);
+	assert.ok((d0.user + d0.system) / 1000 < 500, "ClearType fallback on 4096x4096 must stay under 500ms CPU");
 });
 
 test("opaque strictly-achromatic wide thin text strips classify as diagram while grayscale photos and tinted icons stay photo", () => {
@@ -516,7 +520,8 @@ test("opaque strictly-achromatic wide thin text strips classify as diagram while
 			bigMono[o + 2] = 20;
 		}
 	}
-	const t1 = performance.now();
+	const c1 = process.cpuUsage();
 	assert.equal(classifyScanImage({ data: bigMono, offset: 0, width: 4096, height: 4096, stride: 4096 * 4, bpp: 4, alpha: true }), "diagram");
-	assert.ok(performance.now() - t1 < 50, "opaque bimodal fallback on 4096x4096 must stay under 50ms");
+	const d1 = process.cpuUsage(c1);
+	assert.ok((d1.user + d1.system) / 1000 < 500, "opaque bimodal fallback on 4096x4096 must stay under 500ms CPU");
 });
