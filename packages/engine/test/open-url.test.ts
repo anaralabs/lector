@@ -919,3 +919,140 @@ test("downloadPdf streams progress, cancels cleanly on SearchWholeAbandoned with
 		},
 	);
 });
+
+test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans + path.spans in one wave, and counts pageSpans in raceResourcePlan", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	// Build a 34 MiB non-linearized PDF with:
+	// - Page 0 at 600, /Contents at 1 MiB, Page 1 at 2 MiB, Page 2 at 2 MiB + 48 KiB (exact 32 KiB / 2-granule gap -> coalesced into 1 Range request!),
+	// - /Contents[1] at 2 MiB + 112 KiB (exact 48 KiB / 3-granule gap after Page 2 -> must NOT be coalesced with Page 2!).
+	const totalLen = 34 * 1024 * 1024;
+	const buf = new Uint8Array(totalLen);
+	const offsets = new Map<number, number>();
+	const put = (num: number, off: number, body: string) => {
+		offsets.set(num, off);
+		buf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), off);
+	};
+	buf.set(enc("%PDF-1.7\n"), 0);
+	put(1, 200, "<< /Type /Catalog /Pages 2 0 R >>");
+	put(2, 400, "<< /Type /Pages /Count 3 /Kids [3 0 R 5 0 R 6 0 R] >>");
+	put(3, 600, "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 8 0 R] >>");
+	put(4, 1 * 1024 * 1024, "<< /Length 120 >>\nstream\n" + "c".repeat(120) + "\nendstream");
+	put(7, 1 * 1024 * 1024 + 4096, "<< /Filler 1 >>");
+	// Page 1 at 2 MiB and Page 2 at 2 MiB + 48 KiB -> gap is [2MiB+16K, 2MiB+48K) = 32 KiB (exact maxGap -> MUST bridge!)
+	put(5, 2 * 1024 * 1024, "<< /Type /Page /Parent 2 0 R >>");
+	put(6, 2 * 1024 * 1024 + 48 * 1024, "<< /Type /Page /Parent 2 0 R >>");
+	// Second /Contents at 2 MiB + 112 KiB -> gap from Page 2 end (2MiB+64K) is 48 KiB (> maxGap -> MUST NOT bridge!)
+	put(8, 2 * 1024 * 1024 + 112 * 1024, "<< /Length 120 >>\nstream\n" + "d".repeat(120) + "\nendstream");
+	put(9, 2 * 1024 * 1024 + 116 * 1024, "<< /Filler 2 >>");
+	let xref = `xref\n0 10\n0000000000 65535 f \n`;
+	for (let i = 1; i <= 9; i++) xref += `${String(offsets.get(i)!).padStart(10, "0")} 00000 n \n`;
+	const xrefPrefix = xref;
+	let xrefAt = totalLen - (xrefPrefix.length + `trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n00000000\n%%EOF\n`.length);
+	const xrefBytes = enc(`${xrefPrefix}trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`);
+	xrefAt = totalLen - xrefBytes.length;
+	buf.set(enc(`${xrefPrefix}trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`), xrefAt);
+
+	const midReqs: [number, number][] = [];
+	let midInFlight = 0;
+	let maxMidInFlight = 0;
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], totalLen - 1);
+			if (start >= 512 * 1024 && start < totalLen - 512 * 1024) {
+				midReqs.push([start, end]);
+				midInFlight++;
+				if (midInFlight > maxMidInFlight) maxMidInFlight = midInFlight;
+				await new Promise((r) => setTimeout(r, 10));
+				midInFlight--;
+			}
+			return new Response(buf.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${totalLen}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/coalesce.pdf", true, true, 0, new AbortController().signal, net, totalLen);
+			assert.ok("seeds" in opened && opened.rangeXref);
+			// All 3 runs (1 MiB /Contents[0], coalesced 2 MiB Page 1+2, and separate 2 MiB+112 KiB /Contents[1]) issued concurrently in one wave!
+			assert.equal(maxMidInFlight, 3, `pageSpans and path.spans must be fetched in parallel, got maxMidInFlight=${maxMidInFlight} reqs=${JSON.stringify(midReqs)}`);
+			const page2MBReqs = midReqs.filter(([s]) => s >= 2 * 1024 * 1024).sort((a, b) => a[0] - b[0]);
+			assert.equal(page2MBReqs.length, 2, `32 KiB gap bridges while 48 KiB gap stays separate, got ${JSON.stringify(page2MBReqs)}`);
+			assert.deepEqual(page2MBReqs[0], [2 * 1024 * 1024, 2 * 1024 * 1024 + 64 * 1024 - 1]);
+			assert.deepEqual(page2MBReqs[1], [2 * 1024 * 1024 + 112 * 1024, 2 * 1024 * 1024 + 128 * 1024 - 1]);
+			// Neighbor page dicts are cached in dictCache after ensure().
+			assert.equal(opened.rangeXref!.dictCache.has(2 * 1024 * 1024), true, "Page 1 granule recorded in dictCache");
+			assert.equal(opened.rangeXref!.dictCache.has(2 * 1024 * 1024 + 48 * 1024), true, "Page 2 granule recorded in dictCache");
+		},
+	);
+
+	// Race-mode check: when pageSpans (~384 KiB across scattered pages) + path.spans (~256 KiB) together exceed
+	// HEAVY_RESOURCE_BYTES (512 KiB) while path.spans alone is < 512 KiB, raceResourcePlan stops the slow FileStream!
+	const raceLen = 12 * 1024 * 1024;
+	const raceBuf = new Uint8Array(raceLen);
+	const rOffs = new Map<number, number>();
+	const rPut = (num: number, off: number, body: string) => {
+		rOffs.set(num, off);
+		raceBuf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), off);
+	};
+	raceBuf.set(enc("%PDF-1.7\n"), 0);
+	const kidCount = 26;
+	const kidList = Array.from({ length: kidCount }, (_, i) => `${10 + i} 0 R`).join(" ");
+	rPut(1, 200, "<< /Type /Catalog /Pages 2 0 R >>");
+	rPut(2, 400, `<< /Type /Pages /Count ${kidCount} /Kids [${kidList}] >>`);
+	// Scatter 26 page dicts 64 KiB apart starting at 2 MiB -> target=24 requires 26 * 16 KiB = 416 KiB of pageSpans!
+	for (let i = 0; i < kidCount; i++) {
+		const extra = i === 24 ? " /Contents 4 0 R" : "";
+		rPut(10 + i, 2 * 1024 * 1024 + i * 64 * 1024, `<< /Type /Page /Parent 2 0 R${extra} >>`);
+	}
+	// Target page /Contents is 256 KiB (< 512 KiB alone, but 416 KiB + 256 KiB = 672 KiB >= 512 KiB!).
+	rPut(4, 6 * 1024 * 1024, `<< /Length ${256 * 1024} >>\nstream\n`);
+	rPut(5, 6 * 1024 * 1024 + 256 * 1024 + 64, "<< /Filler 1 >>");
+	const rMax = 10 + kidCount - 1;
+	let rXref = `xref\n0 ${rMax + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= rMax; i++) {
+		rXref += `${String(rOffs.get(i) ?? 0).padStart(10, "0")} 00000 ${rOffs.has(i) ? "n" : "f"} \n`;
+	}
+	let rXrefAt = raceLen - (rXref.length + `trailer\n<< /Size ${rMax + 1} /Root 1 0 R >>\nstartxref\n00000000\n%%EOF\n`.length);
+	const rXrefBytes = enc(`${rXref}trailer\n<< /Size ${rMax + 1} /Root 1 0 R >>\nstartxref\n${rXrefAt}\n%%EOF\n`);
+	rXrefAt = raceLen - rXrefBytes.length;
+	raceBuf.set(enc(`${rXref}trailer\n<< /Size ${rMax + 1} /Root 1 0 R >>\nstartxref\n${rXrefAt}\n%%EOF\n`), rXrefAt);
+
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], raceLen - 1);
+			if (start === 0 && parsed[1] === RACE_FILE_MAX - 1) {
+				let sent = false;
+				const body = new ReadableStream<Uint8Array>({
+					async pull(ctrl) {
+						if (!sent) {
+							sent = true;
+							ctrl.enqueue(raceBuf.subarray(0, 65536));
+							return;
+						}
+						await new Promise((r) => setTimeout(r, 4000));
+						ctrl.close();
+					},
+				});
+				return new Response(body, {
+					status: 206,
+					headers: { "Content-Range": `bytes 0-${raceLen - 1}/${raceLen}`, "Content-Length": String(raceLen) },
+				});
+			}
+			return new Response(raceBuf.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${raceLen}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/race-pagespans.pdf", true, false, 24, new AbortController().signal, net);
+			assert.ok("seeds" in opened && opened.stream);
+			assert.equal(opened.stream!.stopped, true, "combined pageSpans + path.spans >= 512 KiB must trigger stop-stream in raceResourcePlan");
+		},
+	);
+});

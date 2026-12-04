@@ -29,7 +29,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rasterWorkerCount } from "./raster-pool";
-import { abandonWhole, abandonWholeSearch, HEAD_BYTES, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, HEAD_BYTES, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -556,23 +556,7 @@ class SeedBlocks {
 		}
 	}
 
-	/** Granule-aligned byte count in `spans` not yet cached or in-flight. */
-	missingBytes(spans: [number, number][]): number {
-		const seen = new Set<number>();
-		let total = 0;
-		for (const [start, end] of spans) {
-			const clampedEnd = Math.min(end, this.length);
-			for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < clampedEnd; s += RANGE_GRANULE) {
-				if (seen.has(s) || this.blocks.has(s) || this.pending.has(s)) continue;
-				seen.add(s);
-				total += Math.min(this.length, s + RANGE_GRANULE) - s;
-			}
-		}
-		return total;
-	}
-
-	/** Fetches the missing blocks covering each [start, end) in parallel, coalescing neighbours. */
-	async ensure(spans: [number, number][]) {
+	private planRuns(spans: [number, number][]): { runs: [number, number][]; inFlight: Set<Promise<unknown>> } {
 		const missing = new Set<number>();
 		const inFlight = new Set<Promise<unknown>>();
 		for (const [start, end] of spans) {
@@ -583,12 +567,20 @@ class SeedBlocks {
 			}
 		}
 		const sorted = [...missing].sort((a, b) => a - b);
-		const runs: [number, number][] = [];
-		for (const s of sorted) {
-			const last = runs[runs.length - 1];
-			if (last && last[1] === s) last[1] = Math.min(this.length, s + RANGE_GRANULE);
-			else runs.push([s, Math.min(this.length, s + RANGE_GRANULE)]);
-		}
+		const runs = planMissingRuns(sorted, this.length, (g) => this.pending.has(g));
+		return { runs, inFlight };
+	}
+
+	/** Granule-aligned byte count (including bridged <=32 KiB gaps) in `spans` not yet cached or in-flight. */
+	missingBytes(spans: [number, number][]): number {
+		let total = 0;
+		for (const [s, e] of this.planRuns(spans).runs) total += e - s;
+		return total;
+	}
+
+	/** Fetches the missing blocks covering each [start, end) in parallel, coalescing neighbours and tiny gaps (<= 32 KiB). */
+	async ensure(spans: [number, number][]) {
+		const { runs, inFlight } = this.planRuns(spans);
 		await Promise.all([...inFlight, ...runs.map(([s, e]) => this.fetchRun(s, e))]);
 	}
 
@@ -605,9 +597,19 @@ class SeedBlocks {
 		const reach = stream ? Math.min(e, STREAM_SEED_MAX, Math.ceil(stream.reach(this.waitMs) / RANGE_GRANULE) * RANGE_GRANULE) : 0;
 		if (!stream || s >= reach) return void (await request(s, e));
 		const rest = reach < e ? request(reach, e) : null;
-		if (await stream.until(reach)) this.add(s, stream.buf.slice(s, reach));
-		else await request(s, reach);
-		await rest;
+		const head = (async () => {
+			try {
+				if (await stream.until(reach)) this.add(s, stream.buf.slice(s, reach));
+				else {
+					const b = await rangeBytes(this.url, s, reach, this.net, this.signal, this.expectedLength);
+					if (b) this.add(s, b);
+				}
+			} finally {
+				for (let g = s; g < reach; g += RANGE_GRANULE) this.pending.delete(g);
+			}
+		})();
+		for (let g = s; g < reach; g += RANGE_GRANULE) this.pending.set(g, head);
+		await Promise.all([head, rest]);
 	}
 
 	bytes(start: number, end: number): Uint8Array | null {
@@ -740,7 +742,9 @@ function putDictGranule(dictCache: Map<number, Uint8Array>, start: number, bytes
 }
 
 function recordPathDictGranules(dictCache: Map<number, Uint8Array>, store: SeedBlocks, offsets: number[], objStmOffsets: Set<number>) {
-	for (const off of offsets) {
+	// Record in reverse order so the root /Pages node (offsets[0]) stays most recently used in the LRU dictCache.
+	for (let i = offsets.length - 1; i >= 0; i--) {
+		const off = offsets[i]!;
 		const end = Math.min(store.length, off + (objStmOffsets.has(off) ? NODE_BYTES : OBJECT_BYTES));
 		for (let s = Math.floor(off / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
 			const b = store.blocks.get(s);
@@ -1026,18 +1030,16 @@ async function prefetchPagePath(
 		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
 	);
 	if (!path) return { whole: null, rangeXref };
-	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
 	if (typeof target === "number" && Number.isInteger(target) && target >= 0) rangeXref.pages.add(target);
 	const pageSpans: [number, number][] = [];
 	const unique = new Set(path.offsets);
 	for (const o of unique) pageSpans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
-	await store.ensure(pageSpans);
-	if (!path.spans.length) return { whole: null, rangeXref };
-	if (stream && !stream.stopped) {
+	const fetchSpans = path.spans.length ? [...pageSpans, ...path.spans] : pageSpans;
+	if (fetchSpans.length && stream && !stream.stopped) {
 		const ready = Math.floor(Math.min(stream.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 		if (ready > 0) store.add(0, stream.buf.slice(0, ready));
 		const plan = raceResourcePlan({
-			rangeBytes: store.missingBytes(path.spans),
+			rangeBytes: store.missingBytes(fetchSpans),
 			received: stream.received,
 			length: stream.length,
 			elapsedMs: stream.elapsedMs,
@@ -1053,7 +1055,8 @@ async function prefetchPagePath(
 			store.stream = null;
 		}
 	}
-	await store.ensure(path.spans);
+	await store.ensure(fetchSpans);
+	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
 	return { whole: null, rangeXref };
 }
 

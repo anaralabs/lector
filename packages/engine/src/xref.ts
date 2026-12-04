@@ -867,7 +867,16 @@ interface PageWalkResult {
 
 async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<PageWalkResult | null> {
 	const { offsets, compressed, trailer } = xref;
-	const objStmCache = new Map<number, Map<number, string> | null>();
+	const objStmCache = new Map<number, Promise<Map<number, string> | null>>();
+	const loadObjStm = (stmNum: number): Promise<Map<number, string> | null> => {
+		let p = objStmCache.get(stmNum);
+		if (p === undefined) {
+			const stmAt = offsets.get(stmNum);
+			p = stmAt === undefined ? Promise.resolve(null) : reader.read(stmNum, stmAt).then((bytes) => (bytes ? parseObjStm(bytes, stmNum) : null));
+			objStmCache.set(stmNum, p);
+		}
+		return p;
+	};
 	const offsetOf = (num: number | null): number | undefined => {
 		if (num === null) return undefined;
 		const direct = offsets.get(num);
@@ -883,21 +892,13 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 		}
 		const comp = compressed?.get(num);
 		if (!comp) return null;
-		const stmNum = comp[0];
-		let stm = objStmCache.get(stmNum);
-		if (stm === undefined) {
-			const stmAt = offsets.get(stmNum);
-			if (stmAt === undefined) return null;
-			const bytes = await reader.read(stmNum, stmAt);
-			stm = bytes ? await parseObjStm(bytes, stmNum) : null;
-			objStmCache.set(stmNum, stm);
-		}
+		const stm = await loadObjStm(comp[0]);
 		return stm?.get(num) ?? null;
 	};
 	const readManyTexts = async (nums: number[]): Promise<(string | null)[]> => {
 		const directFetch: [number, number][] = [];
 		const seenDirect = new Set<number>();
-		const stmFetch: [number, number][] = [];
+		const stmNums: number[] = [];
 		const seenStm = new Set<number>();
 		for (const num of nums) {
 			const direct = offsets.get(num);
@@ -908,32 +909,26 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				}
 			} else {
 				const comp = compressed?.get(num);
-				if (comp && !objStmCache.has(comp[0]) && !seenStm.has(comp[0])) {
-					const stmAt = offsets.get(comp[0]);
-					if (stmAt !== undefined) {
-						seenStm.add(comp[0]);
-						stmFetch.push([comp[0], stmAt]);
-					}
+				if (comp && !seenStm.has(comp[0])) {
+					seenStm.add(comp[0]);
+					stmNums.push(comp[0]);
 				}
 			}
 		}
 		// Fetch uncached /ObjStm containers through `reader.read` (64 KiB) rather than 4 KiB `readMany` so multi-ObjStm trees don't truncate.
-		const [directBytes, stmBytesList] = await Promise.all([
+		const [directBytes, stmMaps] = await Promise.all([
 			directFetch.length ? reader.readMany(directFetch) : Promise.resolve([] as (Uint8Array | null)[]),
-			Promise.all(stmFetch.map(([id, at]) => reader.read(id, at))),
+			Promise.all(stmNums.map((id) => loadObjStm(id))),
 		]);
 		const directMap = new Map<number, Uint8Array | null>();
 		for (let i = 0; i < directFetch.length; i++) directMap.set(directFetch[i]![0], directBytes[i] ?? null);
-		for (let i = 0; i < stmFetch.length; i++) {
-			const [id] = stmFetch[i]!;
-			const bytes = stmBytesList[i] ?? null;
-			objStmCache.set(id, bytes ? await parseObjStm(bytes, id) : null);
-		}
+		const resolvedStms = new Map<number, Map<number, string> | null>();
+		for (let i = 0; i < stmNums.length; i++) resolvedStms.set(stmNums[i]!, stmMaps[i] ?? null);
 		return nums.map((num) => {
 			const direct = directMap.get(num);
 			if (direct) return objectText(direct, num);
 			const comp = compressed?.get(num);
-			return comp ? (objStmCache.get(comp[0])?.get(num) ?? null) : null;
+			return comp ? (resolvedStms.get(comp[0])?.get(num) ?? null) : null;
 		});
 	};
 
@@ -1164,18 +1159,78 @@ export async function pagePathResources(
 		return null;
 	};
 
-	const collectResources = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null) => {
-		if (depth > 2) return;
+	interface ResourceNode {
+		fontRef?: number;
+		fontText: string | null;
+		xoRefs: number[];
+		imageMasks: number[];
+		children: ResourceNode[];
+	}
+
+	const fetchResourceTree = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null): Promise<ResourceNode | null> => {
+		if (depth > 2) return null;
 		const resSpec = extractTopLevelKey(dictText, "Resources") ?? fallbackRes;
 		const resText = await resolveDict(resSpec);
-		if (!resText) return;
+		if (!resText) return null;
 		const resFields = scanTopLevelDict(resText, RES_KEYS);
 		const xoSpec = resFields.get("XObject") ?? null;
 		const fontSpec = resFields.get("Font") ?? null;
 		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
-		if (fontSpec?.ref !== undefined) addFontStream(fontSpec.ref);
-		if (fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
-			const fontEntries = scanTopLevelDict(fontText);
+		const xoRefs: number[] = [];
+		const seenLocal = new Set<number>();
+		if (xoText) {
+			for (const m of stripStrings(xoText).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+				const id = Number(m[1]);
+				if (seenLocal.has(id)) continue;
+				seenLocal.add(id);
+				xoRefs.push(id);
+				if (xoRefs.length >= MAX_XOBJECT_REFS) break;
+			}
+		}
+		const imageMasks: number[] = [];
+		let children: ResourceNode[] = [];
+		if (depth < 2 && xoRefs.length > 0 && !(depth === 1 && xoRefs.length > MAX_FORM_PROBES_NESTED)) {
+			const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
+			const toProbe: [number, number][] = [];
+			for (let i = 0; i < xoRefs.length && toProbe.length < probeLimit; i++) {
+				const id = xoRefs[i]!;
+				const off = xref.offsets.get(id);
+				if (off !== undefined) toProbe.push([id, off]);
+			}
+			if (toProbe.length > 0) {
+				const headers = await headerReader(toProbe);
+				const nestedForms: string[] = [];
+				for (let i = 0; i < toProbe.length; i++) {
+					const raw = headers[i];
+					if (!raw) continue;
+					const text = objectText(raw, toProbe[i]![0]);
+					if (!text) continue;
+					const head = extractDict(text);
+					if (!head) continue;
+					const cleanHead = stripStrings(head.dict);
+					if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
+						nestedForms.push(head.dict);
+					} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
+						for (const maskKey of ["SMask", "Mask"] as const) {
+							const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
+							if (maskRef !== undefined) imageMasks.push(maskRef);
+						}
+					}
+				}
+				if (nestedForms.length > 0) {
+					const resolved = await Promise.all(nestedForms.map((dict) => fetchResourceTree(dict, depth + 1, null)));
+					children = resolved.filter((n): n is ResourceNode => n !== null);
+				}
+			}
+		}
+		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontText, xoRefs, imageMasks, children };
+	};
+
+	const applyResourceTree = (node: ResourceNode | null) => {
+		if (!node) return;
+		if (node.fontRef !== undefined) addFontStream(node.fontRef);
+		if (node.fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
+			const fontEntries = scanTopLevelDict(node.fontText);
 			for (const entry of fontEntries.values()) {
 				if (visitedFont.size + inlineFontDicts.length >= MAX_FONT_REFS) break;
 				if (entry.ref !== undefined) {
@@ -1188,55 +1243,25 @@ export async function pagePathResources(
 				}
 			}
 		}
-		if (!xoText || visitedXObj.size >= MAX_XOBJECT_REFS) return;
-		const cleanXo = stripStrings(xoText);
-		const newRefs: number[] = [];
-		for (const m of cleanXo.matchAll(/(\d+)\s+\d+\s+R\b/g)) {
-			const id = Number(m[1]);
-			if (visitedXObj.has(id)) continue;
-			visitedXObj.add(id);
-			newRefs.push(id);
-			const sp = spanOf(id);
-			if (sp) xobjSpans.push(sp);
-			if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
-		}
-		if (depth >= 2 || newRefs.length === 0) return;
-		// Probe headers in parallel to discover nested /Subtype /Form XObjects (e.g. embedded LaTeX figures)
-		// and image /SMask / /Mask streams without extra round trips.
-		if (depth === 1 && newRefs.length > MAX_FORM_PROBES_NESTED) return;
-		const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
-		const toProbe: [number, number][] = [];
-		for (let i = 0; i < newRefs.length && toProbe.length < probeLimit; i++) {
-			const id = newRefs[i]!;
-			const off = xref.offsets.get(id);
-			if (off !== undefined) toProbe.push([id, off]);
-		}
-		if (toProbe.length === 0) return;
-		const headers = await headerReader(toProbe);
-		for (let i = 0; i < toProbe.length; i++) {
-			const raw = headers[i];
-			if (!raw) continue;
-			const text = objectText(raw, toProbe[i]![0]);
-			if (!text) continue;
-			const head = extractDict(text);
-			if (!head) continue;
-			const cleanHead = stripStrings(head.dict);
-			if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
-				await collectResources(head.dict, depth + 1, null);
-			} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
-				for (const maskKey of ["SMask", "Mask"] as const) {
-					const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
-					if (maskRef !== undefined && !visitedXObj.has(maskRef) && visitedXObj.size < MAX_XOBJECT_REFS) {
-						visitedXObj.add(maskRef);
-						const sp = spanOf(maskRef);
-						if (sp) xobjSpans.push(sp);
-					}
-				}
+		if (visitedXObj.size < MAX_XOBJECT_REFS) {
+			for (const id of node.xoRefs) {
+				if (visitedXObj.has(id)) continue;
+				visitedXObj.add(id);
+				const sp = spanOf(id);
+				if (sp) xobjSpans.push(sp);
+				if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
+			}
+			for (const maskRef of node.imageMasks) {
+				if (visitedXObj.has(maskRef) || visitedXObj.size >= MAX_XOBJECT_REFS) continue;
+				visitedXObj.add(maskRef);
+				const sp = spanOf(maskRef);
+				if (sp) xobjSpans.push(sp);
 			}
 		}
+		for (const child of node.children) applyResourceTree(child);
 	};
 
-	await collectResources(pageText, 0, walked.inheritedResources);
+	applyResourceTree(await fetchResourceTree(pageText, 0, walked.inheritedResources));
 
 	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
 	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.

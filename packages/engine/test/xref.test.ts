@@ -965,3 +965,151 @@ test("pagePathResources prefetches simple, Type0 CID, inline, ObjStm, and nested
 	assert.ok(advReadManyBatches >= 2, `adversarial cyclic font test must execute Stage 2 (got ${advReadManyBatches} batches)`);
 	assert.ok(ms < 50, `64x14KiB + 200 cyclic fonts took ${ms.toFixed(2)}ms (budget 50ms)`);
 });
+
+test("pagePathResources resolves sibling nested Form XObjects concurrently and deduplicates concurrent ObjStm loads", async () => {
+	// 4 sibling Form XObjects (objs 10..13), each referencing an indirect /Resources dict (20..23) -> /XObject image (30..33).
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F0 10 0 R /F1 11 0 R /F2 12 0 R /F3 13 0 R >> >> >>"],
+		[4, "<< /Length 16 >>\nstream\n0123456789abcdef\nendstream"],
+	];
+	for (let k = 0; k < 4; k++) {
+		objects.push([10 + k, `<< /Type /XObject /Subtype /Form /Resources ${20 + k} 0 R /Length 4 >>\nstream\ntest\nendstream`]);
+		objects.push([20 + k, `<< /XObject << /Im${k} ${30 + k} 0 R >> >>`]);
+		objects.push([30 + k, `<< /Type /XObject /Subtype /Image /Length 100 >>\nstream\n${"x".repeat(100)}\nendstream`]);
+	}
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const res = await pagePathResources(
+		xref,
+		0,
+		{
+			read: async (id, off) => {
+				if (id >= 20 && id <= 23) {
+					inFlight++;
+					if (inFlight > maxInFlight) maxInFlight = inFlight;
+					await new Promise((r) => setTimeout(r, 8));
+					inFlight--;
+				}
+				return bytes.subarray(off, off + 65536);
+			},
+			readMany: async (objs) => objs.map(([, off]) => bytes.subarray(off, off + 4096)),
+			readHeaders: async (objs) => objs.map(([, off]) => bytes.subarray(off, off + 16384)),
+		},
+		{ fileLength: bytes.length, completeXref: true, xrefOffset: startxref, coalesceGap: 0 },
+	);
+	assert.ok(res);
+	assert.equal(maxInFlight, 4, `all 4 sibling Form /Resources reads must overlap in parallel, got maxInFlight=${maxInFlight}`);
+	for (let k = 0; k < 4; k++) {
+		const off = offsets.get(30 + k)!;
+		assert.ok(res.spans.some(([s, e]) => s <= off && e > off), `child image ${30 + k} covered`);
+	}
+
+	// Concurrent sibling Form XObjects whose indirect /Resources live in the same ObjStm must only read that ObjStm once.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const stmEntries: [number, string][] = [
+		[20, "<< /XObject << /Im0 30 0 R >> >>"],
+		[21, "<< /XObject << /Im1 31 0 R >> >>"],
+	];
+	let hdr = "";
+	let body = "";
+	for (const [id, text] of stmEntries) {
+		hdr += `${id} ${body.length} `;
+		body += `${text}\n`;
+	}
+	const defl = new Uint8Array(deflateSync(enc(hdr + body)));
+	const stmHead = enc(`50 0 obj\n<< /Type /ObjStm /N 2 /First ${hdr.length} /Filter /FlateDecode /Length ${defl.length} >>\nstream\n`);
+	const stmTail = enc(`\nendstream\nendobj\n`);
+	const stmBuf = new Uint8Array(stmHead.length + defl.length + stmTail.length);
+	stmBuf.set(stmHead, 0);
+	stmBuf.set(defl, stmHead.length);
+	stmBuf.set(stmTail, stmHead.length + defl.length);
+	const rawBodies = new Map<number, Uint8Array>([
+		[1, enc("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")],
+		[2, enc("2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n")],
+		[3, enc("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F0 10 0 R /F1 11 0 R >> >> >>\nendobj\n")],
+		[4, enc("4 0 obj\n<< /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[10, enc("10 0 obj\n<< /Type /XObject /Subtype /Form /Resources 20 0 R /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[11, enc("11 0 obj\n<< /Type /XObject /Subtype /Form /Resources 21 0 R /Length 4 >>\nstream\ntest\nendstream\nendobj\n")],
+		[50, stmBuf],
+	]);
+	let stmReads = 0;
+	const stmRes = await pagePathResources(
+		{
+			offsets: new Map([[1, 100], [2, 200], [3, 300], [4, 400], [10, 500], [11, 700], [50, 1000], [30, 3000], [31, 4000]]),
+			compressed: new Map<number, [number, number]>([[20, [50, 0]], [21, [50, 1]]]),
+			trailer: "<< /Root 1 0 R >>",
+		},
+		0,
+		{
+			read: async (id) => {
+				if (id === 50) {
+					stmReads++;
+					await new Promise((r) => setTimeout(r, 8));
+				}
+				return rawBodies.get(id) ?? null;
+			},
+			readMany: async (objs) => objs.map(([id]) => rawBodies.get(id) ?? null),
+			readHeaders: async (objs) => objs.map(([id]) => rawBodies.get(id) ?? null),
+		},
+		{ fileLength: 5000, completeXref: true, coalesceGap: 0 },
+	);
+	assert.ok(stmRes);
+	assert.equal(stmReads, 1, `concurrent Form XObjects sharing ObjStm 50 must read it once, got ${stmReads}`);
+	assert.ok(stmRes.spans.some(([s, e]) => s <= 3000 && e > 3000), "image 30 covered");
+	assert.ok(stmRes.spans.some(([s, e]) => s <= 4000 && e > 4000), "image 31 covered");
+
+	// Deterministic cap application: two sibling Forms with 200 images each (exceeding MAX_XOBJECT_REFS=256)
+	// must cover the exact same document-order subset [200, 54] regardless of which sibling read resolves first.
+	const detObjs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+		[3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F0 10 0 R /F1 11 0 R >> >> >>"],
+		[4, "<< /Length 4 >>\nstream\ntest\nendstream"],
+		[10, "<< /Type /XObject /Subtype /Form /Resources 20 0 R /Length 4 >>\nstream\ntest\nendstream"],
+		[11, "<< /Type /XObject /Subtype /Form /Resources 21 0 R /Length 4 >>\nstream\ntest\nendstream"],
+		[20, `<< /XObject << ${Array.from({ length: 200 }, (_, i) => `/A${i} ${100 + i} 0 R`).join(" ")} >> >>`],
+		[21, `<< /XObject << ${Array.from({ length: 200 }, (_, i) => `/B${i} ${400 + i} 0 R`).join(" ")} >> >>`],
+		...Array.from({ length: 200 }, (_, i): [number, string] => [100 + i, "<< /Length 4 >>\nstream\naaaa\nendstream"]),
+		...Array.from({ length: 200 }, (_, i): [number, string] => [400 + i, "<< /Length 4 >>\nstream\nbbbb\nendstream"]),
+	];
+	const det = pdf(detObjs, 1);
+	const detStart = findStartxref(det.bytes)!;
+	const detXref = parseXref(det.bytes, 0, detStart)!;
+	const runDet = async (delayId: number) => {
+		const r = await pagePathResources(
+			detXref,
+			0,
+			{
+				read: async (id, off) => {
+					if (id === delayId) await new Promise((res) => setTimeout(res, 10));
+					return det.bytes.subarray(off, off + 65536);
+				},
+				readMany: async (objs) => objs.map(([, off]) => det.bytes.subarray(off, off + 4096)),
+				readHeaders: async (objs) => objs.map(([, off]) => det.bytes.subarray(off, off + 16384)),
+			},
+			{ fileLength: det.bytes.length, completeXref: true, xrefOffset: detStart, coalesceGap: 0 },
+		);
+		assert.ok(r);
+		const covA = Array.from({ length: 200 }, (_, i) => det.offsets.get(100 + i)!).filter((o) => r.spans.some(([s, e]) => s <= o && e > o)).length;
+		const covB = Array.from({ length: 200 }, (_, i) => det.offsets.get(400 + i)!).filter((o) => r.spans.some(([s, e]) => s <= o && e > o)).length;
+		return [covA, covB];
+	};
+	assert.deepEqual(await runDet(20), [200, 54], "delaying sibling 0 must still apply MAX_XOBJECT_REFS in document order [200, 54]");
+	assert.deepEqual(await runDet(21), [200, 54], "delaying sibling 1 must produce identical [200, 54]");
+
+	// planMissingRuns: bridged runs must never exceed RANGE_MAX_RUN (1 MiB) even when contiguous granules follow the gap.
+	const { planMissingRuns, RANGE_MAX_RUN, RANGE_GRANULE } = await import("../src/range.ts");
+	const granules: number[] = [];
+	for (let s = 0; s < 512 * 1024; s += RANGE_GRANULE) granules.push(s);
+	for (let s = 512 * 1024 + RANGE_GRANULE; s < 2 * 1024 * 1024; s += RANGE_GRANULE) granules.push(s);
+	const runs = planMissingRuns(granules, 4 * 1024 * 1024, () => false);
+	assert.ok(runs.length >= 2, `bridged 2 MiB span must split at RANGE_MAX_RUN, got ${JSON.stringify(runs)}`);
+	for (const [s, e] of runs) {
+		assert.ok(e - s <= RANGE_MAX_RUN, `bridged run [${s}, ${e}) (${e - s}B) must not exceed RANGE_MAX_RUN (${RANGE_MAX_RUN}B)`);
+	}
+});
