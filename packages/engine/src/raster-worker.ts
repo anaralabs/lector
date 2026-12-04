@@ -15,7 +15,7 @@ import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureD
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit } from "./raster-pool";
 import { ONLINE_WAIT_MS, retryingSync, untilOnline } from "./retry";
-import { capWasmMemory, isOutOfMemory, trapKind } from "./wasm-trap";
+import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
 
 const FPDF_ANNOT = 0x01;
 const FPDF_REVERSE_BYTE_ORDER = 0x10; // RGBA instead of BGRA
@@ -868,7 +868,7 @@ function initForm() {
 	if (form) P.FPDF_SetFormFieldHighlightAlpha(form, 0);
 }
 
-type OpenFailure = { code: ErrorCode | "trap"; message: string; detail?: LoadFailureDetail };
+type OpenFailure = { code: ErrorCode | "trap"; message: string; detail?: LoadFailureDetail; trap?: TrapKind };
 type OpenResult = { pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; sizesMs: number };
 
 /** One open from the source as it is. A trap leaves this PDFium unusable: only a fresh instance may run after it. */
@@ -905,11 +905,11 @@ function attemptOpen(password: string | undefined): OpenResult | OpenFailure {
 		const sizesMs = performance.now() - st0;
 		return { pageCount, sizes, info: readInfo(password), sizesMs };
 	} catch (err) {
-		const kind = trapKind(err);
+		const kind = trapKind(err) ?? (isOutOfMemory(err) ? "oom" : null);
 		if (!kind) throw err;
 		doc = 0;
 		form = 0;
-		return { code: "trap", message: `lector-engine: PDFium ${kind} in ${op} while opening the document: ${String((err as Error)?.message ?? err)}` };
+		return { code: "trap", trap: kind, message: `lector-engine: PDFium ${kind} in ${op} while opening the document: ${String((err as Error)?.message ?? err)}` };
 	}
 }
 
@@ -973,6 +973,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 			P.PDFiumExt_Init();
 		} catch (err) {
 			console.error(err);
+			if (isOutOfMemory(err)) failure.trap = "oom";
 			return false;
 		}
 		return true;
@@ -1054,14 +1055,14 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 	let result = tryOpen(password);
 	if ("code" in result && (await startOver(result))) result = tryOpen(password);
 	if ("code" in result) {
-		const { code, message, detail } = result;
+		const { code, message, detail, trap } = result;
 		if (code === "fetch" && !waitedOnline && navigator.onLine === false) {
 			void untilOnline(ONLINE_WAIT_MS).then(() => {
 				if (!doc) void loadDocument(password, true);
 			});
 			return;
 		}
-		send({ t: "error", message, code: code === "trap" ? "wasm-trap" : code, phase: "document-load", detail });
+		send({ t: "error", message, code: code === "trap" ? "wasm-trap" : code, phase: "document-load", detail, ...(trap && { trap }) });
 		return;
 	}
 	openedPassword = password;
@@ -1182,8 +1183,8 @@ async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, 
 			sharedModuleUsed = true;
 			return { instance, module: compiled };
 		} catch (err) {
-			// out of memory will not improve by compiling again
-			if (err instanceof RangeError) throw err;
+			// out of memory will not improve by compiling again (Firefox can throw a bare string, not RangeError)
+			if (isOutOfMemory(err)) throw err;
 		}
 	}
 	for (let attempt = 0; ; attempt++) {
@@ -1191,7 +1192,11 @@ async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, 
 		try {
 			const res = await fetch(wasmUrl, { credentials: "same-origin" });
 			if (!res.ok) throw res.status >= 500 ? new RetryableHttpError(`HTTP ${res.status}`) : new Error(`HTTP ${res.status}`);
-			if (memoryCap) return await WebAssembly.instantiate(capWasmMemory(new Uint8Array(await res.arrayBuffer()), memoryCap), imports);
+			if (memoryCap) {
+				const { source, cap } = await instantiateCappedWasm(new Uint8Array(await res.arrayBuffer()), imports, memoryCap);
+				memoryCap = cap;
+				return source;
+			}
 			const streaming = typeof WebAssembly.instantiateStreaming === "function" && res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
 			return streaming ? await WebAssembly.instantiateStreaming(res, imports) : await WebAssembly.instantiate(await res.arrayBuffer(), imports);
 		} catch (err) {
@@ -1205,8 +1210,8 @@ async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, 
 let wasmUrl = "";
 /** wasm pages PDFium's memory may grow to, below what the binary declares (`lowMemory` workers) */
 let memoryCap = 0;
-/** 1GB: a smaller address-space reservation where the browser could not reserve the default */
-const LOW_MEMORY_PAGES = 16384;
+/** 1GB starting ceiling for `lowMemory` workers; `instantiateCappedWasm` steps down on OOM */
+const LOW_MEMORY_PAGES = LOW_MEMORY_CAPS[0]!;
 /** the compiled module, so a fresh instance after a trap needs no download */
 let wasmModule: WebAssembly.Module | undefined;
 let wasmMs: number | undefined;
@@ -1428,7 +1433,8 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 	if (m.t !== "init") return;
 	open(m).catch((err) => {
 		const message = String((err as Error)?.stack ?? err);
-		if (port) send({ t: "error", message, code: trapKind(err) ? "wasm-trap" : "unknown", phase: "document-load" });
+		const { code, trap } = classifyOpenError(err);
+		if (port) send({ t: "error", message, code, phase: "document-load", ...(trap && { trap }) });
 		else console.error(message);
 	});
 };
