@@ -17,6 +17,44 @@ export function isOutOfMemory(err: unknown): boolean {
 	return trapKind(err) === "oom" || /out of memory|could not allocate|allocation failed/i.test(String((err as Error)?.message ?? err));
 }
 
+/** Stepped wasm page ceilings (`1GB → 512MB → 256MB → 128MB`) tried on a single downloaded binary when `lowMemory` is active. */
+export const LOW_MEMORY_CAPS: readonly number[] = [16384, 8192, 4096, 2048];
+
+/**
+ * Instantiates `bytes` with `capWasmMemory`, stepping down through `LOW_MEMORY_CAPS`
+ * starting at `initialCap` whenever instantiation throws an OOM error. Returns the
+ * winning cap alongside the instantiated source so subsequent restarts reuse it.
+ */
+export async function instantiateCappedWasm(
+	bytes: Uint8Array<ArrayBuffer>,
+	imports: WebAssembly.Imports,
+	initialCap = LOW_MEMORY_CAPS[0]!,
+	instantiate: (buf: Uint8Array<ArrayBuffer>, imp: WebAssembly.Imports) => Promise<WebAssembly.WebAssemblyInstantiatedSource> = (buf, imp) =>
+		WebAssembly.instantiate(buf, imp),
+): Promise<{ source: WebAssembly.WebAssemblyInstantiatedSource; cap: number }> {
+	const caps = LOW_MEMORY_CAPS.filter((c) => c <= initialCap);
+	if (caps.length === 0 || caps[0] !== initialCap) caps.unshift(initialCap);
+	let lastErr: unknown;
+	for (const cap of caps) {
+		try {
+			const source = await instantiate(capWasmMemory(bytes, cap), imports);
+			return { source, cap };
+		} catch (err) {
+			lastErr = err;
+			if (!isOutOfMemory(err)) throw err;
+		}
+	}
+	throw lastErr;
+}
+
+/** Classifies an unhandled `open()` rejection in a raster worker into a typed error payload. */
+export function classifyOpenError(err: unknown): { code: "wasm-trap" | "unknown"; trap?: TrapKind } {
+	const kind = trapKind(err);
+	if (kind) return { code: "wasm-trap", trap: kind };
+	if (isOutOfMemory(err)) return { code: "wasm-trap", trap: "oom" };
+	return { code: "unknown" };
+}
+
 /**
  * `bytes` with its memory's maximum lowered to `pages` (never below its
  * initial size), rewritten in place: the new limit is padded to the old

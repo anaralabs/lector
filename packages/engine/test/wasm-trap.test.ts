@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { capWasmMemory, isOutOfMemory, trapKind } from "../src/wasm-trap.ts";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { RasterPool } from "../src/raster-pool.ts";
+import { capWasmMemory, classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, trapKind } from "../src/wasm-trap.ts";
 
 test("WebAssembly traps, aborts and allocation failures are told apart from ordinary errors", () => {
 	assert.equal(trapKind(new WebAssembly.RuntimeError("unreachable")), "trap");
@@ -69,4 +71,356 @@ test("PDFium's memory ceiling can be lowered without recompiling the glue", asyn
 	assert.deepEqual(memoryLimits(capWasmMemory(wasm, 1)), [initial, initial], "never below the initial size");
 	assert.equal(capWasmMemory(wasm, 40000), wasm, "a higher cap changes nothing");
 	assert.deepEqual(memoryLimits(wasm), [initial, 32768], "the input is untouched");
+});
+
+test("instantiateCappedWasm steps down through LOW_MEMORY_CAPS on Firefox-style OOM without re-fetching", async () => {
+	const wasm = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const seen: number[] = [];
+	const fakeSource = { instance: {} as WebAssembly.Instance, module: {} as WebAssembly.Module };
+	const result = await instantiateCappedWasm(wasm, {}, LOW_MEMORY_CAPS[0], async (buf) => {
+		const [, max] = memoryLimits(buf);
+		seen.push(max!);
+		// Simulate 32-bit/fragmented Firefox Windows rejecting 1GB and 512MB with a bare OOM string.
+		if (max! > 4096) throw "out of memory";
+		assert.ok(WebAssembly.validate(buf));
+		return fakeSource;
+	});
+	assert.deepEqual(seen, [16384, 8192, 4096]);
+	assert.equal(result.cap, 4096);
+	assert.equal(result.source, fakeSource);
+});
+
+test("instantiateCappedWasm fails immediately on non-OOM errors and rethrows when every cap OOMs", async () => {
+	const wasm = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	let calls = 0;
+	await assert.rejects(
+		instantiateCappedWasm(wasm, {}, LOW_MEMORY_CAPS[0], async () => {
+			calls++;
+			throw new WebAssembly.CompileError("bad module");
+		}),
+		/bad module/,
+	);
+	assert.equal(calls, 1);
+
+	const tried: number[] = [];
+	await assert.rejects(
+		instantiateCappedWasm(wasm, {}, 8192, async (buf) => {
+			tried.push(memoryLimits(buf)[1]!);
+			throw "out of memory";
+		}),
+		(err) => err === "out of memory",
+	);
+	assert.deepEqual(tried, [8192, 4096, 2048]);
+});
+
+test("classifyOpenError preserves Firefox bare-string OOM as wasm-trap/oom", () => {
+	assert.deepEqual(classifyOpenError("out of memory"), { code: "wasm-trap", trap: "oom" });
+	assert.deepEqual(classifyOpenError(new RangeError("Out of memory")), { code: "wasm-trap", trap: "oom" });
+	assert.deepEqual(classifyOpenError(new WebAssembly.RuntimeError("unreachable")), { code: "wasm-trap", trap: "trap" });
+	assert.deepEqual(classifyOpenError(new Error("unexpected")), { code: "unknown" });
+});
+
+async function makeTinyPdf(): Promise<Uint8Array<ArrayBuffer>> {
+	const { PDFDocument } = createRequire(import.meta.url)("pdf-lib");
+	const doc = await PDFDocument.create();
+	doc.addPage([612, 792]);
+	return new Uint8Array(await doc.save());
+}
+
+/** Runs the built `dist/raster-worker.js` in the same V8 realm with controllable WASM instantiation, fetch, and port cleanup. */
+function spawnBuiltRasterWorker(opts: {
+	wasmBytes: Uint8Array<ArrayBuffer>;
+	onInstantiate: (
+		source: BufferSource | WebAssembly.Module,
+		imports: WebAssembly.Imports,
+		real: typeof WebAssembly.instantiate,
+	) => Promise<WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance>;
+}) {
+	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
+	let fetches = 0;
+	const posted: unknown[] = [];
+	const trackedPorts: MessagePort[] = [];
+	const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
+	const trackedIntervals = new Set<ReturnType<typeof setInterval>>();
+	const trackedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+		const id = setTimeout(() => {
+			trackedTimers.delete(id);
+			fn(...args);
+		}, ms);
+		trackedTimers.add(id);
+		return id;
+	}) as typeof setTimeout;
+	const trackedClearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+		trackedTimers.delete(id);
+		clearTimeout(id);
+	}) as typeof clearTimeout;
+	const trackedSetInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+		const id = setInterval(fn, ms, ...args);
+		trackedIntervals.add(id);
+		return id;
+	}) as typeof setInterval;
+	const trackedClearInterval = ((id: ReturnType<typeof setInterval>) => {
+		trackedIntervals.delete(id);
+		clearInterval(id);
+	}) as typeof clearInterval;
+	class TrackedMessageChannel extends MessageChannel {
+		constructor() {
+			super();
+			trackedPorts.push(this.port1, this.port2);
+		}
+	}
+	class SyncBlob {
+		private data: Uint8Array<ArrayBuffer>;
+		readonly size: number;
+		constructor(bytes: Uint8Array<ArrayBuffer>) {
+			this.data = bytes;
+			this.size = bytes.byteLength;
+		}
+		slice(start = 0, end = this.size) {
+			return new SyncBlob(this.data.slice(start, end));
+		}
+		async arrayBuffer() {
+			return this.data.slice().buffer;
+		}
+		_bytes() {
+			return this.data;
+		}
+	}
+	class FakeFileReaderSync {
+		readAsArrayBuffer(blob: SyncBlob) {
+			return blob._bytes().slice().buffer;
+		}
+	}
+	const fakeWebAssembly = {
+		Module: WebAssembly.Module,
+		Instance: WebAssembly.Instance,
+		Memory: WebAssembly.Memory,
+		Table: WebAssembly.Table,
+		CompileError: WebAssembly.CompileError,
+		LinkError: WebAssembly.LinkError,
+		RuntimeError: WebAssembly.RuntimeError,
+		validate: WebAssembly.validate.bind(WebAssembly),
+		compile: WebAssembly.compile.bind(WebAssembly),
+		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) =>
+			opts.onInstantiate(src, imports, WebAssembly.instantiate.bind(WebAssembly)),
+	};
+	const fakeSelf: Record<string, unknown> = {
+		postMessage: (m: unknown) => posted.push(m),
+		onmessage: null as ((ev: MessageEvent) => void) | null,
+		location: { href: "https://example.test/raster-worker.js" },
+	};
+	fakeSelf.self = fakeSelf;
+	const fakeFetch = async () => {
+		fetches++;
+		return {
+			ok: true,
+			status: 200,
+			headers: new Headers({ "Content-Type": "application/wasm" }),
+			arrayBuffer: async () => opts.wasmBytes.slice().buffer,
+		};
+	};
+	const fakeConsole = { ...console, error: () => {} };
+	const runner = new Function(
+		"self",
+		"fetch",
+		"WebAssembly",
+		"MessageChannel",
+		"FileReaderSync",
+		"console",
+		"location",
+		"setTimeout",
+		"clearTimeout",
+		"setInterval",
+		"clearInterval",
+		workerSource,
+	);
+	runner(
+		fakeSelf,
+		fakeFetch,
+		fakeWebAssembly,
+		TrackedMessageChannel,
+		FakeFileReaderSync,
+		fakeConsole,
+		fakeSelf.location,
+		trackedSetTimeout,
+		trackedClearTimeout,
+		trackedSetInterval,
+		trackedClearInterval,
+	);
+	return {
+		blob(bytes: Uint8Array<ArrayBuffer>) {
+			return new SyncBlob(bytes);
+		},
+		get fetches() {
+			return fetches;
+		},
+		send(data: unknown) {
+			(fakeSelf.onmessage as (ev: MessageEvent) => void)({ data } as MessageEvent);
+		},
+		dispose() {
+			for (const id of trackedTimers) clearTimeout(id);
+			trackedTimers.clear();
+			for (const id of trackedIntervals) clearInterval(id);
+			trackedIntervals.clear();
+			for (const p of trackedPorts) p.close();
+		},
+	};
+}
+
+test("built raster-worker steps down lowMemory caps on one fetch and triggers RasterPool lowMemory restart on OOM", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+
+	// 1. Default worker hits Firefox bare-string OOM -> RasterPool restarts the last lane with lowMemory=true.
+	// 2. The lowMemory worker fetches pdfium.wasm once, steps down 16384 -> 8192 -> 4096, and opens the PDF.
+	const ch0 = new MessageChannel();
+	const openPorts: MessagePort[] = [ch0.port1];
+	const workers: ReturnType<typeof spawnBuiltRasterWorker>[] = [];
+	const pool = new RasterPool([ch0.port2]);
+	const restarts: { index: number; lowMemory: boolean }[] = [];
+	const errors: { message: string; code: string; phase: string }[] = [];
+	let openedPages = 0;
+	let lowMemWorker: ReturnType<typeof spawnBuiltRasterWorker> | null = null;
+	const seenCaps: number[] = [];
+
+	const done = new Promise<void>((resolve, reject) => {
+		pool.onError = (message, code, phase) => {
+			errors.push({ message, code, phase });
+			reject(new Error(`unexpected pool error: ${code}/${phase} ${message}`));
+		};
+		pool.onOpened = (pageCount) => {
+			openedPages = pageCount;
+			resolve();
+		};
+		pool.onRestart = (index, lowMemory) => {
+			restarts.push({ index, lowMemory });
+			const ch1 = new MessageChannel();
+			openPorts.push(ch1.port1);
+			pool.replace(index, ch1.port2);
+			lowMemWorker = spawnBuiltRasterWorker({
+				wasmBytes,
+				onInstantiate: async (src, imports, real) => {
+					const buf = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
+					const [, max] = memoryLimits(buf);
+					seenCaps.push(max!);
+					if (max! > 4096) throw "out of memory";
+					return real(buf, imports);
+				},
+			});
+			workers.push(lowMemWorker);
+			lowMemWorker.send({
+				t: "init",
+				source: { kind: "blob", blob: lowMemWorker.blob(pdfBytes) },
+				port: ch1.port1,
+				wasmUrl: "https://example.test/pdfium.wasm",
+				sizes: { all: true },
+				lowMemory,
+			});
+		};
+	});
+
+	const firstWorker = spawnBuiltRasterWorker({
+		wasmBytes,
+		onInstantiate: async () => {
+			throw "out of memory";
+		},
+	});
+	workers.push(firstWorker);
+	firstWorker.send({
+		t: "init",
+		source: { kind: "blob", blob: firstWorker.blob(pdfBytes) },
+		port: ch0.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		sizes: { all: true },
+	});
+
+	try {
+		await done;
+	} finally {
+		pool.dispose();
+		for (const p of openPorts) p.close();
+		for (const w of workers) w.dispose();
+	}
+	assert.deepEqual(errors, []);
+	assert.deepEqual(restarts, [{ index: 0, lowMemory: true }]);
+	assert.equal(lowMemWorker!.fetches, 1, "lowMemory cap ladder must reuse one fetched binary");
+	assert.deepEqual(seenCaps, [16384, 8192, 4096]);
+	assert.equal(openedPages, 1);
+});
+
+test("built raster-worker preserves trap: oom through attemptOpen and startOver into RasterPool lowMemory restart", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+
+	for (const mode of ["attemptOpen-oom", "startOver-oom"] as const) {
+		const ch = new MessageChannel();
+		const sentErrors: Record<string, unknown>[] = [];
+		const origPost = ch.port1.postMessage.bind(ch.port1);
+		ch.port1.postMessage = ((msg: unknown, ...rest: unknown[]) => {
+			if (msg && typeof msg === "object" && (msg as { t?: string }).t === "error") {
+				sentErrors.push(msg as Record<string, unknown>);
+			}
+			return (origPost as (...a: unknown[]) => void)(msg, ...rest);
+		}) as typeof ch.port1.postMessage;
+		const pool = new RasterPool([ch.port2]);
+		const restarts: { index: number; lowMemory: boolean }[] = [];
+		const fatal: string[] = [];
+
+		const restarted = new Promise<void>((resolve, reject) => {
+			pool.onError = (message, code, phase) => {
+				fatal.push(`${code}/${phase}: ${message}`);
+				reject(new Error(`unexpected fatal error in ${mode}: ${code}/${phase}: ${message}`));
+			};
+			pool.onRestart = (index, lowMemory) => {
+				restarts.push({ index, lowMemory });
+				resolve();
+			};
+		});
+
+		let instantiateCount = 0;
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			onInstantiate: async (src, imports, real) => {
+				instantiateCount++;
+				if (mode === "startOver-oom" && instantiateCount === 2) {
+					throw "out of memory";
+				}
+				const res = await real(src as BufferSource, imports);
+				const inst = "instance" in res ? res.instance : res;
+				const wrappedExports = Object.assign({}, inst.exports, {
+					FPDF_LoadCustomDocument: () => {
+						if (mode === "attemptOpen-oom") throw new RangeError("Array buffer allocation failed");
+						throw new WebAssembly.RuntimeError("unreachable");
+					},
+				});
+				const wrappedInstance = Object.create(WebAssembly.Instance.prototype, {
+					exports: { value: wrappedExports },
+				}) as WebAssembly.Instance;
+				return "instance" in res ? { instance: wrappedInstance, module: res.module } : wrappedInstance;
+			},
+		});
+
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+
+		try {
+			await restarted;
+		} finally {
+			pool.dispose();
+			ch.port1.close();
+			worker.dispose();
+		}
+		assert.equal(instantiateCount, 2, `${mode}: expected initial load + startOver re-instantiation`);
+		assert.equal(sentErrors.length, 1, mode);
+		assert.equal(sentErrors[0]!.code, "wasm-trap", mode);
+		assert.equal(sentErrors[0]!.phase, "document-load", mode);
+		assert.equal(sentErrors[0]!.trap, "oom", mode);
+		assert.deepEqual(fatal, [], mode);
+		assert.deepEqual(restarts, [{ index: 0, lowMemory: true }], mode);
+	}
 });
