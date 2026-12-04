@@ -2181,7 +2181,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			} else if (e.type === "camera") {
 				camera = e.camera;
 				failedPages.setCamera(e.camera);
-				textLayer?.setCamera(e.camera, e.moving && compositorNow === "canvas2d");
+				textLayer?.setCamera(e.camera, e.moving, e.moving && compositorNow === "canvas2d");
 				forms?.update();
 			}
 			else if (e.type === "cursor") {

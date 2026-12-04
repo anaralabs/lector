@@ -29,17 +29,25 @@ export class TextLayer {
 	private vw = 0;
 	private vh = 0;
 	private shown = new Map<number, HTMLElement>();
+	private shownOrder: number[] = [];
 	private cache = new Map<number, TextLayerLine[] | Promise<TextLayerLine[]>>();
 	private want: number[] = [];
+	private wantSet = new Set<number>();
 	private scheduled = false;
+	private dirty = false;
+	private gen = 0;
+	private idleHandle: number | null = null;
+	private timerHandle: ReturnType<typeof setTimeout> | null = null;
 	private measure: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
 	private destroyed = false;
+	private load: (page: number) => Promise<TextLayerLine[]>;
 
 	constructor(
 		container: HTMLElement,
-		private load: (page: number) => Promise<TextLayerLine[]>,
+		load: (page: number) => Promise<TextLayerLine[]>,
 		label = "PDF document",
 	) {
+		this.load = load;
 		const root = document.createElement("div");
 		root.setAttribute("role", "document");
 		root.setAttribute("aria-label", label);
@@ -58,11 +66,13 @@ export class TextLayer {
 		this.layout = layout;
 		// Incremental range layout updates shift page positions without invalidating already-built page spans.
 		if (prevLen === layout.length && prevLen > 0) {
+			let removed = false;
 			for (const [p, el] of this.shown) {
 				const r = layout[p];
 				if (!r) {
 					el.remove();
 					this.shown.delete(p);
+					removed = true;
 					continue;
 				}
 				el.style.left = `${r.x}px`;
@@ -70,12 +80,16 @@ export class TextLayer {
 				el.style.width = `${r.w}px`;
 				el.style.height = `${r.h}px`;
 			}
+			if (removed) this.shownOrder = this.shownOrder.filter((p) => this.shown.has(p));
 			this.update();
 			return;
 		}
+		this.gen++;
 		for (const el of this.shown.values()) el.remove();
 		this.shown.clear();
+		this.shownOrder = [];
 		this.cache.clear();
+		this.dirty = true;
 		this.update();
 	}
 
@@ -86,26 +100,34 @@ export class TextLayer {
 	}
 
 	private moving = false;
+	private hidden = false;
 
-	/** `moving` (2D compositor only): hide the transparent spans while the camera moves; blending them costs a CPU compositor a frame's budget */
-	setCamera(cam: Camera, moving = false) {
+	/**
+	 * Follows the camera. `moving` defers DOM span rebuilds and worker `text-layer`
+	 * requests for transient pages until scroll/zoom settles (on all compositors).
+	 * `hide` (2D compositor only) hides the transparent spans while moving so a CPU
+	 * compositor does not blend them over the canvas.
+	 */
+	setCamera(cam: Camera, moving = false, hide = moving) {
 		this.cam = cam;
 		const z = cam.zoom;
-		if (moving !== this.moving) {
-			this.moving = moving;
+		this.moving = moving;
+		if (hide !== this.hidden) {
+			this.hidden = hide;
 			// opacity 0 keeps the spans in the a11y tree and their raster, but the compositor stops blending them
-			this.root.style.opacity = moving ? "0" : "";
+			this.root.style.opacity = hide ? "0" : "";
 		}
+		if (moving) this.dirty = true;
 		// Hidden: catch up once the camera rests, so the main thread does no per-frame work meanwhile.
-		if (moving) return;
+		if (hide) return;
 		// The only per-frame write: a compositor-only transform.
 		this.root.style.transform = `matrix(${z},0,0,${z},${-cam.x * z},${-cam.y * z})`;
-		this.update();
+		if (!moving) this.update();
 	}
 
 	/** Pages whose text is in the DOM (visible ±1). */
 	get pages() {
-		return [...this.shown.keys()].sort((a, b) => a - b);
+		return [...this.shownOrder];
 	}
 
 	private visible(): number[] {
@@ -129,50 +151,104 @@ export class TextLayer {
 	}
 
 	private update() {
+		if (this.destroyed) return;
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
 		const want = this.visible();
-		if (want.length === this.want.length && want.every((p, i) => p === this.want[i])) return;
+		const same = want.length === this.want.length && want.every((p, i) => p === this.want[i]);
+		if (same && !this.dirty) return;
 		this.want = want;
+		this.wantSet = new Set(want);
+		this.dirty = false;
 		if (this.scheduled) return;
 		this.scheduled = true;
 		// DOM work happens off the input path: after the frame, in idle time if possible.
 		const run = () => {
 			this.scheduled = false;
-			void this.sync();
+			this.idleHandle = null;
+			this.timerHandle = null;
+			this.sync();
 		};
-		if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 150 });
-		else setTimeout(run, 50);
+		if (typeof requestIdleCallback === "function") this.idleHandle = requestIdleCallback(run, { timeout: 150 });
+		else this.timerHandle = setTimeout(run, 50);
 	}
 
-	private async sync() {
+	private sync() {
 		if (this.destroyed) return;
-		const want = new Set(this.want);
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
+		const want = this.wantSet;
+		let removed = false;
 		for (const [p, el] of this.shown) {
 			if (want.has(p)) continue;
 			el.remove();
 			this.shown.delete(p);
+			removed = true;
 		}
+		if (removed) this.shownOrder = this.shownOrder.filter((p) => this.shown.has(p));
+		const gen = this.gen;
 		for (const p of this.want) {
 			if (this.shown.has(p)) continue;
-			const lines = await this.lines(p);
-			if (this.destroyed || !this.want.includes(p) || this.shown.has(p)) continue;
-			const el = this.build(p, lines);
-			// Keep DOM order = page order, for reading order.
-			const next = [...this.shown.entries()].filter(([q]) => q > p).sort((a, b) => a[0] - b[0])[0];
-			this.root.insertBefore(el, next ? next[1] : null);
-			this.shown.set(p, el);
+			const cached = this.cache.get(p);
+			if (cached && Array.isArray(cached)) {
+				this.mountPage(p, cached, gen);
+				continue;
+			}
+			void this.lines(p).then((lines) => this.mountPage(p, lines, gen));
 		}
+	}
+
+	private mountPage(p: number, lines: TextLayerLine[], gen: number) {
+		if (this.destroyed || this.gen !== gen) return;
+		if (this.moving) {
+			this.dirty = true;
+			return;
+		}
+		if (!this.wantSet.has(p) || this.shown.has(p)) return;
+		const el = this.build(p, lines);
+		// Keep DOM order = page order, for reading order.
+		const order = this.shownOrder;
+		if (!order.length || p > order[order.length - 1]!) {
+			this.root.appendChild(el);
+			order.push(p);
+		} else {
+			let lo = 0;
+			let hi = order.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (order[mid]! < p) lo = mid + 1;
+				else hi = mid;
+			}
+			const next = this.shown.get(order[lo]!) ?? null;
+			this.root.insertBefore(el, next);
+			order.splice(lo, 0, p);
+		}
+		this.shown.set(p, el);
 	}
 
 	private lines(page: number): Promise<TextLayerLine[]> {
 		const hit = this.cache.get(page);
 		if (hit) return Promise.resolve(hit);
-		const p = this.load(page).catch(() => []);
+		const gen = this.gen;
+		const p = this.load(page).then(
+			(lines) => {
+				if (!this.destroyed && this.gen === gen && this.cache.get(page) === p) {
+					this.cache.delete(page);
+					this.cache.set(page, lines);
+					while (this.cache.size > KEEP_PAGES) this.cache.delete(this.cache.keys().next().value!);
+				}
+				return lines;
+			},
+			() => {
+				if (this.cache.get(page) === p) this.cache.delete(page);
+				return [];
+			},
+		);
 		this.cache.set(page, p);
-		p.then((lines) => {
-			this.cache.delete(page);
-			this.cache.set(page, lines);
-			while (this.cache.size > KEEP_PAGES) this.cache.delete(this.cache.keys().next().value!);
-		});
 		return p;
 	}
 
@@ -226,8 +302,17 @@ export class TextLayer {
 
 	destroy() {
 		this.destroyed = true;
+		this.gen++;
+		if (this.idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(this.idleHandle);
+		if (this.timerHandle !== null) clearTimeout(this.timerHandle);
+		this.idleHandle = null;
+		this.timerHandle = null;
+		this.scheduled = false;
 		this.root.remove();
 		this.shown.clear();
+		this.shownOrder = [];
+		this.want = [];
+		this.wantSet.clear();
 		this.cache.clear();
 	}
 }
