@@ -9,6 +9,7 @@ import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
+import { matchesPageBitmapCache, type PageBitmapCacheEntry, REDECODE_BASE_MS, REDECODE_TILE_MS, shouldCacheWholePage, slicePageBitmap } from "./scan-cache";
 import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
@@ -66,6 +67,68 @@ const pages = new Map<number, number>(); // LRU: page index -> FPDF_PAGE
 const pinned = new Set<number>();
 /** Single-page WASM heap jump that triggers immediate eviction of other unpinned pages. */
 const HEAVY_PAGE_GROWTH_BYTES = 16 * 1024 * 1024;
+/** Pages whose decode/render caused heavy WASM growth: close before loading another page so a worker never stacks multiple giant bitmaps. */
+const heavyPages = new Set<number>();
+/** Pages containing raster images whose renders indicate PDFium's internal render cache missed; eligible for 1-entry whole-page tile slicing. */
+const redecodePages = new Set<number>();
+/** Cached per-page check for whether a page contains any raster image object (no image decoding). */
+const pageHasImageCache = new Map<number, boolean>();
+/** Single-entry whole-page unbaked RGBA cache for re-decode-heavy image pages (JS heap, capped at 24 MiB). */
+let pageBitmapCache: PageBitmapCacheEntry | null = null;
+
+function clearPageBitmapCache(pageIndex?: number) {
+	if (pageBitmapCache && (pageIndex === undefined || pageBitmapCache.page === pageIndex)) pageBitmapCache = null;
+}
+
+function pageHasRasterImage(page: number, index: number): boolean {
+	const hit = pageHasImageCache.get(index);
+	if (hit !== undefined) return hit;
+	const count = P.FPDFPage_CountObjects(page);
+	const limit = Math.min(count, 256);
+	let has = false;
+	for (let i = 0; i < limit; i++) {
+		const obj = P.FPDFPage_GetObject(page, i);
+		const type = P.FPDFPageObj_GetType(obj);
+		if (type === FPDF_PAGEOBJ_IMAGE) {
+			has = true;
+			break;
+		}
+		if (type === FPDF_PAGEOBJ_FORM) {
+			const fc = Math.min(P.FPDFFormObj_CountObjects(obj), 64);
+			for (let j = 0; j < fc; j++) {
+				if (P.FPDFPageObj_GetType(P.FPDFFormObj_GetObject(obj, j)) === FPDF_PAGEOBJ_IMAGE) {
+					has = true;
+					break;
+				}
+			}
+			if (has) break;
+		}
+	}
+	pageHasImageCache.set(index, has);
+	return has;
+}
+
+function evictHeavyPages(keepIndex?: number) {
+	for (const idx of [...heavyPages]) {
+		if (idx === keepIndex || pinned.has(idx)) continue;
+		const oldPage = pages.get(idx);
+		if (!oldPage) continue;
+		pages.delete(idx);
+		clearPageBitmapCache(idx);
+		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
+		P.FPDF_ClosePage(oldPage);
+	}
+}
+
+function noteRenderMemory(pageIndex: number, wasmBefore: number) {
+	const grown = heap().length - wasmBefore;
+	if (grown >= HEAVY_PAGE_GROWTH_BYTES) {
+		heavyPages.add(pageIndex);
+		trimPages(0, 1, pageIndex);
+	} else {
+		trimPages(0, heavyPages.has(pageIndex) ? 1 : undefined, pageIndex);
+	}
+}
 
 function loadPage(index: number): number {
 	const hit = pages.get(index);
@@ -74,6 +137,8 @@ function loadPage(index: number): number {
 		pages.set(index, hit);
 		return hit;
 	}
+	// Close any unpinned heavy decoded pages before loading a new page so PDFium reuses freed WASM memory instead of stacking giant image heaps.
+	evictHeavyPages(index);
 	// Close oldest unpinned pages before loading a new one so PDFium can reuse freed WASM memory instead of growing the heap.
 	trimPages(1);
 	const wasmBefore = heap().length;
@@ -84,7 +149,8 @@ function loadPage(index: number): number {
 	op = prev;
 	pages.set(index, page);
 	const grown = heap().length - wasmBefore;
-	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES ? 1 : undefined, index);
+	if (grown >= HEAVY_PAGE_GROWTH_BYTES) heavyPages.add(index);
+	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES || heavyPages.has(index) ? 1 : undefined, index);
 	return page;
 }
 
@@ -94,6 +160,7 @@ function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
 		if (pages.size <= limit) return;
 		if (oldIndex === keepIndex || pinned.has(oldIndex)) continue;
 		pages.delete(oldIndex);
+		clearPageBitmapCache(oldIndex);
 		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
 		P.FPDF_ClosePage(oldPage);
 	}
@@ -101,6 +168,7 @@ function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
 
 /** Runs `fn` with page `index` loaded and safe from eviction. */
 function withPage<T>(index: number, fn: (page: number) => T): T {
+	const wasmBefore = heap().length;
 	const page = loadPage(index);
 	const held = pinned.has(index);
 	pinned.add(index);
@@ -112,7 +180,7 @@ function withPage<T>(index: number, fn: (page: number) => T): T {
 		throw err;
 	} finally {
 		if (!held) pinned.delete(index);
-		if (!trapped) trimPages();
+		if (!trapped) noteRenderMemory(index, wasmBefore);
 	}
 }
 
@@ -193,38 +261,66 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 	const dy = -msg.y / r;
 	const pw = Math.round((size.w * msg.scale) / r);
 	const ph = Math.round((size.h * msg.scale) / r);
+	const wasmBefore = heap().length;
 	const page = loadPage(msg.page);
 	const held = pinned.has(msg.page);
 	pinned.add(msg.page);
-	const bmp = P.FPDFBitmap_Create(sw, sh, 1);
+	let bmp = 0;
 	rendering = msg.id;
 	cancelled = false;
-	let notes = noteIcons.get(msg.page);
-	if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
-	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
+	let showNotes: (() => void) | null = null;
 	let trapped = false;
 	try {
-		P.FPDFBitmap_FillRect(bmp, 0, 0, sw, sh, 0xffffffff);
-		sliceEnd = performance.now() + SLICE_MS;
-		op = "FPDF_RenderPageBitmap";
-		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, dx, dy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
-		while (status === FPDF_RENDER_TOBECONTINUED) {
-			await yieldToEvents();
-			if (cancelled) break;
-			sliceEnd = performance.now() + SLICE_MS;
-			status = P.FPDF_RenderPage_Continue(page, pause);
+		let buf: ArrayBuffer;
+		if (r === 1 && matchesPageBitmapCache(pageBitmapCache, msg.page, msg.scale, pw, ph)) {
+			op = "slicePageBitmap";
+			buf = slicePageBitmap(pageBitmapCache.pixels, pw, ph, msg.x, msg.y, w, h);
+		} else {
+			let notes = noteIcons.get(msg.page);
+			if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
+			showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
+			const cacheWhole = shouldCacheWholePage({ page: msg.page, pw, ph, w, h, reduce: r, redecodePages });
+			const rw = cacheWhole ? pw : sw;
+			const rh = cacheWhole ? ph : sh;
+			const rdx = cacheWhole ? 0 : dx;
+			const rdy = cacheWhole ? 0 : dy;
+			bmp = P.FPDFBitmap_Create(rw, rh, 1);
+			P.FPDFBitmap_FillRect(bmp, 0, 0, rw, rh, 0xffffffff);
+			const renderStart = performance.now();
+			sliceEnd = renderStart + SLICE_MS;
+			op = "FPDF_RenderPageBitmap";
+			let status = P.FPDF_RenderPageBitmap_Start(bmp, page, rdx, rdy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
+			while (status === FPDF_RENDER_TOBECONTINUED) {
+				await yieldToEvents();
+				if (cancelled) break;
+				sliceEnd = performance.now() + SLICE_MS;
+				status = P.FPDF_RenderPage_Continue(page, pause);
+			}
+			P.FPDF_RenderPage_Close(page);
+			if (cancelled) {
+				send({ t: "cancelled", id: msg.id, ...heapStats() });
+				return;
+			}
+			// Form fields: drawn by the form fill environment, which also generates
+			// appearances for widgets that have none (NeedAppearances, filled values).
+			op = "FPDF_FFLDraw";
+			if (form) P.FPDF_FFLDraw(form, bmp, page, rdx, rdy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+			const renderMs = performance.now() - renderStart;
+			op = "readPixels";
+			if (cacheWhole) {
+				const fullBuf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), pw, ph, pw, ph, 1);
+				const fullPixels = new Uint8Array(fullBuf);
+				pageBitmapCache = { page: msg.page, scale: msg.scale, pw, ph, pixels: fullPixels };
+				buf = slicePageBitmap(fullPixels, pw, ph, msg.x, msg.y, w, h);
+			} else {
+				buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), sw, sh, w, h, r);
+				const isPartial = w < pw || h < ph;
+				const slowThreshold = isPartial ? REDECODE_TILE_MS : REDECODE_BASE_MS;
+				if (r === 1 && renderMs >= slowThreshold && !redecodePages.has(msg.page) && pageHasRasterImage(page, msg.page)) {
+					redecodePages.add(msg.page);
+				}
+			}
 		}
-		P.FPDF_RenderPage_Close(page);
-		if (cancelled) {
-			send({ t: "cancelled", id: msg.id, ...heapStats() });
-			return;
-		}
-		// Form fields: drawn by the form fill environment, which also generates
-		// appearances for widgets that have none (NeedAppearances, filled values).
-		op = "FPDF_FFLDraw";
-		if (form) P.FPDF_FFLDraw(form, bmp, page, dx, dy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
-		op = "readPixels";
-		const buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), sw, sh, w, h, r);
 		if (msg.bake) {
 			const boxes: number[] = [];
 			if (msg.bake.tone) {
@@ -253,8 +349,8 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (!held) pinned.delete(msg.page);
 		if (!trapped) {
 			showNotes?.();
-			P.FPDFBitmap_Destroy(bmp);
-			trimPages();
+			if (bmp) P.FPDFBitmap_Destroy(bmp);
+			noteRenderMemory(msg.page, wasmBefore);
 		}
 	}
 }
@@ -482,6 +578,7 @@ function extractImages(msg: Extract<ToRaster, { t: "images" }>) {
 }
 
 function trimWorkerMemory() {
+	clearPageBitmapCache();
 	for (const [idx, page] of [...pages]) {
 		if (pinned.has(idx)) continue;
 		pages.delete(idx);
@@ -710,6 +807,7 @@ function loadFailureDetail(err: number): LoadFailureDetail {
 }
 
 function formEdit(m: Extract<ToRaster, { t: "form" }>) {
+	clearPageBitmapCache(m.op.page);
 	const ctx = formContext();
 	const res = ctx && m.op.page >= 0 && m.op.page < pageCount ? applyFormOp(ctx, m.op, m.report) : { changed: [], reset: false };
 	formLog.push(m.op);
@@ -992,6 +1090,7 @@ async function renderEagerTile(job: EagerJob) {
 	const { w, h, scale } = job;
 	const pw = Math.round(size.w * scale);
 	const ph = Math.round(size.h * scale);
+	const wasmBefore = heap().length;
 	const page = loadPage(job.page);
 	const held = pinned.has(job.page);
 	pinned.add(job.page);
@@ -1002,7 +1101,8 @@ async function renderEagerTile(job: EagerJob) {
 	let trapped = false;
 	try {
 		P.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
-		sliceEnd = performance.now() + SLICE_MS;
+		const renderStart = performance.now();
+		sliceEnd = renderStart + SLICE_MS;
 		op = "FPDF_RenderPageBitmap";
 		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
 		while (status === FPDF_RENDER_TOBECONTINUED) {
@@ -1017,6 +1117,10 @@ async function renderEagerTile(job: EagerJob) {
 		}
 		op = "FPDF_FFLDraw";
 		if (form) P.FPDF_FFLDraw(form, bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+		const renderMs = performance.now() - renderStart;
+		if (renderMs >= REDECODE_BASE_MS && !redecodePages.has(job.page) && pageHasRasterImage(page, job.page)) {
+			redecodePages.add(job.page);
+		}
 		op = "readPixels";
 		const buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), w, h, w, h, 1);
 		if (job.bake) {
@@ -1045,7 +1149,7 @@ async function renderEagerTile(job: EagerJob) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			trimPages();
+			noteRenderMemory(job.page, wasmBefore);
 		}
 	}
 }
@@ -1096,6 +1200,10 @@ async function recover(): Promise<boolean> {
 	cancelled = false;
 	pages.clear();
 	pinned.clear();
+	heavyPages.clear();
+	redecodePages.clear();
+	pageHasImageCache.clear();
+	clearPageBitmapCache();
 	transforms.clear();
 	inverses.clear();
 	noteIcons.clear();
