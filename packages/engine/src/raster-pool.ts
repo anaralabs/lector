@@ -849,6 +849,7 @@ export class RasterPool {
 				lane.openWasmBytes = msg.wasmBytes;
 			}
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+			if (msg.openPages) lane.pages = msg.openPages;
 			for (const m of lane.backlog.splice(0)) lane.port.postMessage(m);
 			this.announce();
 			this.pump();
@@ -872,7 +873,7 @@ export class RasterPool {
 				if (heavyJump) this.heavyPages.add(msg.page);
 				if (!this.costs.has(msg.page)) this.costs.set(msg.page, { content: 0, overhead: 0, warm: 0, cold: { ms: msg.ms, frac: 1 } });
 				const cap = heavyJump && prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA ? 1 : pageCacheLimit(lane.wasmBytes);
-				lane.pages = [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, cap);
+				lane.pages = msg.openPages ?? [msg.page, ...lane.pages.filter((p) => p !== msg.page)].slice(0, cap);
 			}
 			this.onEagerTile(msg);
 			this.pump();
@@ -892,6 +893,7 @@ export class RasterPool {
 				if (lane.pages.length > cap) lane.pages.length = cap;
 			}
 			if (msg.cacheBytes !== undefined) lane.cacheBytes = msg.cacheBytes;
+			if (msg.openPages) lane.pages = msg.openPages;
 		}
 		const job = this.inflight.get(msg.id);
 		this.inflight.delete(msg.id);
@@ -902,7 +904,7 @@ export class RasterPool {
 		}
 		if (job && msg.t === "tile" && job.page >= 0 && isHeavyGrowth(prevWasm, msg.wasmBytes, msg.ms)) {
 			this.heavyPages.add(job.page);
-			if (prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA && lane.pages.length > 1) {
+			if (!msg.openPages && prevWasm > 0 && msg.wasmBytes! - prevWasm >= HEAVY_PAGE_WASM_DELTA && lane.pages.length > 1) {
 				lane.pages.length = 1;
 			}
 		}

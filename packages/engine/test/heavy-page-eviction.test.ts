@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { RasterPool } from "../src/raster-pool.ts";
 
 const require = createRequire(import.meta.url);
 const { PDFDocument } = require("pdf-lib") as {
@@ -233,15 +234,61 @@ test("built raster-worker evicts render-heavy decoded pages before loading the n
 		// Render page 1: page 0 MUST be closed before FPDF_LoadPage(doc, 1) so two heavy pages never coexist.
 		const tile1 = waitMsg((m) => m.t === "tile" && m.id === 2);
 		ch.port2.postMessage({ t: "tile", id: 2, page: 1, scale: 1, x: 0, y: 0, w: 612, h: 792 });
-		await tile1;
+		const tile1Msg = await tile1;
 
 		const close0At = lifecycle.indexOf("close:0");
 		const load1At = lifecycle.indexOf("load:1");
 		assert.ok(close0At >= 0, `expected heavy page 0 to be evicted before loading page 1; lifecycle=${JSON.stringify(lifecycle)}`);
 		assert.ok(close0At < load1At, `expected close:0 before load:1; lifecycle=${JSON.stringify(lifecycle)}`);
+		assert.deepEqual(tile1Msg.openPages, [1], "worker reply must report exact post-eviction openPages");
 	} finally {
 		ch.port1.close();
 		ch.port2.close();
 		worker.dispose();
 	}
+});
+
+test("RasterPool syncs warm lane.pages from worker openPages so evicted neighbours stop routing as warm", () => {
+	const ports: { posted: Record<string, unknown>[]; onmessage: ((ev: MessageEvent) => void) | null; send: (m: Record<string, unknown>) => void }[] = [];
+	const makePort = () => {
+		const p = {
+			posted: [] as Record<string, unknown>[],
+			onmessage: null as ((ev: MessageEvent) => void) | null,
+			postMessage(m: Record<string, unknown>) {
+				this.posted.push(m);
+			},
+			send(m: Record<string, unknown>) {
+				this.onmessage?.({ data: m } as MessageEvent);
+			},
+		};
+		ports.push(p);
+		return p as unknown as MessagePort;
+	};
+	const pool = new RasterPool([makePort(), makePort()]);
+	pool.now = () => 1000;
+	const opened = { t: "opened", pageCount: 4, sizes: Array.from({ length: 4 }, () => ({ w: 612, h: 792 })), info: {}, heap: 40e6, wasmBytes: 40e6, cacheBytes: 0, openPages: [] };
+	ports[0]!.send(opened);
+	ports[1]!.send(opened);
+
+	// Warm lane 0 on page 0 at 140 MiB (pageCacheLimit === 2).
+	pool.request("0:base", 0, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 612, h: 792 }, () => {}, 1);
+	pool.pump();
+	const id0 = (ports[0]!.posted.at(-1) as { id: number }).id;
+	ports[0]!.send({ t: "tile", id: id0, buf: new ArrayBuffer(4), w: 1, h: 1, ms: 300, heap: 140e6, wasmBytes: 140e6, cacheBytes: 0, openPages: [0] });
+
+	// Now run page 1 on lane 0 while lane 1 is busy on page 2; worker reports openPages: [1] (page 0 evicted).
+	pool.request("1:a", 0, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 612, h: 792 }, () => {}, 1);
+	pool.request("2:b", 1, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 612, h: 792 }, () => {}, 1);
+	pool.pump();
+	const id1 = (ports[0]!.posted.at(-1) as { id: number }).id;
+	const id2 = (ports[1]!.posted.at(-1) as { id: number }).id;
+	ports[0]!.send({ t: "tile", id: id1, buf: new ArrayBuffer(4), w: 1, h: 1, ms: 50, heap: 140e6, wasmBytes: 140e6, cacheBytes: 0, openPages: [1] });
+	// Lane 1 finishes with page 0 warm.
+	ports[1]!.send({ t: "tile", id: id2, buf: new ArrayBuffer(4), w: 1, h: 1, ms: 50, heap: 80e6, wasmBytes: 80e6, cacheBytes: 0, openPages: [0] });
+
+	// Request page 0 again: because lane 0 reported openPages: [1] (not [1, 0]), page 0 must route to lane 1 (warm on 0).
+	const before1 = ports[1]!.posted.length;
+	pool.request("0:next", 0, { t: "tile", page: 0, scale: 1, x: 0, y: 0, w: 612, h: 792 }, () => {}, 0.25);
+	pool.pump();
+	assert.equal(ports[1]!.posted.length, before1 + 1, "page 0 must route to lane 1 since openPages cleared 0 from lane 0");
 });
