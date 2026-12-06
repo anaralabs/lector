@@ -576,8 +576,6 @@ interface Flight {
 	/** frame time the motion began; -1 while waiting for destination bitmaps */
 	start: number;
 	dur: number;
-	/** pages on the path and at the destination: their base bitmaps must be ready */
-	pages: number[];
 	/** recomputes the destination (after a resize) */
 	retarget: () => { cam: Camera; fit: Fit } | null;
 }
@@ -1331,7 +1329,7 @@ export class ViewerCore {
 
 	/** Move the camera to the target, animated unless asked otherwise or reduced motion is on. */
 	private fly(id: number, animate: boolean, retarget: Flight["retarget"]) {
-		this.cancelFlight("jump");
+		const hadFlight = this.cancelFlight("jump", false);
 		this.velocity = { x: 0, y: 0 };
 		if (!this.canAim()) {
 			this.pending = { id, requested: performance.now(), retarget };
@@ -1340,6 +1338,7 @@ export class ViewerCore {
 		const target = retarget();
 		if (!target) {
 			if (id) this.emit({ type: "flight", id, landed: false, cause: "no-target", coverage: 0, waitMs: 0, durationMs: 0 });
+			if (hadFlight) this.replanNow();
 			return;
 		}
 		const to = target.cam;
@@ -1365,10 +1364,9 @@ export class ViewerCore {
 		}
 		const travel = dist / this.vh + zoomSteps * 0.5;
 		const dur = Math.min(600, Math.max(220, 180 + 90 * Math.log2(1 + travel)));
-		const fv = this.viewRect(0, from);
-		const tv = this.viewRect(0, to);
-		const pages = this.pagesIn({ y0: Math.min(fv.y0, tv.y0), y1: Math.max(fv.y1, tv.y1) });
-		this.flight = { id, from, to, fit: target.fit, requested: performance.now(), start: -1, dur, pages, retarget };
+		this.flight = { id, from, to, fit: target.fit, requested: performance.now(), start: -1, dur, retarget };
+		// Pre-queue destination tiles and drop superseded work immediately instead of waiting for the next rAF.
+		this.replanNow();
 		this.requestFrame();
 	}
 
@@ -1380,6 +1378,7 @@ export class ViewerCore {
 		this.fitMode = target.fit;
 		if (zoomed) this.zoomChanged();
 		this.sharpWait = { cause: "jump", since: performance.now() };
+		this.replanNow();
 		this.requestFrame();
 		if (id) this.emit({ type: "flight", id, landed: true, coverage: this.coverage(this.pagesIn(this.viewRect())), waitMs, durationMs: 0 });
 	}
@@ -1407,8 +1406,8 @@ export class ViewerCore {
 		this.pending = { id: f.id, requested: f.requested, retarget: f.retarget };
 	}
 
-	/** Stop a flight where it is (user input or another jump); a waiting jump is dropped. */
-	private cancelFlight(cause: FlightCause) {
+	/** Stop a flight where it is (user input or another jump); a waiting jump is dropped. Returns true if an active flight was cancelled. */
+	private cancelFlight(cause: FlightCause, replan = true) {
 		this.pendingFraction = null;
 		const p = this.pending;
 		if (p) {
@@ -1416,7 +1415,7 @@ export class ViewerCore {
 			if (p.id) this.emit({ type: "flight", id: p.id, landed: false, cause, coverage: 0, waitMs: 0, durationMs: 0 });
 		}
 		const f = this.flight;
-		if (!f) return;
+		if (!f) return false;
 		this.flight = null;
 		this.pinned.clear();
 		if (this.cam.zoom !== f.from.zoom) {
@@ -1424,7 +1423,9 @@ export class ViewerCore {
 			this.zoomChanged();
 		}
 		if (f.id) this.emit({ type: "flight", id: f.id, landed: false, cause, coverage: 0, waitMs: 0, durationMs: 0 });
+		if (replan) this.replanNow();
 		this.requestFrame();
+		return true;
 	}
 
 	/** Advance the flight for this frame; true while it is still going. */
@@ -1432,8 +1433,8 @@ export class ViewerCore {
 		const f = this.flight;
 		if (!f) return false;
 		if (f.start < 0) {
-			const waitPages = this.pool.affinity ? this.pagesIn(this.viewRect(0, f.to)) : f.pages;
-			const ready = waitPages.every((p) => this.hasPageBitmap(p));
+			const waitPages = this.pagesIn(this.viewRect(0, f.to));
+			const ready = waitPages.every((p) => this.hasReadyPageBitmap(p));
 			if (!ready && performance.now() - f.requested < FLIGHT_WAIT_MS) return true;
 			f.start = now;
 		}
@@ -1576,10 +1577,13 @@ export class ViewerCore {
 				return;
 			}
 			case "wheel": {
-				this.cancelFlight("input");
+				const hadFlight = this.cancelFlight("input", false);
 				const unit = msg.mode === 1 ? 16 : msg.mode === 2 ? this.vh : 1;
 				if (msg.ctrl) {
-					if (this.gestureZoom !== null) return;
+					if (this.gestureZoom !== null) {
+						if (hadFlight) this.replanNow();
+						return;
+					}
 					const step = Math.max(-0.5, Math.min(0.5, -msg.dy * unit * 0.01));
 					this.userZoom(this.cam.zoom * Math.exp(step), msg.x, msg.y);
 				} else {
@@ -1587,13 +1591,15 @@ export class ViewerCore {
 					this.panBy(msg.dx * unit, msg.dy * unit);
 					if (this.dragging) this.updateDrag();
 				}
+				if (hadFlight) this.replanNow();
 				return;
 			}
 			case "gesture": {
-				this.cancelFlight("input");
+				const hadFlight = this.cancelFlight("input", false);
 				if (msg.phase === "start") this.gestureZoom = this.cam.zoom;
 				else if (msg.phase === "change" && this.gestureZoom !== null) this.userZoom(this.gestureZoom * msg.scale, msg.x, msg.y);
 				else this.gestureZoom = null;
+				if (hadFlight) this.replanNow();
 				return;
 			}
 			case "pointer":
@@ -1601,10 +1607,12 @@ export class ViewerCore {
 				if (msg.kind === "touch") this.touch(msg);
 				else this.mouse(msg);
 				return;
-			case "key":
-				this.cancelFlight("input");
+			case "key": {
+				const hadFlight = this.cancelFlight("input", false);
 				this.key(msg);
+				if (hadFlight) this.replanNow();
 				return;
+			}
 			case "leave":
 				this.setCursor("default");
 				this.setHovered(null);
@@ -2020,25 +2028,30 @@ export class ViewerCore {
 	command(cmd: Command) {
 		if (this.disposed) return;
 		switch (cmd.type) {
-			case "zoom":
+			case "zoom": {
 				if (!Number.isFinite(cmd.zoom)) return;
-				this.cancelFlight("command");
+				const hadFlight = this.cancelFlight("command", false);
 				this.userZoom(cmd.zoom, cmd.x ?? this.vw / 2, cmd.y ?? this.vh / 2);
+				if (hadFlight) this.replanNow();
 				return;
-			case "fit-width":
-				this.cancelFlight("command");
+			}
+			case "fit-width": {
+				const hadFlight = this.cancelFlight("command", false);
 				this.zoomAt(this.fitZoom("width"), this.vw / 2, 0);
 				this.fitMode = "width";
+				if (hadFlight) this.replanNow();
 				this.requestFrame();
 				return;
+			}
 			case "fit-page": {
-				this.cancelFlight("command");
+				const hadFlight = this.cancelFlight("command", false);
 				const page = this.currentPage();
 				const zoom = this.clampZoom(this.fitZoom("page", page));
 				const zoomed = zoom !== this.cam.zoom;
 				this.cam = this.clampCam(this.fitPageCam(page, zoom));
 				this.fitMode = "page";
 				if (zoomed) this.zoomChanged();
+				if (hadFlight) this.replanNow();
 				this.requestFrame();
 				return;
 			}
@@ -2063,7 +2076,7 @@ export class ViewerCore {
 				return;
 			case "scroll-to": {
 				if (!Number.isFinite(cmd.fraction)) return;
-				this.cancelFlight("command");
+				const hadFlight = this.cancelFlight("command", false);
 				const viewH = this.vh / this.cam.zoom;
 				const fraction = Math.max(0, Math.min(1, cmd.fraction));
 				this.cam.y = fraction * Math.max(0, this.docH - viewH);
@@ -2073,6 +2086,7 @@ export class ViewerCore {
 					this.pendingFraction = fraction;
 					this.backgroundSizes(Math.floor(fraction * (this.pages.length - 1)), 100);
 				}
+				if (hadFlight) this.replanNow();
 				this.requestFrame();
 				return;
 			}
@@ -2144,11 +2158,13 @@ export class ViewerCore {
 			case "unlock":
 				this.pool.unlock(cmd.password);
 				return;
-			case "scroll-by":
+			case "scroll-by": {
 				if (!Number.isFinite(cmd.dx) || !Number.isFinite(cmd.dy)) return;
-				this.cancelFlight("command");
+				const hadFlight = this.cancelFlight("command", false);
 				this.panBy(cmd.dx, cmd.dy);
+				if (hadFlight) this.replanNow();
 				return;
+			}
 			case "select-all":
 				void this.selectAll(cmd.scope ?? "auto");
 				return;
@@ -3174,6 +3190,18 @@ export class ViewerCore {
 		return !!(this.tiles.get(this.tileKey(page, s, 0, 0))?.tex || this.tiles.get(this.tileKey(page, s / PREVIEW_DIV, 0, 0))?.tex);
 	}
 
+	/** a whole-page bitmap (base or its preview) is uploaded or arrived for upload this frame */
+	private hasReadyPageBitmap(page: number) {
+		const s = this.baseScale(page);
+		const base = this.tiles.get(this.tileKey(page, s, 0, 0));
+		const prev = this.tiles.get(this.tileKey(page, s / PREVIEW_DIV, 0, 0));
+		return !!(base?.tex || base?.arrived || prev?.tex || prev?.arrived);
+	}
+
+	private replanNow() {
+		if (this.canAim() && !this.gl.lost) this.plan(performance.now());
+	}
+
 	private async renderThumbnail(page: number, width: number): Promise<{ buf: ArrayBuffer; w: number; h: number } | null> {
 		if (this.estimated[page]) await this.knownSize(page);
 		const size = this.pages[page];
@@ -3581,19 +3609,22 @@ export class ViewerCore {
 		// Near the texture budget, keep what is cached ahead but stop fetching more.
 		const roomAhead = this.gl.textureBytes < this.budgetBytes() * 0.8;
 		const remote = this.pool.affinity;
-		// While remote pages are still opening, flying, or waiting to paint sharp, keep all
-		// Range bandwidth on the visible/target pages instead of competing with offscreen look-ahead.
+		// While remote pages are still opening, flying, or waiting to paint sharp — or during a
+		// programmatic jump flight / post-jump sharp wait — dedicate all workers to the landing target
+		// instead of rasterising intermediate scrolled-past pages or offscreen neighbours.
 		const remoteBusy = remote && (!this.painted || this.sharpWait !== null || !!flight);
+		const jumpFocus = !!flight || this.sharpWait?.cause === "jump";
+		const focusOnly = remoteBusy || jumpFocus;
 		const view = this.viewRect(0, cam);
-		const ahead = this.viewRect(remoteBusy ? 0 : remote || flight ? 0.25 : 0.75, cam);
+		const ahead = this.viewRect(focusOnly ? 0 : remote ? 0.25 : 0.75, cam);
 		const visible = this.pagesIn(this.viewRect());
 		const targetVisible = flight ? this.pagesIn(view) : visible;
-		const near = remoteBusy ? targetVisible : this.pagesIn(ahead);
+		const near = focusOnly ? targetVisible : this.pagesIn(ahead);
 		const cx = (view.x0 + view.x1) / 2;
 		const cy = (view.y0 + view.y1) / 2;
 		// Pages whose size is still an estimate get their size first, and no tiles until then.
 		this.requestSizes(near, -2);
-		this.backgroundSizes(visible[0] ?? 0);
+		if (!jumpFocus) this.backgroundSizes(visible[0] ?? 0);
 		const shown = new Set(targetVisible);
 		const baseTile = (p: number, priority: number, pin = false) => {
 			if (this.estimated[p]) return;
@@ -3612,23 +3643,14 @@ export class ViewerCore {
 			this.ensureTile(p, s, 0, 0, w, h, priority, keep, pin);
 		};
 
-		// 0. flight: base bitmaps along the path and at the destination (±1 page when local) first
+		// 0. flight: pin and prioritise destination base bitmaps only (suppress intermediate path/neighbour pages).
 		if (flight) {
-			const want = new Set(remote ? targetVisible : flight.pages);
-			for (const p of targetVisible) {
-				want.add(p);
-				if (!remote) {
-					if (p > 0) want.add(p - 1);
-					if (p < this.layout.length - 1) want.add(p + 1);
-				}
-			}
-			for (const p of want) baseTile(p, -1 + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6, true);
-			for (const p of targetVisible) this.requestText(p, 5);
+			for (const p of targetVisible) baseTile(p, -1 + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6, true);
 		}
 
 		// 1. a whole-page base bitmap for everything near the viewport: never blank.
 		// Visible base tiles run first (0); offscreen look-ahead base tiles run after visible sharp tiles (10).
-		const pad = remoteBusy ? 0 : remote ? 1 : 3;
+		const pad = focusOnly ? 0 : remote ? 1 : 3;
 		const first = Math.max(0, (near[0] ?? 0) - pad);
 		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + pad);
 		const nearSet = new Set(near);
@@ -3637,19 +3659,16 @@ export class ViewerCore {
 			baseTile(p, basePrio + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6);
 		}
 
-		// 2. sharp tiles: visible first (by distance from centre), then look-ahead.
-		// In flight, what passes by mid-way comes after the destination (skipped while remote to protect destination bandwidth).
-		const passing = !remote && flight && flight.to.zoom === this.cam.zoom ? ([visible, this.viewRect(), 20] as const) : null;
-		// Skip throwaway offscreen sharp look-ahead during active zoom (scale changes again at ZOOM_SETTLE_MS)
-		// and on 2D adaptive motion where raster competes with frame blits.
+		// 2. sharp tiles: destination/visible first (by distance from centre), then look-ahead.
+		// Skip intermediate scrolled-past pages during flight, offscreen look-ahead while focused on a jump/remote target,
+		// active zoom (scale changes again at ZOOM_SETTLE_MS), and 2D adaptive motion where raster competes with frame blits.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
-			...(passing ? [passing] : []),
-			...(remoteBusy || zooming || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
+			...(focusOnly || zooming || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
-				if (base === 10) {
+				if (base === 10 && !jumpFocus) {
 					this.requestText(p, 20);
 					if (this.opts.dark && this.texts.has(p)) this.requestImages(p, 25);
 				}
@@ -3725,7 +3744,8 @@ export class ViewerCore {
 			});
 		}
 		if (this.arrived.length > 1) {
-			const rank = (t: Tile) => uploadRank(t, visible, this.frameId, this.baseScale(t.page), this.targetScale);
+			const priorityPages = this.flight ? this.pagesIn(this.viewRect(0, this.flight.to)) : visible;
+			const rank = (t: Tile) => uploadRank(t, priorityPages, this.frameId, this.baseScale(t.page), this.targetScale);
 			this.arrived.sort((a, b) => rank(a.tile) - rank(b.tile));
 		}
 		while (this.arrived.length > 0 && performance.now() - t0 < UPLOAD_BUDGET_MS) {
@@ -3939,16 +3959,16 @@ export class ViewerCore {
 		const t = performance.now();
 		if (t - wait.since > 15000) {
 			this.sharpWait = null;
-			if (this.pool.affinity) this.requestFrame();
+			if (this.pool.affinity || wait.cause === "jump") this.requestFrame();
 		} else if (now - this.lastZoomChange >= ZOOM_SETTLE_MS) {
 			if (sharp) {
 				this.sharpWait = null;
 				this.emit({ type: "sharp", cause: wait.cause, ms: t - wait.since });
-				if (this.pool.affinity) this.requestFrame();
+				if (this.pool.affinity || wait.cause === "jump") this.requestFrame();
 			} else if (settled) {
-				// Visible pages finished (some tiles failed): release remoteBusy without emitting a false sharp event.
+				// Visible pages finished (some tiles failed): release jump/remote focus without emitting a false sharp event.
 				this.sharpWait = null;
-				if (this.pool.affinity) this.requestFrame();
+				if (this.pool.affinity || wait.cause === "jump") this.requestFrame();
 			}
 		}
 	}
