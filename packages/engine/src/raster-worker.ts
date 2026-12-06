@@ -81,12 +81,13 @@ function evictHeavyPages(keepIndex?: number) {
 }
 
 function noteRenderMemory(pageIndex: number, wasmBefore: number) {
-	const grown = heap().length - wasmBefore;
+	const wasm = heap().length;
+	const grown = wasm - wasmBefore;
 	if (grown >= HEAVY_PAGE_GROWTH_BYTES) {
 		heavyPages.add(pageIndex);
 		trimPages(0, 1, pageIndex);
 	} else {
-		trimPages(0, heavyPages.has(pageIndex) ? 1 : undefined, pageIndex);
+		trimPages(0, heavyPages.has(pageIndex) && pageCacheLimit(wasm) <= 2 ? 1 : undefined, pageIndex);
 	}
 }
 
@@ -97,8 +98,9 @@ function loadPage(index: number): number {
 		pages.set(index, hit);
 		return hit;
 	}
-	// Close any unpinned heavy decoded pages before loading a new page so PDFium reuses freed WASM memory instead of stacking giant image heaps.
-	evictHeavyPages(index);
+	// Under real heap pressure (pageCacheLimit <= 2), close unpinned heavy pages before loading a new
+	// page so PDFium reuses freed WASM memory without causing A/B boundary thrash on small heaps.
+	if (pageCacheLimit(heap().length) <= 2) evictHeavyPages(index);
 	// Close oldest unpinned pages before loading a new one so PDFium can reuse freed WASM memory instead of growing the heap.
 	trimPages(1);
 	const wasmBefore = heap().length;
@@ -108,9 +110,10 @@ function loadPage(index: number): number {
 	if (form) P.FORM_OnAfterLoadPage(page, form);
 	op = prev;
 	pages.set(index, page);
-	const grown = heap().length - wasmBefore;
+	const wasm = heap().length;
+	const grown = wasm - wasmBefore;
 	if (grown >= HEAVY_PAGE_GROWTH_BYTES) heavyPages.add(index);
-	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES || heavyPages.has(index) ? 1 : undefined, index);
+	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES || (heavyPages.has(index) && pageCacheLimit(wasm) <= 2) ? 1 : undefined, index);
 	return page;
 }
 

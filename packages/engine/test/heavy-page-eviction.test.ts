@@ -180,11 +180,10 @@ test("built raster-worker evicts render-heavy decoded pages before loading the n
 				FPDF_RenderPageBitmap_Start: (...args: number[]) => {
 					const pageHandle = args[1]!;
 					const status = origStart(...args);
-					// Simulate PDFium lazily decoding a >16 MiB JPEG/JPX/JBIG2 scan image during render via Emscripten's allocator.
+					// Simulate PDFium lazily decoding a heavy scan image under >= 128 MiB WASM heap pressure.
 					if (!grewForPage0 && handleToPage.get(pageHandle) === 0) {
 						grewForPage0 = true;
-						// Allocate enough to guarantee WASM linear memory grows by >16 MiB beyond initial free heap.
-						const ptr = origMalloc(40 * 1024 * 1024);
+						const ptr = origMalloc(132 * 1024 * 1024);
 						if (ptr) origFree(ptr);
 					}
 					return status;
