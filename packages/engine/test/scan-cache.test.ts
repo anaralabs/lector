@@ -9,15 +9,18 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 test("shouldCacheWholePage enables caching only for partial reduce=1 tiles on redecode pages within the 24 MiB cap", () => {
 	const redecode = new Set([2]);
-	assert.equal(shouldCacheWholePage({ page: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 1, redecodePages: redecode }), true);
+	const seen = { page: 2, scale: 2, pw: 1500, ph: 2000 };
+	assert.equal(shouldCacheWholePage({ page: 2, scale: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 1, redecodePages: redecode, seenPartial: seen }), true);
+	// First partial tile on a worker stays tile-sized so 4-worker 4-tile splits never overwork
+	assert.equal(shouldCacheWholePage({ page: 2, scale: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 1, redecodePages: redecode, seenPartial: null }), false);
 	// Non-redecode page stays uncached
-	assert.equal(shouldCacheWholePage({ page: 0, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 1, redecodePages: redecode }), false);
+	assert.equal(shouldCacheWholePage({ page: 0, scale: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 1, redecodePages: redecode, seenPartial: { page: 0, scale: 2, pw: 1500, ph: 2000 } }), false);
 	// Whole-page request (base tile) does not duplicate into cache
-	assert.equal(shouldCacheWholePage({ page: 2, pw: 600, ph: 800, w: 600, h: 800, reduce: 1, redecodePages: redecode }), false);
+	assert.equal(shouldCacheWholePage({ page: 2, scale: 1, pw: 600, ph: 800, w: 600, h: 800, reduce: 1, redecodePages: redecode, seenPartial: { page: 2, scale: 1, pw: 600, ph: 800 } }), false);
 	// Reduced-resolution motion tile skips whole-page cache
-	assert.equal(shouldCacheWholePage({ page: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 2, redecodePages: redecode }), false);
+	assert.equal(shouldCacheWholePage({ page: 2, scale: 2, pw: 1500, ph: 2000, w: 512, h: 512, reduce: 2, redecodePages: redecode, seenPartial: seen }), false);
 	// Oversized zoomed page exceeding 24 MiB cap stays uncached to bound JS heap
-	assert.equal(shouldCacheWholePage({ page: 2, pw: 3000, ph: 3000, w: 512, h: 512, reduce: 1, redecodePages: redecode }), false);
+	assert.equal(shouldCacheWholePage({ page: 2, scale: 4, pw: 3000, ph: 3000, w: 512, h: 512, reduce: 1, redecodePages: redecode, seenPartial: { page: 2, scale: 4, pw: 3000, ph: 3000 } }), false);
 	assert.equal(PAGE_BITMAP_CACHE_MAX_BYTES, 24 * 1024 * 1024);
 	assert.ok(REDECODE_TILE_MS > 0 && REDECODE_BASE_MS >= REDECODE_TILE_MS);
 });
@@ -336,9 +339,10 @@ test("built raster-worker evicts heavy pages after renderTile WASM growth and sl
 	const baseline = await runWorker(false, false);
 	const cached = await runWorker(true, true);
 
-	// Baseline: 1 base + 4 partial + 1 post-form tile + 1 page1 = 7 renders; Cached: 1 base + 1 whole-page + 0*3 hits + 1 post-form whole-page + 1 page1 = 4 renders
+	// Baseline: 1 base + 4 partial + 1 post-form tile + 1 page1 = 7 renders;
+	// Cached: 1 base + 1st partial + 2nd triggers whole-page + 0*2 cache hits + 1 post-form tile (invalidated) + 1 page1 = 5 renders
 	assert.equal(baseline.renderStartCalls, 7);
-	assert.equal(cached.renderStartCalls, 4, "3 subsequent tiles on redecode-heavy image page should hit whole-page cache");
+	assert.equal(cached.renderStartCalls, 5, "subsequent partial tiles on same worker should hit whole-page cache");
 	assert.equal(cached.renderedAfterOtherPageFormEdit, 1, "form edit on another page must invalidate cached page 0 bitmap");
 	// Heavy page 0 (grown >= 16 MiB during renderTile) must be evicted when switching to page 1 (baseline keeps both in 8-page LRU)
 	assert.equal(baseline.closedOnSwitch, 0);

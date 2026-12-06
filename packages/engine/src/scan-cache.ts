@@ -20,19 +20,31 @@ export interface PageBitmapCacheEntry {
 
 export interface WholePageCacheQuery {
 	page: number;
+	scale: number;
 	pw: number;
 	ph: number;
 	w: number;
 	h: number;
 	reduce: number;
 	redecodePages: ReadonlySet<number>;
+	/** Set when this worker already rendered a slow partial tile for this `(page, scale, pw, ph)`. */
+	seenPartial?: { page: number; scale: number; pw: number; ph: number } | null;
 	maxBytes?: number;
 }
 
-/** True when a partial tile on a known re-decode-heavy image page fits the whole-page cache budget. */
+/**
+ * True when a second partial tile on the same worker for a known re-decode-heavy image page
+ * fits the whole-page cache budget. Requiring a prior partial tile on this worker avoids
+ * whole-page overwork when 4 workers split a 4-tile viewport one tile each.
+ */
 export function shouldCacheWholePage(q: WholePageCacheQuery): boolean {
 	if (q.reduce !== 1) return false;
 	if (!q.redecodePages.has(q.page)) return false;
+	if (q.seenPartial !== undefined) {
+		if (!q.seenPartial || q.seenPartial.page !== q.page || q.seenPartial.scale !== q.scale || q.seenPartial.pw !== q.pw || q.seenPartial.ph !== q.ph) {
+			return false;
+		}
+	}
 	if (q.pw <= 0 || q.ph <= 0 || q.w <= 0 || q.h <= 0) return false;
 	if (q.w >= q.pw && q.h >= q.ph) return false;
 	const limit = q.maxBytes ?? PAGE_BITMAP_CACHE_MAX_BYTES;

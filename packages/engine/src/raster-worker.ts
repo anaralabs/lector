@@ -75,9 +75,12 @@ const redecodePages = new Set<number>();
 const pageHasImageCache = new Map<number, boolean>();
 /** Single-entry whole-page unbaked RGBA cache for re-decode-heavy image pages (JS heap, capped at 24 MiB). */
 let pageBitmapCache: PageBitmapCacheEntry | null = null;
+/** Last `(page, scale, pw, ph)` for which this worker rendered a partial tile (gates whole-page caching to multi-tile bursts on one worker). */
+let lastPartialTile: { page: number; scale: number; pw: number; ph: number } | null = null;
 
 function clearPageBitmapCache(pageIndex?: number) {
 	if (pageBitmapCache && (pageIndex === undefined || pageBitmapCache.page === pageIndex)) pageBitmapCache = null;
+	if (lastPartialTile && (pageIndex === undefined || lastPartialTile.page === pageIndex)) lastPartialTile = null;
 }
 
 function pageHasRasterImage(page: number, index: number): boolean {
@@ -279,7 +282,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			let notes = noteIcons.get(msg.page);
 			if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
 			showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
-			let cacheWhole = shouldCacheWholePage({ page: msg.page, pw, ph, w, h, reduce: r, redecodePages });
+			let cacheWhole = shouldCacheWholePage({ page: msg.page, scale: msg.scale, pw, ph, w, h, reduce: r, redecodePages, seenPartial: lastPartialTile });
 			let rw = cacheWhole ? pw : sw;
 			let rh = cacheWhole ? ph : sh;
 			let rdx = cacheWhole ? 0 : dx;
@@ -326,6 +329,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			} else {
 				buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), sw, sh, w, h, r);
 				const isPartial = w < pw || h < ph;
+				if (r === 1 && isPartial) lastPartialTile = { page: msg.page, scale: msg.scale, pw, ph };
 				const slowThreshold = isPartial ? REDECODE_TILE_MS : REDECODE_BASE_MS;
 				if (r === 1 && renderMs >= slowThreshold && !redecodePages.has(msg.page) && pageHasRasterImage(page, msg.page)) {
 					redecodePages.add(msg.page);
