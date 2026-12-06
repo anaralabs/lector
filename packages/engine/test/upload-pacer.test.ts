@@ -263,3 +263,14 @@ test("ViewerCore enforces per-frame upload budget after idle frames, backs off o
 		else (globalThis as Record<string, unknown>).document = prevDoc;
 	}
 });
+
+test("UploadPacer adapts vsync on steady 30 Hz displays even while uploading every frame", () => {
+	const pacer = new UploadPacer({ mainThread: false });
+	// Simulate steady 30 Hz scrolling (33.3 ms frames) with a 1 MiB tile uploaded every frame.
+	for (let i = 0; i < 60; i++) {
+		pacer.observeFrame(33.3, true);
+		pacer.recordUpload(UPLOAD_TILE_BYTES);
+	}
+	assert.ok(pacer.vsync > 28, `vsync must adapt toward 33.3 ms on 30 Hz displays, got ${pacer.vsync.toFixed(1)} ms`);
+	assert.ok(pacer.budget > UPLOAD_TILE_BYTES, `budget must recover above 1 MiB floor once adapted to 30 Hz, got ${pacer.budget}`);
+});

@@ -3564,7 +3564,9 @@ export class ViewerCore {
 		const tag = this.bakeTag();
 		this.pool.request(key, priority, { t: "tile", page, scale, x, y, w, h, ...(bake && { bake }) }, (res) => {
 			if (res.t === "error") {
-				tile.failed = true;
+				const cur = this.tiles.get(key) ?? tile;
+				cur.failed = true;
+				this.placeholders.delete(cur);
 				this.placeholders.delete(tile);
 				this.requestFrame();
 			}
@@ -3575,9 +3577,12 @@ export class ViewerCore {
 			this.firstTileRasterMs ||= r.ms;
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
-			if (this.tiles.get(key) !== tile || tag !== this.bakeTag() || tile.tex || tile.arrived) {
+			const live = this.tiles.get(key);
+			const target = live && !live.tex && !live.arrived && !live.failed && tag === this.bakeTag() ? live : null;
+			if (!target) {
 				this.release(pixels, true);
-				if (this.tiles.get(key) === tile && tag !== this.bakeTag() && !tile.tex) this.dropTile(tile);
+				if (live === tile && tag !== this.bakeTag() && !tile.tex) this.dropTile(tile);
+				else if (live && !live.tex && !live.arrived && !live.failed) this.requestFrame();
 				return;
 			}
 			// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
@@ -3599,19 +3604,19 @@ export class ViewerCore {
 					);
 				}
 			}
-			tile.arrived = true;
-			this.placeholders.delete(tile);
+			target.arrived = true;
+			this.placeholders.delete(target);
 			if (r.bitmap && r.baked) this.gl.warm?.(r.bitmap);
-			this.arrived.push({ tile, pixels, baked: !!r.baked });
+			this.arrived.push({ tile: target, pixels, baked: !!r.baked });
 			this.requestFrame();
 		}, Math.min(1, frac));
 	}
 
 	/** Visible doc-space rect, optionally grown by a fraction of the viewport. */
-	private viewRect(grow = 0, cam: Camera = this.cam, growX = grow) {
+	private viewRect(grow = 0, cam: Camera = this.cam) {
 		const w = this.vw / cam.zoom;
 		const h = this.vh / cam.zoom;
-		return { x0: cam.x - w * growX, y0: cam.y - h * grow, x1: cam.x + w * (1 + growX), y1: cam.y + h * (1 + grow) };
+		return { x0: cam.x - w * grow, y0: cam.y - h * grow, x1: cam.x + w * (1 + grow), y1: cam.y + h * (1 + grow) };
 	}
 
 	private pagesIn(v: { y0: number; y1: number }) {
@@ -3655,7 +3660,7 @@ export class ViewerCore {
 		const focusOnly = remoteBusy || jumpFocus;
 		const view = this.viewRect(0, cam);
 		const grow = focusOnly ? 0 : remote || this.uploadPacer.throttled ? 0.25 : 0.75;
-		const ahead = this.viewRect(grow, cam, Math.min(grow, 0.25));
+		const ahead = this.viewRect(grow, cam);
 		let arrivedBytes = 0;
 		for (const item of this.arrived) arrivedBytes += item.tile.w * item.tile.h * 4;
 		const uploadBackpressure = this.uploadPacer.backpressured(this.arrived.length, arrivedBytes);

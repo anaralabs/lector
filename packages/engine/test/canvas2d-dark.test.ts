@@ -287,6 +287,57 @@ test("ViewerCore on canvas2d drops stale-bakeTag tiles on dark toggle, skips non
 		} finally {
 			swapCore.dispose();
 		}
+		// Quick dark -> light -> dark toggle while a dark tile render is in flight must deliver
+		// the returning dark pixels to the newly recreated live tile rather than stranding it blank.
+		const togglePort = new FakePort();
+		let toggleFrames = 0;
+		const toggleCore = new ViewerCore(
+			makeTrackedCanvas() as unknown as OffscreenCanvas,
+			[togglePort as unknown as MessagePort],
+			() => {},
+			() => {
+				toggleFrames++;
+			},
+			{ compositor: "canvas2d", dark: true, initialZoom: 1 },
+		);
+		try {
+			toggleCore.handle({ type: "resize", w: 800, h: 600, dpr: 1 });
+			togglePort.reply({
+				t: "opened",
+				pageCount: 1,
+				sizes: [[0, 612, 792]],
+				info: { pageCount: 1, encrypted: false, hasForm: false },
+			});
+			const darkJob = togglePort.sent.find((m): m is Extract<ToRaster, { t: "tile" }> => m.t === "tile");
+			assert.ok(darkJob && darkJob.bake, "initial dark tile job must be in flight");
+			const ti = toggleCore as unknown as {
+				arrived: { tile: { key: string; arrived: boolean }; pixels: unknown }[];
+				tiles: Map<string, { key: string; arrived: boolean; tex: unknown }>;
+				frame(now: number): void;
+			};
+			// Toggle dark -> light (drops dark tile while job is still running), then back to dark (recreates tile under same key).
+			toggleCore.command({ type: "options", options: { dark: false } });
+			toggleCore.command({ type: "options", options: { dark: true } });
+			ti.frame(120);
+			const recreated = [...ti.tiles.values()].find((t) => t.key.startsWith("0:"));
+			assert.ok(recreated, "recreated dark tile must exist after dark->light->dark");
+			togglePort.reply({
+				t: "tile",
+				id: darkJob.id,
+				buf: new ArrayBuffer(darkJob.w * darkJob.h * 4),
+				w: darkJob.w,
+				h: darkJob.h,
+				ms: 2,
+				heap: 0,
+				baked: true,
+			});
+			assert.equal(recreated.arrived, true, "recreated live tile must adopt returning dark render");
+			assert.equal(ti.arrived.length, 1, "adopted pixels must be queued for upload");
+			ti.frame(136);
+			assert.ok(recreated.tex, "adopted pixels must upload cleanly onto the recreated live tile");
+		} finally {
+			toggleCore.dispose();
+		}
 	} finally {
 		env.restore();
 	}

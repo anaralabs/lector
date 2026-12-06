@@ -89,7 +89,7 @@ export class UploadPacer {
 		const lateLimit = continuous ? this.vsync * 1.5 : Math.max(this.vsync * 1.5, NON_CONTINUOUS_LATE_MS);
 		const late = ms > lateLimit;
 
-		if (continuous && ms <= MAX_VSYNC_SAMPLE_MS && (!late || trigger === 0)) {
+		if (continuous && ms <= MAX_VSYNC_SAMPLE_MS) {
 			const sample = Math.max(MIN_VSYNC_MS, Math.min(MAX_VSYNC_MS, ms));
 			this.vsync = Math.max(MIN_VSYNC_MS, Math.min(MAX_VSYNC_MS, this.vsync + (sample - this.vsync) * 0.05));
 		}
