@@ -1183,17 +1183,13 @@ export async function pagePathResources(
 		if (sp) auxSpans.push(sp);
 	};
 
-	// Piggyback small document-open metadata (/Info, /AcroForm) and target-page /Annots onto the final
-	// parallel batch (zero extra RTTs) so attemptOpen() and noteIconIndices() avoid worker sync XHRs.
+	// Piggyback small document-open metadata (/Info, /AcroForm) onto the final parallel batch
+	// (zero extra RTTs) so attemptOpen() avoids worker sync XHRs. Target-page /Annots are added
+	// after resource traversal so citation-heavy pages never starve /ColorSpace or /ExtGState slots.
 	const infoRef = refOf(stripStrings(xref.trailer), "Info");
 	if (infoRef !== null) addAuxRef(infoRef, MAX_META_SINGLE_BYTES);
 	const acroFormRef = walked.catalogText ? refOf(stripStrings(walked.catalogText), "AcroForm") : null;
 	if (acroFormRef !== null) addAuxRef(acroFormRef, MAX_META_SINGLE_BYTES);
-	const annotsSpec = extractTopLevelKey(pageText, "Annots");
-	if (annotsSpec?.ref !== undefined) addAuxRef(annotsSpec.ref, MAX_ANNOT_SINGLE_BYTES);
-	else if (annotsSpec?.arrayRefs) {
-		for (const id of annotsSpec.arrayRefs) addAuxRef(id, MAX_ANNOT_SINGLE_BYTES);
-	}
 
 	const addFontStream = (num: number) => {
 		if (visitedFontStream.has(num) || visitedFontStream.size >= MAX_FONT_STREAM_REFS) return;
@@ -1344,6 +1340,12 @@ export async function pagePathResources(
 	};
 
 	applyResourceTree(await fetchResourceTree(pageText, 0, walked.inheritedResources));
+	// Add target-page /Annots after /ColorSpace and /ExtGState so large annotation arrays only use remaining slots.
+	const annotsSpec = extractTopLevelKey(pageText, "Annots");
+	if (annotsSpec?.ref !== undefined) addAuxRef(annotsSpec.ref, MAX_ANNOT_SINGLE_BYTES);
+	else if (annotsSpec?.arrayRefs) {
+		for (const id of annotsSpec.arrayRefs) addAuxRef(id, MAX_ANNOT_SINGLE_BYTES);
+	}
 
 	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
 	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.

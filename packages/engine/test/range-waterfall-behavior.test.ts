@@ -148,3 +148,36 @@ test("pagePathResources seeds sibling page offsets, /ColorSpace /ExtGState /Anno
 	assert.equal(bigParsed.status, "ok", ">4 KiB /XRef stream dict must parse instead of returning invalid");
 	assert.equal(bigParsed.xref?.offsets.size, entryCount);
 });
+
+test("pagePathResources prioritizes /ColorSpace and /ExtGState over 40+ page /Annots", async () => {
+	const annotIds = Array.from({ length: 40 }, (_, i) => 100 + i);
+	const objs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 1 /Kids [10 0 R] >>"],
+		[10, `<< /Type /Page /Parent 2 0 R /Contents 11 0 R /Resources 12 0 R /Annots [${annotIds.map((id) => `${id} 0 R`).join(" ")}] >>`],
+		[11, "<< /Length 8 >>\nstream\nBT ET\n\n\nendstream"],
+		[12, "<< /ColorSpace << /CS0 20 0 R >> /ExtGState << /GS0 21 0 R >> >>"],
+		[20, "<< /N 3 /Length 64 >>\nstream\n" + "i".repeat(64) + "\nendstream"],
+		[21, "<< /Type /ExtGState /ca 0.8 >>"],
+		...annotIds.map((id): [number, string] => [id, "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] >>"]),
+	];
+	let raw = "%PDF-1.7\n";
+	const offs = new Map<number, number>();
+	for (const [num, body] of objs) {
+		offs.set(num, raw.length);
+		raw += `${num} 0 obj\n${body}\nendobj\n`;
+	}
+	const maxObj = Math.max(...offs.keys());
+	const xrefAt = raw.length;
+	raw += `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) raw += `${String(offs.get(i) ?? 0).padStart(10, "0")} 00000 ${offs.has(i) ? "n" : "f"} \n`;
+	raw += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	const bytes = new TextEncoder().encode(raw);
+	const xref = parseXref(bytes, 0, xrefAt)!;
+	const reader = { read: async (_num: number, off: number) => bytes.subarray(off, Math.min(bytes.length, off + 4096)) };
+	const res = await pagePathResources(xref, 0, reader, { fileLength: bytes.length, completeXref: true, xrefOffset: xrefAt, coalesceGap: 0 });
+	assert.ok(res);
+	const covers = (id: number) => res.spans.some(([s, e]) => s <= offs.get(id)! && e > offs.get(id)!);
+	assert.ok(covers(20), "40 /Annots must not starve /ColorSpace ICC prefetch");
+	assert.ok(covers(21), "40 /Annots must not starve /ExtGState prefetch");
+});

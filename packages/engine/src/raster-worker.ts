@@ -1428,7 +1428,17 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 	newCache();
 	rangeRead = source.kind === "url";
 	const earlyBlocks = early.splice(0);
-	if (source.kind === "url") for (const [start, data] of [...(source.seeds ?? []), ...earlyBlocks]) cache!.seed(start, data);
+	if (source.kind === "url") {
+		// Seed mid-file resources first and head/tail/xref granules last so LRU eviction never drops opening metadata when seeds exceed urlCacheBaseMax.
+		const allSeeds = [...(source.seeds ?? []), ...earlyBlocks];
+		const hot: [number, Uint8Array][] = [];
+		for (const entry of allSeeds) {
+			const [start, data] = entry;
+			if (start < 256 * 1024 || start + data.length >= fileLen - 1024 * 1024) hot.push(entry);
+			else cache!.seed(start, data);
+		}
+		for (const [start, data] of hot) cache!.seed(start, data);
+	}
 	await loadDocument(pendingPassword ?? msg.password);
 }
 

@@ -2673,6 +2673,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 							return;
 						}
 						loaded.rangeXref.knownMax = Math.max(1, Math.floor(urlCacheCap / RANGE_GRANULE));
+						while (loaded.rangeXref.known.size > loaded.rangeXref.knownMax) {
+							const oldest = loaded.rangeXref.known.values().next().value;
+							if (oldest === undefined) break;
+							loaded.rangeXref.known.delete(oldest);
+						}
 						rangeXref = loaded.rangeXref;
 						lazyXrefTailStart = null;
 						activeXref = loaded.rangeXref;
