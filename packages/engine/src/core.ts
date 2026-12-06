@@ -1433,7 +1433,8 @@ export class ViewerCore {
 		const f = this.flight;
 		if (!f) return false;
 		if (f.start < 0) {
-			const waitPages = this.pagesIn(this.viewRect(0, f.to));
+			const toPages = this.pagesIn(this.viewRect(0, f.to));
+			const waitPages = this.pool.affinity ? toPages : [...new Set([...toPages, ...this.pagesIn(this.viewRect(0, f.from))])];
 			const ready = waitPages.every((p) => this.hasReadyPageBitmap(p));
 			if (!ready && performance.now() - f.requested < FLIGHT_WAIT_MS) return true;
 			f.start = now;
@@ -3643,9 +3644,14 @@ export class ViewerCore {
 			this.ensureTile(p, s, 0, 0, w, h, priority, keep, pin);
 		};
 
-		// 0. flight: pin and prioritise destination base bitmaps only (suppress intermediate path/neighbour pages).
+		// 0. flight: pin and prioritise destination base bitmaps first; on local docs also pin the
+		// ease-in start view's base bitmaps right behind them (no intermediate sharp tiles or neighbours)
+		// so long teleported flights never slide in across a blank page.
 		if (flight) {
 			for (const p of targetVisible) baseTile(p, -1 + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6, true);
+			if (!remote) {
+				for (const p of this.pagesIn(this.viewRect(0, flight.from))) baseTile(p, -0.5 + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6, true);
+			}
 		}
 
 		// 1. a whole-page base bitmap for everything near the viewport: never blank.

@@ -158,13 +158,10 @@ test("citation jump pre-queues destination tiles immediately at flight start bef
 			// Immediately after command (before any rAF runs and while camera is still at page 0):
 			assert.equal(internal.cam.y, page0CamY, "viewport camera has not moved yet");
 			const dispatched = ports.flatMap((p) => p.sent.filter((m): m is TileMsg => m.t === "tile"));
-			assert.equal(dispatched.length, 1, `expected 1 immediate base probe for page 120 before rAF, got ${JSON.stringify(dispatched.map((m) => [m.page, m.scale]))}`);
-			assert.equal(dispatched[0]!.page, 120);
-			assert.equal(dispatched[0]!.scale, 1, "base tile probe for page 120 should dispatch first");
-
-			// Sharp tiles for page 120 must already be queued at urgent priority (< URGENT), with zero intermediate/neighbor pages or text preempting them.
+			assert.ok(dispatched.some((m) => m.page === 120 && m.scale === 1), `expected immediate base probe for page 120 before rAF, got ${JSON.stringify(dispatched.map((m) => [m.page, m.scale]))}`);
+			// Local long jumps may also pin the teleported ease-in start page's base tile (page 119) behind page 120 so the ease-in never slides across blank paper; no sharp tiles for 119 or neighbors are queued.
 			const queued = internal.pool.debugQueue();
-			assert.ok(queued.length > 0, "destination sharp tiles must be pre-queued at flight start");
+			assert.ok(queued.some((entry) => entry.startsWith("120:")), "destination sharp tiles must be pre-queued at flight start");
 			for (const entry of queued) {
 				assert.ok(entry.startsWith("120:"), `expected only page 120 tiles queued during flight, got ${JSON.stringify(queued)}`);
 				const prio = Number(entry.split("@")[1]);
@@ -176,22 +173,26 @@ test("citation jump pre-queues destination tiles immediately at flight start bef
 				"text extraction must not be dispatched during flight ahead of sharp tiles",
 			);
 
-			// Complete the base probe on lane 0: all 4 workers must immediately fan out page 120's sharp tiles in parallel.
-			const probePort = ports.find((p) => p.sent.some((m) => m.t === "tile" && m.page === 120))!;
-			const probe = probePort.sent.find((m): m is TileMsg => m.t === "tile" && m.page === 120)!;
-			probePort.reply({ t: "tile", id: probe.id, bitmap: makeBitmap(probe.w, probe.h), baked: true, w: probe.w, h: probe.h, ms: 8, heap: 0 });
+			// Complete the base probes (destination page 120 + local ease-in start page 119): all workers fan out page 120 sharp tiles in parallel.
+			for (const p of ports) {
+				for (const m of [...p.sent]) {
+					if (m.t === "tile" && m.scale === 1) {
+						p.reply({ t: "tile", id: m.id, bitmap: makeBitmap(m.w, m.h), baked: true, w: m.w, h: m.h, ms: 8, heap: 0 });
+					}
+				}
+			}
 
-			const sharpSent = ports.flatMap((p) => p.sent.filter((m): m is TileMsg => m.t === "tile" && m.id !== probe.id));
-			assert.equal(sharpSent.length, 4, `all 4 workers must fan out page 120 sharp tiles after base probe, got ${sharpSent.length}`);
+			const sharpSent = ports.flatMap((p) => p.sent.filter((m): m is TileMsg => m.t === "tile" && m.scale > 1));
+			assert.equal(sharpSent.length, 4, `all 4 workers must fan out page 120 sharp tiles after base probes, got ${sharpSent.length}`);
 			assert.ok(
 				sharpSent.every((m) => m.page === 120 && m.scale > 1),
 				`every fanned-out tile must be a sharp tile for page 120, got ${JSON.stringify(sharpSent.map((m) => [m.page, m.scale]))}`,
 			);
 
-			// On the very next rAF, stepFlight starts immediately because page 120's base tile is already arrived (no 80ms stall on intermediate page 119).
+			// On the very next rAF, stepFlight starts immediately because both page 120 and the ease-in start page base bitmaps have arrived (no blank slide-in).
 			const f1 = rafs.shift()!;
 			f1(now + 16);
-			assert.ok(internal.flight && internal.flight.start >= 0, "flight must start on the first rAF once destination base bitmap has arrived");
+			assert.ok(internal.flight && internal.flight.start >= 0, "flight must start on the first rAF once destination and ease-in start base bitmaps have arrived");
 		} finally {
 			core.dispose();
 		}
@@ -212,21 +213,32 @@ test("intermediate scrolled-past pages and offscreen neighbors are suppressed du
 				}
 				const dispatchedPages = new Set<number>();
 				for (const p of ports) for (const m of p.sent) if (m.t === "tile") dispatchedPages.add(m.page);
-				// Step mid-flight frames while only replying to base tile of page 20 (keep sharp tiles pending so flight stays in progress).
-				const basePort = ports.find((p) => p.sent.some((m) => m.t === "tile" && m.page === 20))!;
-				const baseJob = basePort.sent.find((m): m is TileMsg => m.t === "tile" && m.page === 20)!;
-				basePort.reply({ t: "tile", id: baseJob.id, bitmap: makeBitmap(baseJob.w, baseJob.h), baked: true, w: baseJob.w, h: baseJob.h, ms: 5, heap: 0 });
+				// Step mid-flight frames while replying to base tiles (keep sharp tiles pending so flight stays in progress).
+				for (const p of ports) {
+					for (const m of [...p.sent]) {
+						if (m.t === "tile" && m.scale === 1) {
+							p.reply({ t: "tile", id: m.id, bitmap: makeBitmap(m.w, m.h), baked: true, w: m.w, h: m.h, ms: 5, heap: 0 });
+						}
+					}
+				}
+				const sharpPages = new Set<number>();
 				for (let step = 0; step < 5; step++) {
 					t += 30;
 					const fn = rafs.shift();
 					if (fn) fn(t);
 					for (const p of ports) {
-						for (const m of p.sent) if (m.t === "tile") dispatchedPages.add(m.page);
+						for (const m of p.sent) {
+							if (m.t === "tile") {
+								dispatchedPages.add(m.page);
+								if (m.scale > 1) sharpPages.add(m.page);
+							}
+						}
 					}
 				}
 				assert.ok(internal.flight !== null, "flight should still be in progress mid-way");
 				assert.ok(dispatchedPages.has(20), "destination page 20 must be dispatched");
-				assert.equal(dispatchedPages.has(19), false, `intermediate scrolled-past page 19 must be suppressed during flight, saw pages ${[...dispatchedPages]}`);
+				assert.equal(sharpPages.has(19), false, `intermediate page 19 must never queue sharp tiles mid-flight, saw sharp pages ${[...sharpPages]}`);
+				assert.equal(dispatchedPages.has(18), false, `offscreen neighbor page 18 must be suppressed during flight, saw pages ${[...dispatchedPages]}`);
 				assert.equal(dispatchedPages.has(21), false, `offscreen neighbor page 21 must be suppressed during flight, saw pages ${[...dispatchedPages]}`);
 				const queued = internal.pool.debugQueue();
 				assert.ok(
@@ -285,11 +297,17 @@ test("retargeting mid-flight (A -> B) cancels A's in-flight tiles, drops A's que
 			// Start Flight A -> page 50.
 			core.command({ type: "reveal", page: 50, rect: { x: 80, y: 300, w: 300, h: 40 }, animate: true, flight: 10 });
 			if (!ports.some((p) => p.sent.some((m) => m.t === "tile" && m.page === 50))) rafs.shift()?.(now + 16);
-			const basePortA = ports.find((p) => p.sent.some((m) => m.t === "tile" && m.page === 50))!;
-			const baseJobA = basePortA.sent.find((m): m is TileMsg => m.t === "tile" && m.page === 50)!;
-			// Finish page 50 base tile so BOTH lanes start rendering page 50 sharp tiles.
-			basePortA.reply({ t: "tile", id: baseJobA.id, bitmap: makeBitmap(baseJobA.w, baseJobA.h), baked: true, w: baseJobA.w, h: baseJobA.h, ms: 6, heap: 0 });
-			const inflightA = ports.map((p) => p.sent.filter((m): m is TileMsg => m.t === "tile" && m.id !== baseJobA.id).at(-1)!);
+			// Finish Flight A base probes (destination page 50 + local ease-in start page 49) so BOTH lanes start rendering page 50 sharp tiles.
+			const baseIds = new Set<number>();
+			for (const p of ports) {
+				for (const m of [...p.sent]) {
+					if (m.t === "tile" && m.scale === 1) {
+						baseIds.add(m.id);
+						p.reply({ t: "tile", id: m.id, bitmap: makeBitmap(m.w, m.h), baked: true, w: m.w, h: m.h, ms: 6, heap: 0 });
+					}
+				}
+			}
+			const inflightA = ports.map((p) => p.sent.filter((m): m is TileMsg => m.t === "tile" && !baseIds.has(m.id)).at(-1)!);
 			assert.equal(inflightA.filter((m) => m?.page === 50).length, 2, "both workers should be busy on Flight A sharp tiles");
 			for (const p of ports) p.sent.length = 0;
 
@@ -307,21 +325,24 @@ test("retargeting mid-flight (A -> B) cancels A's in-flight tiles, drops A's que
 				inflightA.map((m) => m.id).sort((a, b) => a - b),
 				"both in-flight Flight A tiles must receive cancel immediately",
 			);
-			// Queue and pins must contain ONLY page 150 (no leftover page 50 tiles or text:50).
+			// Queue and pins must contain ONLY Flight B (destination page 150 + local ease-in start page 149 base; no leftover page 50 tiles or text:50).
 			const queued = internal.pool.debugQueue();
-			assert.ok(queued.length > 0 && queued.every((q) => q.startsWith("150:")), `queue must only hold Flight B page 150 tiles, got ${JSON.stringify(queued)}`);
 			assert.ok(
-				[...internal.pinned].every((k) => k.startsWith("150:")),
-				`pinned must only hold Flight B page 150 keys, got ${JSON.stringify([...internal.pinned])}`,
+				queued.length > 0 && queued[0]!.startsWith("150:1:") && queued.every((q) => q.startsWith("150:") || q.startsWith("149:1:")),
+				`queue must only hold Flight B page 150 tiles and ease-in start page 149 base, got ${JSON.stringify(queued)}`,
+			);
+			assert.ok(
+				[...internal.pinned].every((k) => k.startsWith("150:") || k.startsWith("149:1:")),
+				`pinned must only hold Flight B page 150 and ease-in page 149 base keys, got ${JSON.stringify([...internal.pinned])}`,
 			);
 
-			// Once workers acknowledge cancellation, page 150's base tile dispatches immediately.
+			// Once workers acknowledge cancellation, page 150's base tile dispatches first (followed by ease-in page 149 base on the second worker).
 			for (let i = 0; i < ports.length; i++) {
 				ports[i]!.sent.length = 0;
 				ports[i]!.reply({ t: "cancelled", id: inflightA[i]!.id });
 			}
 			const dispatchedB = ports.flatMap((p) => p.sent.filter((m): m is TileMsg => m.t === "tile"));
-			assert.equal(dispatchedB.length, 1);
+			assert.ok(dispatchedB.length >= 1 && dispatchedB.every((m) => m.page === 150 || (m.page === 149 && m.scale === 1)));
 			assert.equal(dispatchedB[0]!.page, 150);
 
 			// Also verify page 50's already-arrived base bitmap is dropped as stale on the next frame instead of uploaded.
