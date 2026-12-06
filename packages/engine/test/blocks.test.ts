@@ -319,3 +319,34 @@ test("onFetched passes owned=true for unaliased multi-granule fetches after fill
 	assert.deepEqual(read(subCache, 0, 128), file.subarray(0, 128));
 	assert.deepEqual(subOwned, [false]);
 });
+
+test("clustered forward misses across sub-block cached islands keep growing read-ahead while distant seeks reset", () => {
+	const G = 16 * 1024;
+	const B = 256 * 1024;
+	const bigLen = 4 * 1024 * 1024;
+	const big = Uint8Array.from({ length: bigLen }, (_, i) => (i * 11 + (i >> 9)) & 0xff);
+	const calls: [number, number][] = [];
+	const cache = new BlockCache(
+		bigLen,
+		{
+			size: () => B,
+			fetch: (s, e) => {
+				calls.push([s, e]);
+				return big.slice(s, e);
+			},
+		},
+		{ granule: G, maxRun: 4, max: 4 * 1024 * 1024 },
+	);
+	// Seed a single 16 KiB granule at the start of block 1 (256 KiB), so the next forward miss
+	// starts at 256 KiB + 16 KiB (sub-block offset past previous fetch end 256 KiB).
+	cache.seed(B, big.slice(B, B + G));
+	assert.deepEqual(read(cache, 0, 64), big.subarray(0, 64));
+	assert.deepEqual(read(cache, B + G + 10, 64), big.subarray(B + G + 10, B + G + 74));
+	assert.equal(calls.length, 2);
+	assert.equal(calls[0]![1] - calls[0]![0], B, "first miss reads 1 block");
+	assert.ok(calls[1]![1] - calls[1]![0] >= 2 * B - G, `clustered forward miss past a 16 KiB seed must grow read-ahead to ~2 blocks, got ${calls[1]![1] - calls[1]![0]}`);
+	// Distant forward jump (> 1 block past last fetch end) resets read-ahead back to 1 block.
+	calls.length = 0;
+	assert.deepEqual(read(cache, 3 * 1024 * 1024, 64), big.subarray(3 * 1024 * 1024, 3 * 1024 * 1024 + 64));
+	assert.deepEqual(calls, [[3 * 1024 * 1024, 3 * 1024 * 1024 + B]]);
+});

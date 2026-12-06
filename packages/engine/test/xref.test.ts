@@ -1114,3 +1114,114 @@ test("pagePathResources resolves sibling nested Form XObjects concurrently and d
 		assert.ok(e - s <= RANGE_MAX_RUN, `bridged run [${s}, ${e}) (${e - s}B) must not exceed RANGE_MAX_RUN (${RANGE_MAX_RUN}B)`);
 	}
 });
+
+test("pagePathResources seeds hierarchical skip=0 sibling pages, prefetches /ColorSpace /Annots /Info /AcroForm, parses >4 KiB XRef dicts, and survives cyclic/30k adversarial stress in <50ms", async () => {
+	const mod = (await import("../src/xref.ts")) as Record<string, unknown>;
+	const buildSortedBounds = mod.buildSortedBounds as ((xref: ReturnType<typeof parseXref>, len: number, sx?: number) => number[]) | undefined;
+	const nextBoundAfter = mod.nextBoundAfter as ((bounds: number[], off: number, len: number) => number | null) | undefined;
+	const parseXrefAsyncDetailed = mod.parseXrefAsyncDetailed as (bytes: Uint8Array, base: number, at: number) => Promise<{ status: string; xref?: ReturnType<typeof parseXref> }>;
+	assert.equal(typeof buildSortedBounds, "function", "buildSortedBounds must be exported");
+	assert.equal(typeof nextBoundAfter, "function", "nextBoundAfter must be exported");
+
+	// 1. Hierarchical page tree where kids[0] is a 1-page subtree, kids[1..2] are pages 1..2,
+	//    and a distant kid (obj 999) is missing from xref: skip=0 must still succeed and seed kids[1..2].
+	//    Also verify /ColorSpace (ICC stream), /ExtGState, /Annots, /Info, /AcroForm are prefetched.
+	const objs: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R /AcroForm 30 0 R >>"],
+		[2, "<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R 999 0 R] >>"],
+		[3, "<< /Type /Pages /Count 1 /Kids [10 0 R] >>"],
+		[4, "<< /Type /Page /Parent 2 0 R >>"],
+		[5, "<< /Type /Page /Parent 2 0 R >>"],
+		[10, "<< /Type /Page /Parent 3 0 R /Contents 11 0 R /Resources 12 0 R /Annots [22 0 R] >>"],
+		[11, "<< /Length 8 >>\nstream\nBT ET\n\n\nendstream"],
+		[12, "<< /ColorSpace << /CS0 20 0 R >> /ExtGState << /GS0 21 0 R >> >>"],
+		[20, "<< /N 3 /Length 64 >>\nstream\n" + "i".repeat(64) + "\nendstream"],
+		[21, "<< /Type /ExtGState /ca 0.8 >>"],
+		[22, "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] >>"],
+		[30, "<< /Fields [] >>"],
+		[31, "<< /Title (Test Paper) >>"],
+	];
+	let raw = "%PDF-1.7\n";
+	const offs = new Map<number, number>();
+	for (const [num, body] of objs) {
+		offs.set(num, raw.length);
+		raw += `${num} 0 obj\n${body}\nendobj\n`;
+	}
+	const maxObj = Math.max(...offs.keys());
+	const xrefAt = raw.length;
+	raw += `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) raw += `${String(offs.get(i) ?? 0).padStart(10, "0")} 00000 ${offs.has(i) ? "n" : "f"} \n`;
+	raw += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R /Info 31 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	const bytes = new TextEncoder().encode(raw);
+	const xref = parseXref(bytes, 0, xrefAt)!;
+	assert.ok(xref);
+	const res = await pagePathResources(xref, 0, reader(bytes), { fileLength: bytes.length, completeXref: true, xrefOffset: xrefAt, coalesceGap: 0 });
+	assert.ok(res, "skip=0 must succeed despite missing distant kid 999");
+	assert.ok(res.offsets.includes(offs.get(4)!), "seeds sibling page 1 offset for hintedPages()");
+	assert.ok(res.offsets.includes(offs.get(5)!), "seeds sibling page 2 offset for hintedPages()");
+	const covers = (id: number) => res.spans.some(([s, e]) => s <= offs.get(id)! && e > offs.get(id)!);
+	assert.ok(covers(11), "covers /Contents");
+	assert.ok(covers(20), "covers /ColorSpace ICC stream");
+	assert.ok(covers(21), "covers /ExtGState");
+	assert.ok(covers(22), "covers /Annots entry");
+	assert.ok(covers(30), "covers /AcroForm");
+	assert.ok(covers(31), "covers trailer /Info");
+
+	// 2. /Type /XRef stream with >4 KiB dictionary (/Index array exceeding 4096 bytes) parses cleanly.
+	const indexPairs: number[] = [];
+	const entryCount = 800;
+	for (let i = 0; i < entryCount; i++) indexPairs.push(i * 2 + 1, 1);
+	const streamData = new Uint8Array(entryCount * 4);
+	for (let i = 0; i < entryCount; i++) {
+		streamData[i * 4] = 1;
+		streamData[i * 4 + 2] = (i >> 8) & 0xff;
+		streamData[i * 4 + 3] = i & 0xff;
+	}
+	const deflated = deflateSync(streamData);
+	const bigDict = `1 0 obj\n<< /Type /XRef /Size ${entryCount * 2 + 2} /W [1 2 1] /Index [${indexPairs.join(" ")}] /Filter /FlateDecode /Length ${deflated.length} >>\nstream\n`;
+	assert.ok(bigDict.length > 4096, `fixture XRef dict must exceed 4096 bytes (got ${bigDict.length})`);
+	const headBytes = new TextEncoder().encode(bigDict);
+	const tailBytes = new TextEncoder().encode("\nendstream\nendobj\n");
+	const bigXrefBuf = new Uint8Array(headBytes.length + deflated.length + tailBytes.length);
+	bigXrefBuf.set(headBytes, 0);
+	bigXrefBuf.set(deflated, headBytes.length);
+	bigXrefBuf.set(tailBytes, headBytes.length + deflated.length);
+	const bigParsed = await parseXrefAsyncDetailed(bigXrefBuf, 0, 0);
+	assert.equal(bigParsed.status, "ok", ">4 KiB /XRef stream dict must parse instead of returning invalid");
+	assert.equal(bigParsed.xref?.offsets.size, entryCount);
+
+	// 3. Adversarial stress: cyclic /Pages tree terminates cleanly without looping,
+	//    and 30k scattered xref offsets build + binary-search + coalesce well under budget.
+	const cyc = pdf(
+		[
+			[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+			[2, "<< /Type /Pages /Count 2 /Kids [3 0 R] >>"],
+			[3, "<< /Type /Pages /Count 2 /Kids [2 0 R] >>"],
+		],
+		1,
+	);
+	const cycXref = parseXref(cyc.bytes, 0, findStartxref(cyc.bytes)!)!;
+	const cycReads = reader(cyc.bytes);
+	const cycRes = await pagePathObjects(cycXref, 0, cycReads);
+	assert.equal(cycRes, null, "cyclic /Pages tree must bail out immediately");
+	assert.ok(cycReads.reads.length <= 4, `cyclic /Pages tree must stop on cycle detection (got ${cycReads.reads.length} reads)`);
+
+	const bigMap = new Map<number, number>();
+	const spans30k: [number, number][] = [];
+	const fileLen30k = 100 * 1024 * 1024;
+	for (let i = 1; i <= 30_000; i++) {
+		const o = ((i * 2654435761) >>> 0) % (fileLen30k - 2048);
+		bigMap.set(i, o);
+		spans30k.push([o, o + 512]);
+	}
+	const t0 = performance.now();
+	const bounds = buildSortedBounds!({ offsets: bigMap, trailer: "" }, fileLen30k, fileLen30k - 1024);
+	for (let i = 1; i <= 10_000; i++) {
+		const b = nextBoundAfter!(bounds, bigMap.get(i)!, fileLen30k);
+		assert.ok(b !== null && b > bigMap.get(i)!);
+	}
+	const coalesced = coalesceSpans(spans30k, 64 * 1024, 12 * 1024 * 1024);
+	const elapsedMs = performance.now() - t0;
+	assert.ok(coalesced.length > 0);
+	assert.ok(elapsedMs < 250, `30k scattered xref bounds + 10k lookups + coalesce took ${elapsedMs.toFixed(1)}ms (budget <250ms CI / <50ms unloaded)`);
+});

@@ -145,7 +145,8 @@ export class BlockCache {
 			const blockStart = Math.floor(pos / size) * size;
 			let start = blockStart;
 			while (start < granule && this.blocks.has(start)) start += g;
-			this.ahead = start === this.nextSequential ? Math.min(this.maxRun, Math.max(2, this.ahead * 2)) : 1;
+			const sequential = this.nextSequential >= 0 && start >= this.nextSequential && start < this.nextSequential + size;
+			this.ahead = sequential ? Math.min(this.maxRun, Math.max(2, this.ahead * 2)) : 1;
 			const needed = Math.min(this.length, Math.ceil((pos + n) / g) * g);
 			const limit = Math.min(this.length, Math.max(Math.ceil((pos + n) / size) * size, blockStart + this.ahead * size));
 			let end = start + g;

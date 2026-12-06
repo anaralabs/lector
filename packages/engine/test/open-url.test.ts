@@ -1056,3 +1056,96 @@ test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans 
 		},
 	);
 });
+
+test("openUrl avoids bogus spill-over RTTs for objects cached inside head, prefetches large linearized tail xref, and honors custom markKnownGranules cap", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+
+	// 1. >32 MiB non-linearized PDF with Catalog, Pages, Page 0..2, and Contents ALL inside [0, 64 KiB),
+	//    placed near offset 50 KiB so naive `offset + 64 KiB` reads would spill past 64 KiB and trigger
+	//    bogus extra Range requests for 65536..81920 and 81920..98304.
+	const totalLen = 34 * 1024 * 1024;
+	const buf = new Uint8Array(totalLen);
+	buf.set(enc("%PDF-1.7\n"), 0);
+	const offs = new Map<number, number>();
+	const put = (num: number, at: number, body: string) => {
+		offs.set(num, at);
+		buf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), at);
+	};
+	put(1, 50 * 1024, "<< /Type /Catalog /Pages 2 0 R >>");
+	put(2, 52 * 1024, "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] >>");
+	put(3, 54 * 1024, "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>");
+	put(4, 56 * 1024, "<< /Type /Page /Parent 2 0 R >>");
+	put(5, 58 * 1024, "<< /Type /Page /Parent 2 0 R >>");
+	put(6, 60 * 1024, "<< /Length 12 >>\nstream\n0123456789ab\nendstream");
+	put(7, 62 * 1024, "<< /Filler 1 >>");
+	let xref = "xref\n0 8\n0000000000 65535 f \n";
+	for (let i = 1; i <= 7; i++) xref += `${String(offs.get(i)!).padStart(10, "0")} 00000 n \n`;
+	const xrefAt = totalLen - (xref.length + `trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${totalLen}\n%%EOF\n`.length);
+	buf.set(enc(`${xref}trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`), xrefAt);
+
+	const calls: [number, number][] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], totalLen - 1);
+			calls.push([start, end]);
+			return new Response(buf.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${totalLen}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/no-spill.pdf", true, true, 0, new AbortController().signal, net, totalLen);
+			assert.ok("seeds" in opened);
+			assert.equal(
+				calls.length,
+				2,
+				`Catalog/Pages/Page0 already inside 0..64K must require only head+tail (2 requests, no spill-over RTTs), got ${JSON.stringify(calls)}`,
+			);
+		},
+	);
+
+	// 2. Linearized >32 MiB PDF whose main tail xref table starts 400 KiB before EOF (> TAIL_BYTES = 256 KiB):
+	//    openUrl must fetch [startxref, tailStart] upfront so PDFium never sync-XHRs the xref table during open.
+	const linLen = 34 * 1024 * 1024;
+	const linBuf = new Uint8Array(linLen);
+	const linHead = enc(`%PDF-1.7\n1 0 obj\n<< /Linearized 1 /L ${linLen} /O 4 /E 90000 /N 500 /T ${linLen - 400 * 1024} /H [512 1024] >>\nendobj\n`);
+	linBuf.set(linHead, 0);
+	const bigXrefStart = linLen - 400 * 1024;
+	const linTail = enc(`startxref\n${bigXrefStart}\n%%EOF\n`);
+	linBuf.set(linTail, linLen - linTail.length);
+
+	const linCalls: [number, number][] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const parsed = parseRange(new Headers(init?.headers).get("Range"))!;
+			const start = parsed[0];
+			const end = Math.min(parsed[1], linLen - 1);
+			linCalls.push([start, end]);
+			return new Response(linBuf.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${linLen}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/lin-big-xref.pdf", true, true, 0, new AbortController().signal, net, linLen);
+			assert.ok("seeds" in opened);
+			assert.ok(
+				linCalls.some(([s, e]) => s <= bigXrefStart && e >= linLen - 256 * 1024 - 1),
+				`linearized open must prefetch [startxref, tailStart] for >256 KiB tail xref, got ${JSON.stringify(linCalls)}`,
+			);
+		},
+	);
+
+	// 3. markKnownGranules enforces custom worker cache cap (e.g. 768 granules = 12 MiB on 4-worker pool).
+	const G = 16 * 1024;
+	const known = new Set<number>();
+	const pages = new Set<number>([0, 1]);
+	(markKnownGranules as (k: Set<number>, s: number, b: number, l: number, p?: Set<number>, max?: number) => void)(known, 0, 770 * G, 1000 * G, pages, 768);
+	assert.equal(known.size, 768, "markKnownGranules must evict at custom knownMax");
+	assert.equal(known.has(0), false, "oldest granule evicted past 768 cap");
+	assert.equal(pages.size, 0, "eviction clears cached page-residency flags");
+});

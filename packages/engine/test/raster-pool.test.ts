@@ -1143,3 +1143,62 @@ test("onMemoryCheck fires before pump() so a bloated offscreen lane is recycled 
 	assert.equal(pool.recycleBloated(200 * MB, new Set([3, 11]), false, 96 * MB, true), true, "after failed recycle retires, truly-idle allowIdleVisible=true recycles sole visible-page holder");
 	assert.equal(restarts.length, 4);
 });
+
+test("rangeCacheLimit bounds per-worker range cache by worker count and steps down under WASM heap pressure", async () => {
+	const mod = (await import("../src/raster-pool.ts")) as Record<string, unknown>;
+	const rangeCacheLimit = mod.rangeCacheLimit as ((wasmBytes: number, workerCount?: number, baseMax?: number) => number) | undefined;
+	assert.equal(typeof rangeCacheLimit, "function", "rangeCacheLimit must be exported");
+	const MB = 1024 * 1024;
+	// Pool-aware base caps: 1 worker keeps 24 MiB, 2 workers 16 MiB each, 4 workers 12 MiB each (48 MiB total vs 96 MiB).
+	assert.equal(rangeCacheLimit!(16 * MB, 1), 24 * MB);
+	assert.equal(rangeCacheLimit!(16 * MB, 2), 16 * MB);
+	assert.equal(rangeCacheLimit!(16 * MB, 4), 12 * MB);
+	// Monotonic step-down as WASM linear memory crosses LOW/SOFT/HARD thresholds.
+	assert.equal(rangeCacheLimit!(WASM_CACHE_LOW_BYTES, 4), 8 * MB);
+	assert.equal(rangeCacheLimit!(WASM_CACHE_SOFT_BYTES, 4), 6 * MB);
+	assert.equal(rangeCacheLimit!(WASM_CACHE_HARD_BYTES, 4), 4 * MB);
+	assert.equal(rangeCacheLimit!(WASM_CACHE_HARD_BYTES, 1), 4 * MB);
+	// Explicit baseMax is honored and clamped under pressure.
+	assert.equal(rangeCacheLimit!(16 * MB, 1, 12 * MB), 12 * MB);
+	assert.equal(rangeCacheLimit!(WASM_CACHE_LOW_BYTES, 1, 12 * MB), 8 * MB);
+});
+
+test("remote eager tile holds sibling-page jobs off secondary lanes until first paint finishes to avoid pre-paint sync XHR contention", () => {
+	const ports = Array.from({ length: 3 }, () => new FakePort());
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	pool.affinity = true;
+	const baseWasm = 20 * 1024 * 1024;
+	ports[0]!.reply({
+		t: "opened",
+		pageCount: 10,
+		sizes: [
+			[0, 612, 792],
+			[1, 612, 792],
+		],
+		info: { pageCount: 10, encrypted: false, hasForm: false },
+		eager: { page: 0, scale: 1, w: 256, h: 256, baked: false, bakeTag: "" },
+		heap: baseWasm,
+		wasmBytes: baseWasm,
+		cacheBytes: 0,
+	});
+	ports[1]!.reply({ t: "opened", pageCount: 10, sizes: [], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	ports[2]!.reply({ t: "opened", pageCount: 10, sizes: [], info: { pageCount: 10, encrypted: false, hasForm: false }, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+
+	// Page 1 is partially visible in the initial viewport: in remote Range mode it must wait for lane 0's eager first paint.
+	pool.request("p1-base", 10, { t: "tile", page: 1, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.request("p2-base", 15, { t: "tile", page: 2, scale: 1, x: 0, y: 0, w: 256, h: 256 }, () => {}, 1);
+	pool.pump();
+	assert.equal(ports[1]!.sent.length, 0, "lane 1 must not fire competing Range XHRs for page 1 before eager first paint finishes");
+	assert.equal(ports[2]!.sent.length, 0, "lane 2 must stay idle before eager first paint finishes");
+
+	// Once eager finishes, waiting sibling pages dispatch immediately across secondary lanes.
+	ports[0]!.reply({ t: "eager-tile", page: 0, scale: 1, w: 256, h: 256, buf: new ArrayBuffer(0), ms: 10, heap: baseWasm, wasmBytes: baseWasm, cacheBytes: 0 });
+	assert.ok(
+		ports.some((p) => p.busy?.page === 1),
+		"page 1 dispatches immediately after eager-tile finishes",
+	);
+	assert.ok(
+		ports.some((p) => p.busy?.page === 2),
+		"page 2 dispatches immediately after eager-tile finishes",
+	);
+});

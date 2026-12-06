@@ -70,6 +70,8 @@ export type ToRaster =
 			password?: string;
 			sizes?: SizeHint;
 			lowMemory?: boolean;
+			/** per-worker URL range block cache ceiling (bytes), bounded by pool worker count */
+			cacheMaxBytes?: number;
 			eagerTile?: { page: number; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string };
 	  }
 	/** sent to the worker itself (not the port): the full file arrived, read from it from now on */

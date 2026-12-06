@@ -13,7 +13,7 @@ import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMas
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
-import { pageCacheLimit } from "./raster-pool";
+import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX } from "./raster-pool";
 import { ONLINE_WAIT_MS, retryingSync, untilOnline } from "./retry";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
 
@@ -118,14 +118,16 @@ function loadPage(index: number): number {
 }
 
 function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
-	const limit = Math.max(0, (maxPages ?? pageCacheLimit(heap().length)) - reserve);
+	const wasmBytes = heap().length;
+	const limit = Math.max(0, (maxPages ?? pageCacheLimit(wasmBytes)) - reserve);
 	for (const [oldIndex, oldPage] of pages) {
-		if (pages.size <= limit) return;
+		if (pages.size <= limit) break;
 		if (oldIndex === keepIndex || pinned.has(oldIndex)) continue;
 		pages.delete(oldIndex);
 		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
 		P.FPDF_ClosePage(oldPage);
 	}
+	if (source?.kind === "url" && cache) cache.setMax(rangeCacheLimit(wasmBytes, 1, urlCacheBaseMax));
 }
 
 /** Runs `fn` with page `index` loaded and safe from eviction. */
@@ -529,7 +531,7 @@ function trimWorkerMemory() {
 		P.FPDF_ClosePage(page);
 	}
 	if (source?.kind === "blob") cache?.clear();
-	else cache?.trimTo(6 * 1024 * 1024);
+	else cache?.trimTo(Math.min(6 * 1024 * 1024, rangeCacheLimit(heap().length, 1, urlCacheBaseMax)));
 }
 
 type Matrix = [number, number, number, number, number, number];
@@ -878,11 +880,11 @@ const share = (start: number, data: Uint8Array, owned = false) => {
 };
 
 const BLOB_CACHE_MAX = 4 * 1024 * 1024;
-const URL_CACHE_MAX = 24 * 1024 * 1024;
+let urlCacheBaseMax = URL_CACHE_MAX;
 
 function newCache() {
 	const isBlob = source?.kind === "blob";
-	const max = isBlob ? BLOB_CACHE_MAX : URL_CACHE_MAX;
+	const max = isBlob ? BLOB_CACHE_MAX : rangeCacheLimit(P ? heap().length : 0, 1, urlCacheBaseMax);
 	const granule = isBlob ? BLOB_BLOCK : RANGE_GRANULE;
 	const maxRun = Math.max(1, RANGE_MAX_RUN / (isBlob ? BLOB_BLOCK : URL_BLOCK));
 	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { max, onFetched: isBlob ? undefined : share, granule, maxRun });
@@ -1410,6 +1412,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 		return;
 	}
 	source = msg.source;
+	urlCacheBaseMax = msg.cacheMaxBytes ?? URL_CACHE_MAX;
 	if (source.kind === "url" && wholeBlob && wholeBlob.size === source.length) {
 		source = { kind: "blob", blob: wholeBlob };
 	}
