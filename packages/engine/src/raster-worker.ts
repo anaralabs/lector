@@ -483,10 +483,9 @@ function extractPageText(msg: Extract<ToRaster, { t: "text" }>, page: number) {
 	let images: Float32Array;
 	let scans = 0;
 	if (msg.images !== false) {
-		const res = readImages(page, msg.page, xf);
-		images = res.images;
+		const res = pageImagesInfo(page, msg.page, xf);
+		images = res.images.slice();
 		scans = res.scans;
-		imageBoxes.set(msg.page, images.slice());
 	} else {
 		images = new Float32Array(0);
 	}
@@ -516,10 +515,10 @@ function extractImages(msg: Extract<ToRaster, { t: "images" }>) {
 	withPage(msg.page, (page) => {
 		const t0 = performance.now();
 		op = "readImages";
-		const xf = transformFor(msg.page);
-		const { images, scans } = readImages(page, msg.page, xf);
-		imageBoxes.set(msg.page, images.slice());
-		send({ t: "images", id: msg.id, page: msg.page, images, scans, ms: performance.now() - t0, ...heapStats() }, [images.buffer]);
+		const xf = transformFor(msg.page, page);
+		const res = pageImagesInfo(page, msg.page, xf);
+		const images = res.images.slice();
+		send({ t: "images", id: msg.id, page: msg.page, images, scans: res.scans, ms: performance.now() - t0, ...heapStats() }, [images.buffer]);
 	});
 }
 
@@ -616,16 +615,21 @@ function scanImages(page: number, images: ImageBox[], pw: number, ph: number): S
  * colour like vector shapes, so they are recoloured with the rest, and so are
  * scans (see `scanImages`). `scans` counts the images classified as scan paper.
  */
-const imageBoxes = new Map<number, Float32Array>();
+const imageBoxes = new Map<number, { images: Float32Array; scans: number }>();
+
+/** Photo boxes + scan count (page points) for dark-mode baking and photo overlays; read once per page. */
+function pageImagesInfo(page: number, index: number, xf?: Xf) {
+	let cached = imageBoxes.get(index);
+	if (!cached) {
+		cached = readImages(page, index, xf ?? transformFor(index, page));
+		imageBoxes.set(index, cached);
+	}
+	return cached;
+}
 
 /** Photo boxes (page points) for baking dark tiles; read once per page. */
 function pageImages(page: number, index: number) {
-	let boxes = imageBoxes.get(index);
-	if (!boxes) {
-		boxes = readImages(page, index, transformFor(index)).images;
-		imageBoxes.set(index, boxes);
-	}
-	return boxes;
+	return pageImagesInfo(page, index).images;
 }
 
 function readImages(page: number, index: number, xf: Xf): { images: Float32Array; scans: number } {
@@ -1152,6 +1156,7 @@ async function recover(): Promise<boolean> {
 	transforms.clear();
 	inverses.clear();
 	noteIcons.clear();
+	imageBoxes.clear();
 	try {
 		P = await loadPdfium(wasmUrl, wasmModule);
 		P.PDFiumExt_Init();

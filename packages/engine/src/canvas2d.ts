@@ -100,6 +100,14 @@ export class Canvas2DCompositor implements Compositor {
 		}
 		if (!baked) bakePixels(data.data, w, h, gamma, null);
 		ctx.putImageData(data, 0, 0);
+		if (!baked && this.tone) {
+			const toned = surface(w, h);
+			const copy = new Uint8ClampedArray(data.data);
+			bakePixels(copy, w, h, 1, [...this.tone.paper, ...this.tone.ink]);
+			context2d(toned).putImageData(new ImageData(copy, w, h), 0, 0);
+			this.textureBytes += w * h * 4;
+			return { w, h, src: plain, raw: true, toned, toneKey: this.toneKey };
+		}
 		return { w, h, src: plain, raw: !baked, toned: null, toneKey: "" };
 	}
 
