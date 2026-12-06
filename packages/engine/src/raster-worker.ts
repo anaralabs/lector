@@ -279,12 +279,21 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			let notes = noteIcons.get(msg.page);
 			if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
 			showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
-			const cacheWhole = shouldCacheWholePage({ page: msg.page, pw, ph, w, h, reduce: r, redecodePages });
-			const rw = cacheWhole ? pw : sw;
-			const rh = cacheWhole ? ph : sh;
-			const rdx = cacheWhole ? 0 : dx;
-			const rdy = cacheWhole ? 0 : dy;
+			let cacheWhole = shouldCacheWholePage({ page: msg.page, pw, ph, w, h, reduce: r, redecodePages });
+			let rw = cacheWhole ? pw : sw;
+			let rh = cacheWhole ? ph : sh;
+			let rdx = cacheWhole ? 0 : dx;
+			let rdy = cacheWhole ? 0 : dy;
 			bmp = P.FPDFBitmap_Create(rw, rh, 1);
+			if (!bmp && cacheWhole) {
+				cacheWhole = false;
+				rw = sw;
+				rh = sh;
+				rdx = dx;
+				rdy = dy;
+				bmp = P.FPDFBitmap_Create(rw, rh, 1);
+			}
+			if (!bmp) throw new PixelMemoryError(`FPDFBitmap_Create(${rw}x${rh}) returned null`);
 			P.FPDFBitmap_FillRect(bmp, 0, 0, rw, rh, 0xffffffff);
 			const renderStart = performance.now();
 			sliceEnd = renderStart + SLICE_MS;
@@ -310,7 +319,9 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			if (cacheWhole) {
 				const fullBuf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), pw, ph, pw, ph, 1);
 				const fullPixels = new Uint8Array(fullBuf);
-				pageBitmapCache = { page: msg.page, scale: msg.scale, pw, ph, pixels: fullPixels };
+				if (status === FPDF_RENDER_DONE) {
+					pageBitmapCache = { page: msg.page, scale: msg.scale, pw, ph, pixels: fullPixels };
+				}
 				buf = slicePageBitmap(fullPixels, pw, ph, msg.x, msg.y, w, h);
 			} else {
 				buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), sw, sh, w, h, r);
@@ -807,7 +818,8 @@ function loadFailureDetail(err: number): LoadFailureDetail {
 }
 
 function formEdit(m: Extract<ToRaster, { t: "form" }>) {
-	clearPageBitmapCache(m.op.page);
+	// Any form edit (same-named fields across pages or reset buttons) can mutate appearances on other pages.
+	clearPageBitmapCache();
 	const ctx = formContext();
 	const res = ctx && m.op.page >= 0 && m.op.page < pageCount ? applyFormOp(ctx, m.op, m.report) : { changed: [], reset: false };
 	formLog.push(m.op);

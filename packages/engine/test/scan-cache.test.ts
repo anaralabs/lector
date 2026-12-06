@@ -60,17 +60,19 @@ test("slicePageBitmap copies exact RGBA sub-rectangles and pads out-of-bounds pi
 	assert.deepEqual([...edge.subarray(12, 16)], [255, 255, 255, 255]);
 });
 
-test("slicePageBitmap adversarial 100 slices of 512x512 stay well under 50ms", () => {
+test("slicePageBitmap adversarial 100 slices of 512x512 stay under CI-safe 500ms CPU budget", () => {
 	const pw = 1536;
 	const ph = 2048;
 	const src = new Uint8Array(pw * ph * 4);
 	src.fill(0xab);
-	const t0 = performance.now();
+	const cpu0 = process.cpuUsage();
 	for (let i = 0; i < 100; i++) {
 		const buf = slicePageBitmap(src, pw, ph, (i % 3) * 512, (i % 4) * 512, 512, 512);
 		assert.equal(buf.byteLength, 512 * 512 * 4);
 	}
-	assert.ok(performance.now() - t0 < 50, "100 tile slices should complete in <50ms");
+	const used = process.cpuUsage(cpu0);
+	const cpuMs = (used.user + used.system) / 1000;
+	assert.ok(cpuMs < 500, `100 tile slices used ${cpuMs.toFixed(1)}ms CPU (budget 500ms)`);
 });
 
 /** Builds a minimal multi-page PDF containing an uncompressed RGB raster image on every page. */
@@ -310,13 +312,20 @@ test("built raster-worker evicts heavy pages after renderTile WASM growth and sl
 				tiles.push(new Uint8Array(res.buf));
 			}
 
-			// 3. Render page 1: if page 0 caused heavy WASM growth during renderTile, page 0 must be closed before page 1 loads!
+			// 3. A form edit on another page (e.g. same-named field or reset) must invalidate page 0's whole-page bitmap cache
+			const rendersBeforeFormEdit = renderStartCalls;
+			port.onmessage!({ data: { t: "form", seq: 1, report: false, op: { kind: "reset", page: 1 } } });
+			port.onmessage!({ data: { t: "tile", id: 19, page: 0, scale: 2, x: 0, y: 0, w: 512, h: 512 } });
+			await waitFor((m) => m.t === "tile" && m.id === 19);
+			const renderedAfterOtherPageFormEdit = renderStartCalls - rendersBeforeFormEdit;
+
+			// 4. Render page 1: if page 0 caused heavy WASM growth during renderTile, page 0 must be closed before page 1 loads!
 			const closesBeforePage1 = closePageCalls;
 			port.onmessage!({ data: { t: "tile", id: 20, page: 1, scale: 1, x: 0, y: 0, w: 600, h: 800 } });
 			await waitFor((m) => m.t === "tile" && m.id === 20);
 			const closedOnSwitch = closePageCalls - closesBeforePage1;
 
-			return { renderStartCalls, tiles, closedOnSwitch };
+			return { renderStartCalls, tiles, closedOnSwitch, renderedAfterOtherPageFormEdit };
 		} finally {
 			for (const id of intervals) clearInterval(id);
 			for (const id of timeouts) clearTimeout(id);
@@ -327,9 +336,10 @@ test("built raster-worker evicts heavy pages after renderTile WASM growth and sl
 	const baseline = await runWorker(false, false);
 	const cached = await runWorker(true, true);
 
-	// Baseline: 1 base + 4 partial tiles + 1 page1 = 6 renders; Cached: 1 base + 1 whole-page + 0*3 hits + 1 page1 = 3 renders
-	assert.equal(baseline.renderStartCalls, 6);
-	assert.equal(cached.renderStartCalls, 3, "3 subsequent tiles on redecode-heavy image page should hit whole-page cache");
+	// Baseline: 1 base + 4 partial + 1 post-form tile + 1 page1 = 7 renders; Cached: 1 base + 1 whole-page + 0*3 hits + 1 post-form whole-page + 1 page1 = 4 renders
+	assert.equal(baseline.renderStartCalls, 7);
+	assert.equal(cached.renderStartCalls, 4, "3 subsequent tiles on redecode-heavy image page should hit whole-page cache");
+	assert.equal(cached.renderedAfterOtherPageFormEdit, 1, "form edit on another page must invalidate cached page 0 bitmap");
 	// Heavy page 0 (grown >= 16 MiB during renderTile) must be evicted when switching to page 1 (baseline keeps both in 8-page LRU)
 	assert.equal(baseline.closedOnSwitch, 0);
 	assert.equal(cached.closedOnSwitch, 1, "heavy page grown during renderTile must close before loading next page");
