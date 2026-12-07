@@ -288,6 +288,10 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			bakePixels(px, w, h, msg.bake.gamma, msg.bake.tone, boxes);
 			// the browser may refuse bitmap memory: the pixels then travel as they are
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			if (runEpoch !== activeEpoch) {
+				bitmap?.close();
+				return;
+			}
 			finishMemory();
 			if (bitmap) {
 				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
@@ -308,7 +312,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			finishMemory();
+			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
 }
@@ -1102,6 +1106,10 @@ async function renderEagerTile(job: EagerJob) {
 			const px = new Uint8ClampedArray(buf);
 			bakePixels(px, w, h, job.bake.gamma, job.bake.tone, boxes);
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			if (runEpoch !== activeEpoch) {
+				bitmap?.close();
+				return;
+			}
 			finishMemory();
 			if (bitmap) {
 				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
@@ -1120,7 +1128,7 @@ async function renderEagerTile(job: EagerJob) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			finishMemory();
+			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
 }
@@ -1541,7 +1549,11 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			}
 			pages.clear();
 			pinned.clear();
+			heavyPages.clear();
 			doc = pageCount = form = fileLen = fileOffset = rendering = 0;
+			op = "";
+			blockSize = BLOB_BLOCK;
+			urlCacheBaseMax = URL_CACHE_MAX;
 			pageSizes.length = formLog.length = 0;
 			cache?.clear();
 			formCtx = cache = source = readFailure = enqueueEager = null;
