@@ -121,7 +121,13 @@ function fakeGlCanvas() {
 	};
 }
 
-function spawnBuiltRasterWorker(wasmBytes: Uint8Array) {
+function spawnBuiltRasterWorker(
+	wasmBytes: Uint8Array,
+	hooks?: {
+		createImageBitmap?: (src: unknown) => Promise<unknown>;
+		ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
+	},
+) {
 	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
 	const posted: unknown[] = [];
 	const trackedPorts: MessagePort[] = [];
@@ -200,6 +206,8 @@ function spawnBuiltRasterWorker(wasmBytes: Uint8Array) {
 		"clearTimeout",
 		"setInterval",
 		"clearInterval",
+		"createImageBitmap",
+		"ImageData",
 		workerSource,
 	);
 	runner(
@@ -231,6 +239,8 @@ function spawnBuiltRasterWorker(wasmBytes: Uint8Array) {
 			trackedIntervals.delete(id);
 			clearInterval(id);
 		}) as typeof clearInterval,
+		hooks?.createImageBitmap,
+		hooks?.ImageData,
 	);
 	return {
 		posted,
@@ -281,6 +291,51 @@ test("resolveInitialPage resolves initialCamera, initialOffset, fraction, and in
 	// initialPage clamped cleanly; empty sizes returns 0
 	assert.equal(resolveInitialPage(sizes, { ...base, initialPage: 99 }), 19);
 	assert.equal(resolveInitialPage([], { ...base, initialPage: 5 }), 0);
+
+	// 1. Exact viewport-edge boundary: page 0 bottom = 12 + 792 = 804 (0px visible -> page 1, matching ViewerCore.pagesIn).
+	const uniform = Array.from({ length: 10 }, () => ({ w: 612, h: 792 }));
+	assert.equal(
+		resolveInitialPage(uniform, { ...base, vw: 800, vh: 600, initialZoom: 1, initialOffset: 804 }),
+		1,
+		"exact bottom edge of page 0 has 0px visible and must resolve to page 1",
+	);
+	assert.equal(
+		resolveInitialPage(uniform, { ...base, vw: 800, vh: 600, initialZoom: 1, initialOffset: 803.5 }),
+		0,
+		"0.5pt inside page 0 bottom must still resolve to page 0",
+	);
+
+	// 2. Explicit initialTarget page takes precedence over saved initialOffset (matching ViewerCore.initCamera).
+	assert.equal(
+		resolveInitialPage(uniform, { ...base, vw: 800, vh: 600, initialZoom: 1, initialPage: 7, initialOffset: 0, hasTargetPage: true }),
+		7,
+		"explicit target page must take precedence over saved initialOffset",
+	);
+	assert.equal(
+		resolveInitialPage(uniform, { ...base, vw: 800, vh: 600, initialZoom: 1, initialPage: 7, initialOffset: 0, hasTargetPage: true, initialCamera: { x: 0, y: 1620, zoom: 1 } }),
+		2,
+		"initialCamera must still take precedence over explicit target page",
+	);
+
+	// 3. fit-page on mixed-size pages uses rects[initialPage] (not rects[0]), matching ViewerCore.fitZoom("page", page).
+	const mixed = [
+		{ w: 1400, h: 1800 }, // page 0 tall/wide -> fitZoom("page", 0) ≈ 0.376
+		{ w: 612, h: 792 },
+		{ w: 612, h: 792 },
+		{ w: 612, h: 792 }, // page 3 -> fitZoom("page", 3) ≈ 0.854
+		{ w: 612, h: 792 },
+		{ w: 612, h: 792 },
+		{ w: 612, h: 792 },
+		{ w: 612, h: 792 },
+	];
+	// At vw=900, vh=700, pageGap=12:
+	//   rects[0].h=1800 -> y1=1824, y2=2628, y3=3432; fitZoom("page", 3) = (700 - 24)/792 = 0.853535...
+	//   initialOffset = 3440 * 0.853535 ≈ 2936 -> camY = 3440 -> page 3! (Whereas rects[0] gave zoom=0.3755 -> camY=7817 -> page 7!)
+	assert.equal(
+		resolveInitialPage(mixed, { ...base, vw: 900, vh: 700, initialZoom: "fit-page", initialPage: 3, initialOffset: 2936 }),
+		3,
+		"fit-page with initialPage=3 must compute zoom from rects[3], not rects[0]",
+	);
 });
 
 test("StandbyWorkerPool.park recycles workers with reset-token barrier without displacing fresh standby workers or breaking replenish", () => {
@@ -451,6 +506,113 @@ test("built raster-worker resets cleanly across rapid open/close/reopen without 
 		assert.equal(eagerC!.page, 5);
 		assert.equal(eagerC!.failed, undefined);
 		assert.match(textC, /DocC page 6/, "reused worker must read DocC text cleanly with zero leakage from DocA/DocB");
+	} finally {
+		for (const p of portsToClose) p.close();
+		worker.dispose();
+	}
+});
+
+test("built raster-worker closes orphaned ImageBitmap and avoids closed-port writes when reset arrives mid-createImageBitmap", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfA = await makePdf(2, "DarkA");
+	const pdfB = await makePdf(2, "LightB");
+
+	let releaseBitmap!: () => void;
+	let bitmapStarted!: () => void;
+	const bitmapStartedPromise = new Promise<void>((r) => {
+		bitmapStarted = r;
+	});
+	const createdBitmaps: { closed: boolean; close(): void }[] = [];
+	const worker = spawnBuiltRasterWorker(wasmBytes, {
+		ImageData: class FakeImageData {
+			data: Uint8ClampedArray;
+			width: number;
+			height: number;
+			constructor(data: Uint8ClampedArray, width: number, height: number) {
+				this.data = data;
+				this.width = width;
+				this.height = height;
+			}
+		},
+		createImageBitmap: () => {
+			const bmp = {
+				closed: false,
+				close() {
+					this.closed = true;
+				},
+			};
+			createdBitmaps.push(bmp);
+			if (createdBitmaps.length === 1) {
+				bitmapStarted();
+				return new Promise((resolve) => {
+					releaseBitmap = () => resolve(bmp);
+				});
+			}
+			return Promise.resolve(bmp);
+		},
+	});
+	const portsToClose: MessagePort[] = [];
+	try {
+		const chA = new MessageChannel();
+		portsToClose.push(chA.port1, chA.port2);
+		const seenA: Record<string, unknown>[] = [];
+		chA.port2.onmessage = (ev) => seenA.push(ev.data as Record<string, unknown>);
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfA) },
+			port: chA.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+			eagerTile: {
+				page: 0,
+				bakeTag: "dark",
+				bake: { gamma: 1, tone: [18, 18, 20, 232, 232, 236] },
+			},
+		});
+		// Wait until DocA's baked eager tile is deterministically paused inside createImageBitmap.
+		await bitmapStartedPromise;
+		assert.equal(createdBitmaps.length, 1);
+
+		// Now send reset + DocB init WHILE createImageBitmap is still pending.
+		const chB = new MessageChannel();
+		portsToClose.push(chB.port1, chB.port2);
+		const openedB = new Promise<Record<string, unknown>>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("DocB timed out")), 10_000);
+			chB.port2.onmessage = (ev) => {
+				const d = ev.data as Record<string, unknown>;
+				if (d.t === "error") {
+					clearTimeout(timer);
+					reject(new Error(String(d.message)));
+				}
+				if (d.t === "eager-tile") {
+					clearTimeout(timer);
+					resolve(d);
+				}
+			};
+		});
+		worker.send({ t: "reset", token: 42 });
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfB) },
+			port: chB.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+			eagerTile: { page: 0, bakeTag: "" },
+		});
+
+		// Resolve DocA's orphaned createImageBitmap after reset was queued.
+		releaseBitmap();
+		const eagerB = await openedB;
+		assert.equal(createdBitmaps[0]!.closed, true, "orphaned ImageBitmap from pre-reset epoch must be closed");
+		assert.equal(
+			seenA.some((m) => m.t === "eager-tile" || m.t === "error"),
+			false,
+			`pre-reset DocA port must not receive eager-tile or error after reset; got ${JSON.stringify(seenA)}`,
+		);
+		assert.ok(worker.posted.some((m) => (m as { t?: string; token?: number }).t === "reset-done" && (m as { token?: number }).token === 42));
+		assert.equal(eagerB.page, 0);
+		assert.equal(eagerB.baked, undefined);
+		assert.equal(worker.instantiations, 1, "mid-bake reset must preserve warm PDFium instance");
 	} finally {
 		for (const p of portsToClose) p.close();
 		worker.dispose();

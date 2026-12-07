@@ -1072,14 +1072,18 @@ export class ViewerCore {
 			return;
 		}
 		this.tileMs.push(res.ms);
-		this.firstTileAt ||= epochNow();
-		this.firstTileRasterMs ||= res.ms;
+		const visible = this.canAim() && this.pagesIn(this.viewRect()).includes(res.page);
+		if (visible && !this.firstTileAt) {
+			this.firstTileAt = epochNow();
+			this.firstTileRasterMs ||= res.ms;
+		}
 		if (this.tileLog.length < 5000) this.tileLog.push({ page: res.page, base: true, ms: res.ms, waitMs: res.ms });
 		this.maybeCacheTile(res.page, res.scale, res.w, res.h, pixels, res.ms, !!res.baked, res.bakeTag ?? "");
 		tile.arrived = true;
 		if (res.bitmap && res.baked) this.gl.warm?.(res.bitmap);
 		this.arrived.push({ tile, pixels, baked: !!res.baked });
-		this.paintNow();
+		if (visible) this.paintNow();
+		else this.requestFrame();
 	}
 
 	private relayout() {

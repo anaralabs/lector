@@ -2107,8 +2107,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			lanePorts.push(channel.port1);
 		}
 		const initialRect = container.getBoundingClientRect();
-		const hasCameraOrOffset = coreOptions.initialOffset != null || !!coreOptions.initialCamera;
+		const hasTargetPage = !!(target && "page" in target);
+		const effectiveOffset = hasTargetPage ? null : (coreOptions.initialOffset ?? null);
+		const hasCameraOrOffset = effectiveOffset != null || !!coreOptions.initialCamera;
 		const hasViewPosition = targetFraction !== undefined || hasCameraOrOffset;
+		const hasViewportSize = initialRect.width > 0 && initialRect.height > 0;
 		const initialOpts: CoreOptions = { ...defaultOptions, ...coreOptions };
 		const initialBakeTag =
 			compositor !== "canvas2d"
@@ -2134,7 +2137,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				// A full file that arrived before this worker (e.g. after a retry or respawn) replaces range requests.
 				const first = !opened && (restart || i === primaryLane);
 				const sizes: SizeHint | undefined = !first ? undefined : blob ? { all: true } : sizeHint;
-				const wantEagerForLane = blob ? true : !tileCache && !hasViewPosition;
+				const wantEagerForLane = hasViewPosition ? !!blob && hasViewportSize : blob ? true : !tileCache;
 				const eagerTile =
 					first && !restart && wantEagerForLane
 						? {
@@ -2148,9 +2151,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 										minZoom: initialOpts.minZoom,
 										maxZoom: initialOpts.maxZoom,
 										initialPage: targetPage,
-										initialOffset: initialOpts.initialOffset,
+										initialOffset: effectiveOffset,
 										initialCamera: initialOpts.initialCamera,
 										...(targetFraction !== undefined && { fraction: targetFraction }),
+										...(hasTargetPage && { hasTargetPage: true }),
 									},
 								}),
 								bakeTag: initialBakeTag,

@@ -220,3 +220,47 @@ test("high-zoom resumed open in a short viewport keeps the target page visible i
 		core.dispose();
 	}
 });
+
+test("offscreen eager-tile never stamps firstTileAt or firstTileRasterMs before a visible tile arrives", () => {
+	const port0 = new FakePort();
+	const events: { type: string; page?: number; timing?: { firstTileAt: number; paintedAt: number; firstTileRasterMs?: number } }[] = [];
+	const core = new ViewerCore(
+		fakeGlCanvas() as unknown as HTMLCanvasElement,
+		[port0 as unknown as MessagePort],
+		(e) => events.push(e as (typeof events)[number]),
+		() => {},
+		{ compositor: "webgl2", initialPage: 3, initialZoom: 1 },
+	);
+	try {
+		core.handle({ type: "resize", w: 800, h: 600, dpr: 1 });
+		const internal = core as unknown as { firstTileAt: number; firstTileRasterMs: number; painted: boolean };
+		port0.reply({
+			t: "opened",
+			pageCount: 6,
+			sizes: Array.from({ length: 6 }, (_, i) => [i, 612, 792] as [number, number, number]),
+			info: { pageCount: 6, encrypted: false, hasForm: false },
+			// Deliberately offscreen eager page 0 while camera is at page 3.
+			eager: { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" },
+		});
+		port0.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(612 * 792 * 4), ms: 12, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
+		assert.equal(internal.firstTileAt, 0, "offscreen eager tile must not stamp firstTileAt");
+		assert.equal(internal.firstTileRasterMs, 0, "offscreen eager tile must not stamp firstTileRasterMs");
+		assert.equal(internal.painted, false, "offscreen eager tile must not mark painted");
+		const visibleJob = port0.sent.find((m) => m.t === "tile" && m.page === 3);
+		assert.ok(visibleJob, "expected visible page 3 tile request");
+		port0.reply({
+			t: "tile",
+			id: visibleJob.id!,
+			buf: new ArrayBuffer(visibleJob.w! * visibleJob.h! * 4),
+			w: visibleJob.w!,
+			h: visibleJob.h!,
+			ms: 19,
+			heap: 1000,
+		});
+		assert.ok(internal.firstTileAt > 0, "visible tile must stamp firstTileAt");
+		assert.equal(internal.firstTileRasterMs, 19, "visible tile must stamp its own raster duration");
+		assert.equal(events.some((e) => e.type === "painted" && e.page === 3), true);
+	} finally {
+		core.dispose();
+	}
+});

@@ -89,6 +89,8 @@ export interface InitialViewHint {
 	initialOffset: number | null;
 	initialCamera: { x: number; y: number; zoom: number } | null;
 	fraction?: number;
+	/** Explicit page/rect `initialTarget` takes precedence over `initialOffset`, matching `ViewerCore.initCamera`. */
+	hasTargetPage?: boolean;
 }
 
 /**
@@ -98,10 +100,13 @@ export interface InitialViewHint {
 export function resolveInitialPage(sizes: Size[], hint: InitialViewHint): number {
 	const n = sizes.length;
 	if (n === 0) return 0;
+	const page = Math.max(0, Math.min(n - 1, Math.floor(hint.initialPage) || 0));
 	const clampZoom = (z: number) => Math.min(hint.maxZoom, Math.max(hint.minZoom, z));
+	const strict = hint.vh > 0;
 	const firstVisible = (rects: PageRect[], camY: number): number => {
 		const p = pageAt(rects, camY);
-		return rects[p]!.y + rects[p]!.h < camY && p + 1 < n ? p + 1 : p;
+		const past = strict ? rects[p]!.y + rects[p]!.h <= camY : rects[p]!.y + rects[p]!.h < camY;
+		return past && p + 1 < n ? p + 1 : p;
 	};
 	if (hint.initialCamera) {
 		const { rects, docH } = buildLayout(sizes, hint.pageGap);
@@ -111,18 +116,20 @@ export function resolveInitialPage(sizes: Size[], hint: InitialViewHint): number
 		return firstVisible(rects, camY);
 	}
 	const hasFraction = hint.fraction !== undefined && Number.isFinite(hint.fraction);
-	const hasOffset = hint.initialOffset != null && Number.isFinite(hint.initialOffset);
+	const hasOffset = !hint.hasTargetPage && hint.initialOffset != null && Number.isFinite(hint.initialOffset);
 	if (hasFraction || hasOffset) {
 		const { rects, docW, docH } = buildLayout(sizes, hint.pageGap);
 		let rawZoom: number;
 		if (hint.initialZoom === "fit-width") {
-			rawZoom = hint.vw > 32 && docW > 0 ? Math.min((hint.vw - 32) / docW, 2) : 1;
+			rawZoom = docW > 0 ? Math.min((hint.vw - 32) / docW, 2) : 1;
 		} else if (hint.initialZoom === "fit-page") {
-			const r0 = rects[0]!;
+			const r = rects[page]!;
 			rawZoom =
-				hint.vw > 32 && hint.vh > 2 * hint.pageGap && r0.w > 0 && r0.h > 0
-					? Math.min((hint.vw - 32) / r0.w, (hint.vh - 2 * hint.pageGap) / r0.h)
-					: 1;
+				r.w > 0 && r.h > 0
+					? Math.min((hint.vw - 32) / r.w, (hint.vh - 2 * hint.pageGap) / r.h)
+					: docW > 0
+						? Math.min((hint.vw - 32) / docW, 2)
+						: 1;
 		} else {
 			rawZoom = Number.isFinite(hint.initialZoom) && hint.initialZoom > 0 ? hint.initialZoom : 1;
 		}
@@ -132,5 +139,5 @@ export function resolveInitialPage(sizes: Size[], hint: InitialViewHint): number
 		const camY = docH <= viewH ? (docH - viewH) / 2 : Math.min(Math.max(rawY, 0), docH - viewH);
 		return firstVisible(rects, camY);
 	}
-	return Math.max(0, Math.min(n - 1, Math.floor(hint.initialPage) || 0));
+	return page;
 }
