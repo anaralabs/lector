@@ -9,7 +9,7 @@
 Use React 19+. The current source expects `pdfjs-dist` `^5.5.207` or `^6.0.0`. These docs track `main`; check the [releases](https://github.com/anaralabs/lector/releases) against your installed package version.
 
 ```bash
-npm install @anaralabs/lector pdfjs-dist@^5.5.207
+npm install @anaralabs/lector pdfjs-dist@^6.5.438
 ```
 
 Copy the PDF.js worker from your app's installed dependency to its public assets. Recopy it whenever you update PDF.js so the runtime and worker versions match.
