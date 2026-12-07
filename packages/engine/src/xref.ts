@@ -341,7 +341,7 @@ export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at
 	const classic = parseXrefDetailed(bytes, base, at);
 	if (classic.status !== "invalid") return classic;
 	const local = at - base;
-	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 4096));
+	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 16384));
 	const headAtEof = local + headSlice.length >= bytes.length;
 	const headText = latin1(headSlice);
 	const objStart = skipWsAndComments(headText, 0);
@@ -598,6 +598,54 @@ const MAX_FONT_STREAM_REFS = MAX_FONT_REFS * 8;
 const MAX_CONTENT_REFS = 32;
 const MAX_FORM_PROBES_TOP = 16;
 const MAX_FORM_PROBES_NESTED = 8;
+const MAX_AUX_REFS = 32;
+const MAX_AUX_SINGLE_BYTES = 512 * 1024;
+const MAX_META_SINGLE_BYTES = 128 * 1024;
+const MAX_ANNOT_SINGLE_BYTES = 64 * 1024;
+
+/** Deduplicated sorted byte offsets across all xref objects and boundaries, ending with `fileLength`. */
+export function buildSortedBounds(
+	xref: ParsedXref,
+	fileLength: number,
+	xrefOffset?: number,
+	boundaryOffsets?: Iterable<number>,
+): number[] {
+	const sortedOffs: number[] = [];
+	if (!(fileLength > 0)) return sortedOffs;
+	for (const off of xref.offsets.values()) {
+		if (off >= 0 && off < fileLength) sortedOffs.push(off);
+	}
+	if (xrefOffset !== undefined && xrefOffset > 0 && xrefOffset < fileLength) {
+		sortedOffs.push(xrefOffset);
+	}
+	if (boundaryOffsets) {
+		for (const off of boundaryOffsets) {
+			if (off >= 0 && off < fileLength) sortedOffs.push(off);
+		}
+	}
+	sortedOffs.push(fileLength);
+	sortedOffs.sort((a, b) => a - b);
+	let uniqueLen = 0;
+	for (let i = 0; i < sortedOffs.length; i++) {
+		if (uniqueLen === 0 || sortedOffs[i] !== sortedOffs[uniqueLen - 1]) sortedOffs[uniqueLen++] = sortedOffs[i]!;
+	}
+	sortedOffs.length = uniqueLen;
+	return sortedOffs;
+}
+
+/** Byte offset of the next object/boundary strictly after `off`, or `null` when `off` is out of range. */
+export function nextBoundAfter(sortedBounds: number[], off: number, fileLength: number): number | null {
+	if (!sortedBounds.length || off < 0 || off >= fileLength) return null;
+	let lo = 0;
+	let hi = sortedBounds.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (sortedBounds[mid]! <= off) lo = mid + 1;
+		else hi = mid;
+	}
+	const end = lo < sortedBounds.length ? sortedBounds[lo]! : fileLength;
+	return end > off ? end : null;
+}
 
 interface DictKeyValue {
 	ref?: number;
@@ -858,6 +906,7 @@ export function coalesceSpans(rawSpans: [number, number][], gap = DEFAULT_COALES
 
 interface PageWalkResult {
 	offsets: number[];
+	catalogText: string | null;
 	targetPageNum: number | null;
 	targetPageText: string | null;
 	inheritedResources: DictKeyValue | null;
@@ -947,7 +996,10 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 	let skip = typeof target === "number" ? target : -1;
 	let nodeText: string | null = null;
 	let inheritedResources: DictKeyValue | null = null;
+	const visitedNodes = new Set<number>();
 	for (let depth = 0; depth < 8 && nodeNum !== null; depth++) {
+		if (visitedNodes.has(nodeNum)) return null;
+		visitedNodes.add(nodeNum);
 		const nodeAt = offsetOf(nodeNum);
 		if (nodeAt === undefined) return null;
 		pushOffset(nodeAt);
@@ -978,21 +1030,24 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 		}
 		if (!kids || kids.length === 0) return null;
 		const kidAt = kids.map((k) => offsetOf(k));
-		if (kidAt.some((o) => o === undefined)) return null;
 		const count = countOf(node!);
 		if (skip < 0) skip = count ? Math.max(0, Math.min(count - 1, Math.floor((target as (n: number) => number)(count)))) : 0;
 		// Every kid is one page: the target is kid `skip`, and PDFium reads the kids before it.
 		if (count === kids.length) {
 			const last = Math.min(kids.length - 1, skip + 2);
-			for (let i = 0; i <= last; i++) pushOffset(kidAt[i]!);
+			for (let i = 0; i <= last; i++) {
+				if (kidAt[i] === undefined) return null;
+				pushOffset(kidAt[i]!);
+			}
 			const targetIdx = Math.max(0, Math.min(kids.length - 1, skip));
-			return { offsets: wanted, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText, readManyTexts };
+			return { offsets: wanted, catalogText: catalog, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText, readManyTexts };
 		}
 		// Subtrees: when descending to the first page (skip === 0), only inspect kids from the left
 		// until a non-empty subtree/page is found instead of fanning out requests for every sibling subtree.
 		let next: number | null = null;
 		if (skip === 0) {
 			for (let i = 0; i < kids.length; i++) {
+				if (kidAt[i] === undefined) return null;
 				pushOffset(kidAt[i]!);
 				const t = await readObjText(kids[i]!);
 				if (!t) return null;
@@ -1001,12 +1056,20 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				if (n === null) return null;
 				if (n > 0) {
 					next = n > 1 || isPages ? kids[i]! : null;
-					if (next === null) return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText, readManyTexts };
+					// Seed the next 1-2 sibling entries so hintedPages() sizeOf(1..2) hits cache without sync XHRs.
+					if (next === null || n < 3) {
+						const extra = next === null ? 2 : 3 - n;
+						for (let k = 1; k <= extra && i + k < kids.length; k++) {
+							if (kidAt[i + k] !== undefined) pushOffset(kidAt[i + k]!);
+						}
+					}
+					if (next === null) return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText, readManyTexts };
 					nodeText = t;
 					break;
 				}
 			}
 		} else {
+			if (kidAt.some((o) => o === undefined)) return null;
 			const texts = await readManyTexts(kids);
 			for (let i = 0; i < kids.length; i++) {
 				pushOffset(kidAt[i]!);
@@ -1018,7 +1081,7 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				if (skip < n) {
 					next = n > 1 || isPages ? kids[i]! : null;
 					if (next === null) {
-						return { offsets: wanted, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText, readManyTexts };
+						return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText, readManyTexts };
 					}
 					// Do NOT cache `t` into `nodeText` here: `readMany` may return only a 4 KiB prefix
 					// that truncates a large `/Kids [...]` array; the next depth re-reads with `NODE_BYTES`.
@@ -1066,39 +1129,13 @@ export async function pagePathResources(
 	const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESOURCE_BYTES;
 	const maxSingleBytes = opts.maxSingleBytes ?? DEFAULT_MAX_SINGLE_RESOURCE_BYTES;
 	const coalesceGap = opts.coalesceGap ?? DEFAULT_COALESCE_GAP;
-	const sortedOffs: number[] = [];
-	for (const off of xref.offsets.values()) {
-		if (off >= 0 && off < opts.fileLength) sortedOffs.push(off);
-	}
-	if (opts.xrefOffset !== undefined && opts.xrefOffset > 0 && opts.xrefOffset < opts.fileLength) {
-		sortedOffs.push(opts.xrefOffset);
-	}
-	if (opts.boundaryOffsets) {
-		for (const off of opts.boundaryOffsets) {
-			if (off >= 0 && off < opts.fileLength) sortedOffs.push(off);
-		}
-	}
-	sortedOffs.push(opts.fileLength);
-	sortedOffs.sort((a, b) => a - b);
-	// Deduplicate in-place for exact binary search.
-	let uniqueLen = 0;
-	for (let i = 0; i < sortedOffs.length; i++) {
-		if (uniqueLen === 0 || sortedOffs[i] !== sortedOffs[uniqueLen - 1]) sortedOffs[uniqueLen++] = sortedOffs[i]!;
-	}
-	sortedOffs.length = uniqueLen;
+	const sortedOffs = buildSortedBounds(xref, opts.fileLength, opts.xrefOffset, opts.boundaryOffsets);
 
-	const spanOf = (num: number): [number, number] | null => {
+	const spanOf = (num: number, limit = maxSingleBytes): [number, number] | null => {
 		const off = xref.offsets.get(num);
-		if (off === undefined || off < 0 || off >= opts.fileLength) return null;
-		let lo = 0;
-		let hi = sortedOffs.length;
-		while (lo < hi) {
-			const mid = (lo + hi) >> 1;
-			if (sortedOffs[mid]! <= off) lo = mid + 1;
-			else hi = mid;
-		}
-		const end = lo < sortedOffs.length ? sortedOffs[lo]! : opts.fileLength;
-		if (end <= off || end - off > maxSingleBytes) return null;
+		if (off === undefined) return null;
+		const end = nextBoundAfter(sortedOffs, off, opts.fileLength);
+		if (end === null || end - off > limit) return null;
 		return [off, end];
 	};
 
@@ -1115,12 +1152,14 @@ export async function pagePathResources(
 
 	const xobjSpans: [number, number][] = [];
 	const fontSpans: [number, number][] = [];
+	const auxSpans: [number, number][] = [];
 	const visitedXObj = new Set<number>();
 	const visitedFont = new Set<number>();
 	const visitedCidFont = new Set<number>();
 	const visitedDescArr = new Set<number>();
 	const visitedFontDesc = new Set<number>();
 	const visitedFontStream = new Set<number>();
+	const visitedAux = new Set<number>();
 	const pendingFontRefs: number[] = [];
 	const inlineFontDicts: string[] = [];
 	const headerReader = reader.readHeaders ?? reader.readMany;
@@ -1128,14 +1167,29 @@ export async function pagePathResources(
 	const FONT_KEYS = new Set(["ToUnicode", "Encoding", "CIDToGIDMap", "FontDescriptor", "DescendantFonts"]);
 	const CID_FONT_KEYS = new Set(["CIDToGIDMap", "FontDescriptor"]);
 	const DESC_KEYS = new Set(["FontFile", "FontFile2", "FontFile3"]);
-	const RES_KEYS = new Set(["XObject", "Font"]);
+	const RES_KEYS = new Set(["XObject", "Font", "ColorSpace", "ExtGState"]);
 
-	const spanOfObj = (num: number): [number, number] | null => {
-		const direct = spanOf(num);
+	const spanOfObj = (num: number, limit = maxSingleBytes): [number, number] | null => {
+		const direct = spanOf(num, limit);
 		if (direct) return direct;
 		const comp = xref.compressed?.get(num);
-		return comp ? spanOf(comp[0]) : null;
+		return comp ? spanOf(comp[0], limit) : null;
 	};
+
+	const addAuxRef = (num: number, limit = MAX_AUX_SINGLE_BYTES) => {
+		if (visitedAux.has(num) || visitedAux.size >= MAX_AUX_REFS) return;
+		visitedAux.add(num);
+		const sp = spanOfObj(num, Math.min(maxSingleBytes, limit));
+		if (sp) auxSpans.push(sp);
+	};
+
+	// Piggyback small document-open metadata (/Info, /AcroForm) onto the final parallel batch
+	// (zero extra RTTs) so attemptOpen() avoids worker sync XHRs. Target-page /Annots are added
+	// after resource traversal so citation-heavy pages never starve /ColorSpace or /ExtGState slots.
+	const infoRef = refOf(stripStrings(xref.trailer), "Info");
+	if (infoRef !== null) addAuxRef(infoRef, MAX_META_SINGLE_BYTES);
+	const acroFormRef = walked.catalogText ? refOf(stripStrings(walked.catalogText), "AcroForm") : null;
+	if (acroFormRef !== null) addAuxRef(acroFormRef, MAX_META_SINGLE_BYTES);
 
 	const addFontStream = (num: number) => {
 		if (visitedFontStream.has(num) || visitedFontStream.size >= MAX_FONT_STREAM_REFS) return;
@@ -1164,6 +1218,7 @@ export async function pagePathResources(
 		fontText: string | null;
 		xoRefs: number[];
 		imageMasks: number[];
+		auxRefs: number[];
 		children: ResourceNode[];
 	}
 
@@ -1175,6 +1230,24 @@ export async function pagePathResources(
 		const resFields = scanTopLevelDict(resText, RES_KEYS);
 		const xoSpec = resFields.get("XObject") ?? null;
 		const fontSpec = resFields.get("Font") ?? null;
+		const auxRefs: number[] = [];
+		const seenAuxLocal = new Set<number>();
+		const pushAuxLocal = (id: number) => {
+			if (seenAuxLocal.has(id) || auxRefs.length >= MAX_AUX_REFS) return;
+			seenAuxLocal.add(id);
+			auxRefs.push(id);
+		};
+		for (const auxKey of ["ColorSpace", "ExtGState"] as const) {
+			const spec = resFields.get(auxKey);
+			if (!spec) continue;
+			if (spec.ref !== undefined) pushAuxLocal(spec.ref);
+			else if (spec.inline) {
+				for (const m of stripStrings(spec.inline).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+					pushAuxLocal(Number(m[1]));
+					if (auxRefs.length >= MAX_AUX_REFS) break;
+				}
+			}
+		}
 		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
 		const xoRefs: number[] = [];
 		const seenLocal = new Set<number>();
@@ -1211,10 +1284,14 @@ export async function pagePathResources(
 					if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
 						nestedForms.push(head.dict);
 					} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
-						for (const maskKey of ["SMask", "Mask"] as const) {
-							const maskRef = extractTopLevelKey(head.dict, maskKey)?.ref;
-							if (maskRef !== undefined) imageMasks.push(maskRef);
-						}
+						const imgFields = scanTopLevelDict(head.dict, new Set(["SMask", "Mask", "ColorSpace"]));
+						const smaskRef = imgFields.get("SMask")?.ref;
+						if (smaskRef !== undefined) imageMasks.push(smaskRef);
+						const maskRef = imgFields.get("Mask")?.ref;
+						if (maskRef !== undefined) imageMasks.push(maskRef);
+						const csSpec = imgFields.get("ColorSpace");
+						if (csSpec?.ref !== undefined) pushAuxLocal(csSpec.ref);
+						else if (csSpec?.arrayRefs) for (const id of csSpec.arrayRefs) pushAuxLocal(id);
 					}
 				}
 				if (nestedForms.length > 0) {
@@ -1223,7 +1300,7 @@ export async function pagePathResources(
 				}
 			}
 		}
-		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontText, xoRefs, imageMasks, children };
+		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontText, xoRefs, imageMasks, auxRefs, children };
 	};
 
 	const applyResourceTree = (node: ResourceNode | null) => {
@@ -1243,6 +1320,7 @@ export async function pagePathResources(
 				}
 			}
 		}
+		for (const auxId of node.auxRefs) addAuxRef(auxId);
 		if (visitedXObj.size < MAX_XOBJECT_REFS) {
 			for (const id of node.xoRefs) {
 				if (visitedXObj.has(id)) continue;
@@ -1262,6 +1340,12 @@ export async function pagePathResources(
 	};
 
 	applyResourceTree(await fetchResourceTree(pageText, 0, walked.inheritedResources));
+	// Add target-page /Annots after /ColorSpace and /ExtGState so large annotation arrays only use remaining slots.
+	const annotsSpec = extractTopLevelKey(pageText, "Annots");
+	if (annotsSpec?.ref !== undefined) addAuxRef(annotsSpec.ref, MAX_ANNOT_SINGLE_BYTES);
+	else if (annotsSpec?.arrayRefs) {
+		for (const id of annotsSpec.arrayRefs) addAuxRef(id, MAX_ANNOT_SINGLE_BYTES);
+	}
 
 	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
 	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.
@@ -1360,17 +1444,19 @@ export async function pagePathResources(
 		}
 	}
 
-	// Reserve budget for page /Contents first, then /Font streams, then /XObjects so heavy figures
-	// never crowd out the page's drawing commands or embedded fonts.
+	// Reserve budget for page /Contents first, then /Font streams, then aux resources (/ColorSpace,
+	// /ExtGState, /Annots, /Info, /AcroForm), then /XObjects so heavy figures never crowd out drawing commands.
 	const keptContents = coalesceSpans(contentSpans, coalesceGap, maxBytes);
 	const contentBudget = keptContents.reduce((sum, [s, e]) => sum + (e - s), 0);
 	const keptFonts = coalesceSpans(fontSpans, coalesceGap, Math.max(0, maxBytes - contentBudget));
 	const fontBudget = keptFonts.reduce((sum, [s, e]) => sum + (e - s), 0);
-	const remainingBudget = Math.max(0, maxBytes - contentBudget - fontBudget);
+	const keptAux = coalesceSpans(auxSpans, coalesceGap, Math.max(0, maxBytes - contentBudget - fontBudget));
+	const auxBudget = keptAux.reduce((sum, [s, e]) => sum + (e - s), 0);
+	const remainingBudget = Math.max(0, maxBytes - contentBudget - fontBudget - auxBudget);
 	const keptXObjs = coalesceSpans(xobjSpans, coalesceGap, remainingBudget);
 	// Merge overlaps unconditionally (total is already <= maxBytes) and only bridge gaps that fit remaining headroom,
 	// so already-reserved /Contents and /Font spans can never be dropped.
-	const combined = [...keptContents, ...keptFonts, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const combined = [...keptContents, ...keptFonts, ...keptAux, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 	const merged: [number, number][] = [];
 	for (const [s, e] of combined) {
 		const last = merged[merged.length - 1];

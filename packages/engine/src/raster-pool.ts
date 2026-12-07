@@ -21,12 +21,37 @@ const HEAVY_REPLICATE_MS = 2000;
 /** Minimum WASM heap growth above a worker's post-open baseline before voluntary recycling can reclaim meaningful memory. */
 export const MIN_WASM_RECLAIM_BYTES = 16 * 1024 * 1024;
 
+/** Default single-worker URL range block cache cap (bytes). */
+export const URL_CACHE_MAX = 24 * 1024 * 1024;
+/** Target aggregate range block cache across all raster workers before WASM pressure. */
+export const URL_CACHE_POOL_MAX = 32 * 1024 * 1024;
+/** Minimum low-pressure per-worker URL range cache cap (keeps page-1 prefetch seeds resident). */
+export const URL_CACHE_PER_WORKER_MIN = 12 * 1024 * 1024;
+
 /** Maximum open pages a worker should keep loaded given its current WASM linear memory size. */
 export function pageCacheLimit(wasmBytes: number): number {
 	if (wasmBytes >= WASM_CACHE_HARD_BYTES) return 1;
 	if (wasmBytes >= WASM_CACHE_SOFT_BYTES) return 2;
 	if (wasmBytes >= WASM_CACHE_LOW_BYTES) return 3;
 	return PAGE_CACHE;
+}
+
+/**
+ * Maximum bytes a raster worker's URL range BlockCache should retain given its current
+ * WASM linear memory and pool worker count (or an explicit per-worker base cap).
+ * Bounds multi-worker block duplication on large Range PDFs and sheds raw PDF blocks
+ * as WASM linear memory grows.
+ */
+export function rangeCacheLimit(wasmBytes: number, workerCount = 1, baseMax?: number): number {
+	const workers = Math.max(1, Math.floor(workerCount) || 1);
+	const base = Math.max(
+		4 * 1024 * 1024,
+		Math.min(URL_CACHE_MAX, baseMax ?? Math.max(URL_CACHE_PER_WORKER_MIN, Math.floor(URL_CACHE_POOL_MAX / workers))),
+	);
+	if (wasmBytes >= WASM_CACHE_HARD_BYTES) return Math.min(base, 4 * 1024 * 1024);
+	if (wasmBytes >= WASM_CACHE_SOFT_BYTES) return Math.min(base, 6 * 1024 * 1024);
+	if (wasmBytes >= WASM_CACHE_LOW_BYTES) return Math.min(base, 8 * 1024 * 1024);
+	return base;
 }
 
 export type TileResult = Extract<FromRaster, { t: "tile" }>;
@@ -521,6 +546,9 @@ export class RasterPool {
 				if (!eagerHelper.has(b.page)) eagerHelper.set(b.page, i);
 			}
 		}
+		// In remote Range mode, hold sibling-page jobs off secondary lanes while lane 0 renders the eager
+		// first-paint tile so Page 1+ sync XHRs never compete with or inflate first-paint Range requests.
+		if (this.affinity && eagerCold.size > 0) return;
 		const taken = new Set<Lane>();
 		let urgentWaiting = 0;
 		let considered = 0;

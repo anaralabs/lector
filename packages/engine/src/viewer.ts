@@ -28,10 +28,10 @@ import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
-import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rasterWorkerCount } from "./raster-pool";
+import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, HEAD_BYTES, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { findStartxref, mergeXref, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
+import { buildSortedBounds, findStartxref, mergeXref, nextBoundAfter, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -343,11 +343,15 @@ export interface RangeXref {
 	completeXref: boolean;
 	startxref: number;
 	boundaryOffsets: number[];
+	/** Deduplicated sorted object/boundary offsets (populated when completeXref is true) for exact object-span reads. */
+	sortedBounds?: number[];
 	objStmNums: Set<number>;
 	objStmOffsets: Set<number>;
 	length: number;
 	/** Insertion-ordered granule offsets already seeded in workers (bounded to worker BlockCache capacity). */
 	known: Set<number>;
+	/** Maximum tracked granules matching the active per-worker URL BlockCache cap. */
+	knownMax?: number;
 	/** Recently prefetched page indices. */
 	pages: Set<number>;
 	/** Small LRU of page-tree/resource dictionary granules (<= 2 MiB) so repeated jumps skip re-fetching tree nodes. */
@@ -649,17 +653,58 @@ class SeedBlocks {
 /** bytes read at an object's offset: a page dictionary, or a page tree node with its /Kids */
 const OBJECT_BYTES = 4 * 1024;
 const NODE_BYTES = 64 * 1024;
+/** maximum bytes read for a single PDF 1.5+ /ObjStm container when its exact span is known */
+const MAX_OBJSTM_BYTES = 256 * 1024;
 /** a cross-reference table larger than this is left to the workers */
 const MAX_XREF_BYTES = 4 * 1024 * 1024;
 /** maximum combined /Prev and /XRefStm hops followed when assembling a RangeXref */
-const MAX_XREF_HOPS = 8;
-/** matches worker URL_CACHE_MAX (24 MiB / 16 KiB granules) */
+const MAX_XREF_HOPS = 16;
+/** matches single-worker URL_CACHE_MAX (24 MiB / 16 KiB granules) */
 const KNOWN_GRANULES_MAX = 1536;
 /** small bounded cache of page-tree / resource dictionary granules (2 MiB) */
 const DICT_CACHE_MAX_GRANULES = 128;
 
-export function markKnownGranules(known: Set<number>, start: number, byteLength: number, length: number, pages?: Set<number>): void {
+function boundedObjectEnd(store: SeedBlocks, offset: number, defaultSize: number, maxSize: number, sortedBounds: number[] | undefined, length: number): number {
+	const exact = sortedBounds?.length ? nextBoundAfter(sortedBounds, offset, length) : null;
+	if (exact !== null) {
+		const exactClamped = Math.min(length, Math.min(exact, offset + maxSize));
+		// If the complete object already sits in cached granules, never spill past its end into an uncached neighbor granule.
+		if (store.bytes(offset, exactClamped) !== null) return exactClamped;
+		// Otherwise we must go to the network anyway: keep at least `defaultSize` for neighborhood read-ahead,
+		// while expanding up to `exactClamped` when a larger /ObjStm exceeds `defaultSize`.
+		return Math.min(length, Math.max(Math.min(length, offset + defaultSize), exactClamped));
+	}
+	return Math.min(length, offset + defaultSize);
+}
+
+/** Returns already-cached contiguous bytes starting at `offset` when they already hold a complete non-stream object (`endobj`). */
+function cachedCompleteObject(store: SeedBlocks, offset: number, maxBytes: number): Uint8Array | null {
+	if (offset < 0 || offset >= store.length) return null;
+	const firstGranule = Math.floor(offset / RANGE_GRANULE) * RANGE_GRANULE;
+	const limit = Math.min(store.length, offset + maxBytes);
+	let cachedEnd = firstGranule;
+	while (cachedEnd < limit) {
+		const blk = store.blocks.get(cachedEnd);
+		if (!blk) break;
+		cachedEnd += blk.length;
+	}
+	if (cachedEnd <= offset) return null;
+	const slice = store.bytes(offset, Math.min(cachedEnd, limit));
+	if (!slice) return null;
+	const text = new TextDecoder("latin1").decode(slice);
+	const endObj = text.indexOf("endobj");
+	if (endObj < 0) return null;
+	const streamIdx = text.indexOf("stream");
+	if (streamIdx >= 0 && streamIdx < endObj) {
+		const endStream = text.indexOf("endstream", streamIdx + 6);
+		if (endStream < 0 || endStream > endObj) return null;
+	}
+	return slice;
+}
+
+export function markKnownGranules(known: Set<number>, start: number, byteLength: number, length: number, pages?: Set<number>, knownMax = KNOWN_GRANULES_MAX): void {
 	if (!Number.isFinite(start) || !Number.isFinite(byteLength) || !Number.isFinite(length) || start < 0 || byteLength <= 0 || length <= 0) return;
+	const cap = Math.max(1, Math.floor(knownMax) || KNOWN_GRANULES_MAX);
 	const end = Math.min(length, start + byteLength);
 	for (let s = Math.ceil(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
 		// Only mark complete granules (or the final EOF granule), matching BlockCache.store and SeedBlocks.add.
@@ -670,10 +715,10 @@ export function markKnownGranules(known: Set<number>, start: number, byteLength:
 			continue;
 		}
 		known.add(s);
-		if (known.size > KNOWN_GRANULES_MAX) {
+		if (known.size > cap) {
 			const oldest = known.values().next().value;
 			if (oldest !== undefined) known.delete(oldest);
-			// Once the 24 MiB worker LRU begins evicting, earlier prefetched pages may no longer be fully resident.
+			// Once the worker LRU begins evicting, earlier prefetched pages may no longer be fully resident.
 			pages?.clear();
 		}
 	}
@@ -792,10 +837,20 @@ export async function prefetchPageFromXref(
 			if (cacheDict) putDictGranule(rangeXref.dictCache, s, b);
 		}
 	};
-	const read = async (_num: number, offset: number, size = NODE_BYTES) => {
-		await store.ensure([[offset, offset + size]]);
-		touchSpan(offset, offset + size, true);
-		return store.bytes(offset, offset + size);
+	const sortedBounds = rangeXref.sortedBounds;
+	const read = async (num: number, offset: number) => {
+		const isObjStm = rangeXref.objStmNums.has(num);
+		if (!isObjStm && !sortedBounds) {
+			const cached = cachedCompleteObject(store, offset, NODE_BYTES);
+			if (cached) {
+				touchSpan(offset, offset + cached.length, true);
+				return cached;
+			}
+		}
+		const end = boundedObjectEnd(store, offset, NODE_BYTES, isObjStm ? MAX_OBJSTM_BYTES : NODE_BYTES, sortedBounds, rangeXref.length);
+		await store.ensure([[offset, end]]);
+		touchSpan(offset, end, true);
+		return store.bytes(offset, end);
 	};
 	const path = await pagePathResources(
 		rangeXref.xref,
@@ -803,13 +858,16 @@ export async function prefetchPageFromXref(
 		{
 			read: (num, offset) => read(num, offset),
 			readMany: async (objects) => {
-				const spans: [number, number][] = objects.map(([id, o]) => [o, o + (rangeXref.objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]);
+				const spans: [number, number][] = objects.map(([id, o]) => {
+					const isObjStm = rangeXref.objStmNums.has(id);
+					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, rangeXref.length)];
+				});
 				await store.ensure(spans);
 				for (const [s, e] of spans) touchSpan(s, e, true);
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 			readHeaders: async (objects) => {
-				const spans: [number, number][] = objects.map(([, o]) => [o, o + RANGE_GRANULE]);
+				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, RANGE_GRANULE, RANGE_GRANULE, sortedBounds, rangeXref.length)]);
 				await store.ensure(spans);
 				for (const [s, e] of spans) touchSpan(s, e, false);
 				return spans.map(([s, e]) => store.bytes(s, e));
@@ -820,7 +878,10 @@ export async function prefetchPageFromXref(
 	if (signal.aborted || !path) return { runs: [], complete: false };
 	const pageSpans: [number, number][] = [];
 	const unique = new Set(path.offsets);
-	for (const o of unique) pageSpans.push([o, o + (rangeXref.objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
+	for (const o of unique) {
+		const isObjStm = rangeXref.objStmOffsets.has(o);
+		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, rangeXref.length)]);
+	}
 	const missingDicts = filterMissingSpans(pageSpans, rangeXref.known, rangeXref.length);
 	const missingRes = filterMissingSpans(path.spans, rangeXref.known, rangeXref.length);
 	const toFetch = [...missingDicts, ...missingRes];
@@ -960,11 +1021,13 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 			if (off !== undefined) objStmOffsets.add(off);
 		}
 	}
+	const sortedBounds = completeXref ? buildSortedBounds(xref, store.length, startxref, boundaryOffsets) : undefined;
 	return {
 		xref,
 		completeXref,
 		startxref,
 		boundaryOffsets,
+		...(sortedBounds && { sortedBounds }),
 		objStmNums,
 		objStmOffsets,
 		length: store.length,
@@ -1022,10 +1085,16 @@ async function prefetchPagePath(
 ): Promise<{ whole: Blob | null; rangeXref: RangeXref } | null> {
 	const rangeXref = await parseRangeXrefFromStore(store, tailStart);
 	if (!rangeXref) return null;
-	const { xref, completeXref, startxref, boundaryOffsets, objStmNums, objStmOffsets } = rangeXref;
-	const read = async (_num: number, offset: number, size = NODE_BYTES) => {
-		await store.ensure([[offset, offset + size]]);
-		return store.bytes(offset, offset + size);
+	const { xref, completeXref, startxref, boundaryOffsets, sortedBounds, objStmNums, objStmOffsets } = rangeXref;
+	const read = async (num: number, offset: number) => {
+		const isObjStm = objStmNums.has(num);
+		if (!isObjStm && !sortedBounds) {
+			const cached = cachedCompleteObject(store, offset, NODE_BYTES);
+			if (cached) return cached;
+		}
+		const end = boundedObjectEnd(store, offset, NODE_BYTES, isObjStm ? MAX_OBJSTM_BYTES : NODE_BYTES, sortedBounds, store.length);
+		await store.ensure([[offset, end]]);
+		return store.bytes(offset, end);
 	};
 	const path = await pagePathResources(
 		xref,
@@ -1033,12 +1102,17 @@ async function prefetchPagePath(
 		{
 			read: (num, offset) => read(num, offset),
 			readMany: async (objects) => {
-				await store.ensure(objects.map(([id, o]) => [o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)]));
-				return objects.map(([id, o]) => store.bytes(o, o + (objStmNums.has(id) ? NODE_BYTES : OBJECT_BYTES)));
+				const spans: [number, number][] = objects.map(([id, o]) => {
+					const isObjStm = objStmNums.has(id);
+					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, store.length)];
+				});
+				await store.ensure(spans);
+				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 			readHeaders: async (objects) => {
-				await store.ensure(objects.map(([, o]) => [o, o + RANGE_GRANULE]));
-				return objects.map(([, o]) => store.bytes(o, o + RANGE_GRANULE));
+				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, RANGE_GRANULE, RANGE_GRANULE, sortedBounds, store.length)]);
+				await store.ensure(spans);
+				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 		},
 		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
@@ -1047,7 +1121,10 @@ async function prefetchPagePath(
 	if (typeof target === "number" && Number.isInteger(target) && target >= 0) rangeXref.pages.add(target);
 	const pageSpans: [number, number][] = [];
 	const unique = new Set(path.offsets);
-	for (const o of unique) pageSpans.push([o, o + (objStmOffsets.has(o) ? NODE_BYTES : OBJECT_BYTES)]);
+	for (const o of unique) {
+		const isObjStm = objStmOffsets.has(o);
+		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, store.length)]);
+	}
 	const fetchSpans = path.spans.length ? [...pageSpans, ...path.spans] : pageSpans;
 	if (fetchSpans.length && stream && !stream.stopped) {
 		const ready = Math.floor(Math.min(stream.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
@@ -1104,7 +1181,11 @@ export async function openUrl(
 			let lazyXrefTailStart: number | undefined;
 			const lin = readLinearization(first, fileSize);
 			if (lin && firstPage) {
-				await store.ensure([[0, probeReadBytes(lin, true, fileSize)]]);
+				const linEnd = probeReadBytes(lin, true, fileSize);
+				const linSpans: [number, number][] = [[0, linEnd]];
+				const sx = findStartxref(tail);
+				if (sx !== null && sx < tailStart && tailStart - sx <= MAX_XREF_BYTES && sx >= linEnd) linSpans.push([sx, tailStart]);
+				await store.ensure(linSpans);
 				lazyXrefTailStart = tailStart;
 			} else {
 				const prefetched = await prefetchPagePath(store, tailStart, target).catch(() => null);
@@ -1213,7 +1294,12 @@ async function openRanges(
 	let lazyXrefTailStart: number | undefined;
 	const lin = readLinearization(first, length);
 	if (lin && firstPage) {
-		await store.ensure([[0, probeReadBytes(lin, true, length)]]);
+		const linEnd = probeReadBytes(lin, true, length);
+		const linSpans: [number, number][] = [[0, linEnd]];
+		const tailBytes = store.bytes(tailStart, length);
+		const sx = tailBytes ? findStartxref(tailBytes) : null;
+		if (sx !== null && sx < tailStart && tailStart - sx <= MAX_XREF_BYTES && sx >= linEnd) linSpans.push([sx, tailStart]);
+		await store.ensure(linSpans);
 		lazyXrefTailStart = tailStart;
 	} else {
 		const prefetched = await prefetchPagePath(store, tailStart, target, head instanceof FileStream ? head : null, rttMs).catch(() => null);
@@ -1727,22 +1813,30 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			});
 			return fullFetch;
 		};
-		// Blocks shared while secondary workers are still staggered are kept (up to 24 MiB) so late workers inherit them without re-downloading.
+		// Blocks shared while secondary workers are still staggered are kept (up to the per-worker cache cap) so late workers inherit them without re-downloading.
 		const sharedSeeds: [number, Uint8Array][] = [];
 		let sharedSeedBytes = 0;
 		cleanups.push(() => {
 			sharedSeeds.length = 0;
 			sharedSeedBytes = 0;
 		});
-		const SHARED_SEEDS_MAX = 24 * 1024 * 1024;
 		const recordShared = (start: number, bytes: Uint8Array) => {
-			if (n <= 1 || spawnedRest || blob || sharedSeedBytes + bytes.byteLength > SHARED_SEEDS_MAX) return;
+			if (n <= 1 || spawnedRest || blob || sharedSeedBytes + bytes.byteLength > urlCacheCap) return;
 			sharedSeeds.push([start, bytes.slice()]);
 			sharedSeedBytes += bytes.byteLength;
 		};
 		// The racing download's prefix keeps seeding the workers, and once complete it is their source.
 		void opening.then(
 			() => {
+				if (rangeXref) {
+					const cap = Math.max(1, Math.floor(urlCacheCap / RANGE_GRANULE));
+					rangeXref.knownMax = cap;
+					while (rangeXref.known.size > cap) {
+						const oldest = rangeXref.known.values().next().value;
+						if (oldest !== undefined) rangeXref.known.delete(oldest);
+						rangeXref.pages.clear();
+					}
+				}
 				const s = stream;
 				if (s) {
 					s.onData = () => {
@@ -1751,7 +1845,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						const start = s.seeded;
 						s.seeded = upTo;
 						const chunk = s.buf.subarray(start, upTo);
-						if (rangeXref) markKnownGranules(rangeXref.known, start, chunk.byteLength, rangeXref.length, rangeXref.pages);
+						if (rangeXref) markKnownGranules(rangeXref.known, start, chunk.byteLength, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 						recordShared(start, chunk);
 						for (const w of rasterWorkers) {
 							const data = chunk.slice();
@@ -1763,7 +1857,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				void lateSeeds?.then((seeds) => {
 					if (destroyed || blob) return;
 					for (const [start, bytes] of seeds) {
-						if (rangeXref) markKnownGranules(rangeXref.known, start, bytes.byteLength, rangeXref.length, rangeXref.pages);
+						if (rangeXref) markKnownGranules(rangeXref.known, start, bytes.byteLength, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 						recordShared(start, bytes);
 						for (const w of rasterWorkers) {
 							const data = bytes.slice();
@@ -1832,6 +1926,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		if (touchDevice) coreOptions.textureBudgetMB ??= 128;
 		const software = compositor === "canvas2d" && (support.softwareGL || !support.webgl2);
 		const n = pdfiumJsUrl ? 1 : workerCount ?? budgetedWorkerCount(rasterWorkerCount({ cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, touch: touchDevice, software }), livePdfiumWorkers);
+		const urlCacheCap = rangeCacheLimit(0, n);
 		livePdfiumWorkers += n;
 		cleanups.push(() => {
 			livePdfiumWorkers -= n;
@@ -1899,7 +1994,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (ev.data?.t !== "block") return;
 			workerRequests++;
 			workerBytes += ev.data.data.length;
-			if (rangeXref) markKnownGranules(rangeXref.known, ev.data.start, ev.data.data.length, rangeXref.length, rangeXref.pages);
+			if (rangeXref) markKnownGranules(rangeXref.known, ev.data.start, ev.data.data.length, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 			if (blob) return;
 			recordShared(ev.data.start, ev.data.data);
 			for (const w of rasterWorkers) if (w() !== ev.target) w().postMessage(ev.data);
@@ -1967,6 +2062,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					...(pdfiumJsUrl && { pdfiumJsUrl }),
 					password: latestPassword,
 					sizes,
+					cacheMaxBytes: urlCacheCap,
 					...(lowMemory && { lowMemory }),
 					...(eagerTile && { eagerTile }),
 				};
@@ -2558,7 +2654,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				};
 				const broadcastRuns = (target: RangeXref, runs: [number, Uint8Array][]) => {
 					for (const [start, bytes] of runs) {
-						markKnownGranules(target.known, start, bytes.byteLength, target.length, target.pages);
+						markKnownGranules(target.known, start, bytes.byteLength, target.length, target.pages, target.knownMax);
 						recordShared(start, bytes);
 						for (const w of rasterWorkers) {
 							const data = bytes.slice();
@@ -2575,6 +2671,12 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						if (!loaded) {
 							lazyXrefTailStart = null;
 							return;
+						}
+						loaded.rangeXref.knownMax = Math.max(1, Math.floor(urlCacheCap / RANGE_GRANULE));
+						while (loaded.rangeXref.known.size > loaded.rangeXref.knownMax) {
+							const oldest = loaded.rangeXref.known.values().next().value;
+							if (oldest === undefined) break;
+							loaded.rangeXref.known.delete(oldest);
 						}
 						rangeXref = loaded.rangeXref;
 						lazyXrefTailStart = null;
