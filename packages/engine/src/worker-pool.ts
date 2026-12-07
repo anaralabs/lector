@@ -48,6 +48,8 @@ export interface ClaimedWorker {
 	worker: Worker;
 	booted: boolean;
 	idleMs: number;
+	/** non-zero when a recycled worker is still finishing its `{ t: "reset", token }` barrier */
+	pendingResetToken: number;
 }
 
 export interface WarmOptions {
@@ -63,6 +65,8 @@ interface StandbyEntry {
 	claimed: boolean;
 	failed: boolean;
 	disposed: boolean;
+	recycled: boolean;
+	pendingResetToken: number;
 	idleMs: number;
 	timer: ReturnType<typeof setTimeout> | undefined;
 	detach: () => void;
@@ -87,7 +91,7 @@ export class StandbyWorkerPool {
 		this.warmedKeys[key.kind] = { key, idleMs };
 
 		const existing = this.slots[key.kind];
-		if (existing && !existing.failed && sameStandbyKey(existing.key, key)) {
+		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key)) {
 			existing.idleMs = idleMs;
 			this.armIdleTimer(existing);
 			return false;
@@ -101,25 +105,50 @@ export class StandbyWorkerPool {
 			return false;
 		}
 
+		const entry = this.install(key, worker, idleMs, false, 0, options?.onBooted);
+		return entry !== null;
+	}
+
+	/** Parks a clean, already-booted worker from a destroyed viewer for instant reuse by the next viewer. */
+	park(key: StandbyKey, worker: Worker, options?: { idleMs?: number; resetToken?: number }): boolean {
+		const idleMs = normalizeIdleMs(options?.idleMs, this.defaultIdleMs);
+		const existing = this.slots[key.kind];
+		// Never displace a fresh never-used standby worker with a recycled one.
+		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key)) return false;
+		if (existing) this.evict(existing);
+		this.install(key, worker, idleMs, true, options?.resetToken ?? 0);
+		return true;
+	}
+
+	private install(key: StandbyKey, worker: Worker, idleMs: number, recycled: boolean, pendingResetToken: number, onBooted?: WarmOptions["onBooted"]): StandbyEntry {
 		const entry: StandbyEntry = {
 			key,
 			worker,
-			booted: false,
+			booted: recycled,
 			claimed: false,
 			failed: false,
 			disposed: false,
+			recycled,
+			pendingResetToken,
 			idleMs,
 			timer: undefined,
 			detach: () => {},
 		};
 		const isActive = () => !entry.claimed && !entry.failed && !entry.disposed;
-
 		const onMessage = (ev: MessageEvent) => {
 			if (!isActive()) return;
-			if ((ev.data as { t?: string } | null)?.t !== "boot") return;
+			const d = ev.data as { t?: string; token?: number } | null;
+			if (recycled) {
+				if (entry.pendingResetToken && d?.t === "reset-done" && d.token === entry.pendingResetToken) {
+					entry.pendingResetToken = 0;
+					worker.removeEventListener("message", onMessage);
+				}
+				return;
+			}
+			if (d?.t !== "boot") return;
 			worker.removeEventListener("message", onMessage);
 			entry.booted = true;
-			options?.onBooted?.(worker, isActive);
+			onBooted?.(worker, isActive);
 		};
 		const onError = () => {
 			if (!isActive()) return;
@@ -130,12 +159,11 @@ export class StandbyWorkerPool {
 			worker.removeEventListener("message", onMessage);
 			worker.removeEventListener("error", onError);
 		};
-		worker.addEventListener("message", onMessage);
+		if (!recycled || pendingResetToken) worker.addEventListener("message", onMessage);
 		worker.addEventListener("error", onError);
-
 		this.slots[key.kind] = entry;
 		this.armIdleTimer(entry);
-		return true;
+		return entry;
 	}
 
 	/** Claims the standby worker matching `key`, removing it from the pool permanently. */
@@ -149,7 +177,7 @@ export class StandbyWorkerPool {
 			entry.timer = undefined;
 		}
 		entry.detach();
-		return { worker: entry.worker, booted: entry.booted, idleMs: entry.idleMs };
+		return { worker: entry.worker, booted: entry.booted, idleMs: entry.idleMs, pendingResetToken: entry.pendingResetToken };
 	}
 
 	/** Returns the saved warmup config if `key` was previously warmed (even if idle-evicted). */
@@ -158,11 +186,11 @@ export class StandbyWorkerPool {
 		return saved && sameStandbyKey(saved.key, key) ? { idleMs: saved.idleMs } : null;
 	}
 
-	/** Schedules a background replenishment for `key` if that slot is currently empty. */
+	/** Schedules a background replenishment for `key` if that slot has no fresh standby worker. */
 	scheduleReplenish(key: StandbyKey, create: () => Worker, options?: WarmOptions & { canWarm?: () => boolean }): void {
 		const idleMs = normalizeIdleMs(options?.idleMs, this.defaultIdleMs);
 		const existing = this.slots[key.kind];
-		if (existing && !existing.failed && sameStandbyKey(existing.key, key)) {
+		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key)) {
 			existing.idleMs = idleMs;
 			this.armIdleTimer(existing);
 			return;
@@ -172,7 +200,7 @@ export class StandbyWorkerPool {
 			this.replenishTimers[key.kind] = undefined;
 			if (options?.canWarm && !options.canWarm()) return;
 			const current = this.slots[key.kind];
-			if (current && !current.failed && sameStandbyKey(current.key, key)) return;
+			if (current && !current.failed && !current.recycled && sameStandbyKey(current.key, key)) return;
 			this.warm(key, create, { idleMs, onBooted: options?.onBooted });
 		}, this.replenishDelayMs);
 	}

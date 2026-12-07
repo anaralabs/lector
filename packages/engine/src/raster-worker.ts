@@ -11,9 +11,10 @@ import { init, type Pdfium } from "./pdfium/pdfium.js";
 import { bakePixels } from "./bake";
 import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
+import { estimateSizes, resolveInitialPage } from "./layout";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
-import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX } from "./raster-pool";
+import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { ONLINE_WAIT_MS, retryingSync, untilOnline } from "./retry";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
 
@@ -38,7 +39,15 @@ let pageCount = 0;
 /** form fill environment (AcroForm documents only) */
 let form = 0;
 const FORMTYPE_NONE = 0;
-let port: MessagePort;
+let port: MessagePort | undefined;
+let activeEpoch = 0;
+let runEpoch = 0;
+let parked = false;
+let resetDepth = 0;
+let reportedBloat = false;
+let activeQueue: (ToRaster | EagerJob)[] = [];
+let currentRun: Promise<void> = Promise.resolve();
+let lifecycle: Promise<void> = Promise.resolve();
 const pageSizes: { w: number; h: number }[] = [];
 /**
  * Only the first worker reads sizes before `opened`, and with range loading
@@ -149,6 +158,7 @@ function withPage<T>(index: number, fn: (page: number) => T): T {
 }
 
 function send(msg: FromRaster, transfer: Transferable[] = []) {
+	if (!port || runEpoch !== activeEpoch) return;
 	port.postMessage(msg, transfer);
 }
 
@@ -249,14 +259,16 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, dx, dy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
 		while (status === FPDF_RENDER_TOBECONTINUED) {
 			await yieldToEvents();
-			if (cancelled) break;
+			if (cancelled || runEpoch !== activeEpoch) break;
 			sliceEnd = performance.now() + SLICE_MS;
 			status = P.FPDF_RenderPage_Continue(page, pause);
 		}
 		P.FPDF_RenderPage_Close(page);
-		if (cancelled) {
-			finishMemory();
-			send({ t: "cancelled", id: msg.id, ...heapStats() });
+		if (cancelled || runEpoch !== activeEpoch) {
+			if (runEpoch === activeEpoch) {
+				finishMemory();
+				send({ t: "cancelled", id: msg.id, ...heapStats() });
+			}
 			return;
 		}
 		// Form fields: drawn by the form fill environment, which also generates
@@ -276,6 +288,10 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			bakePixels(px, w, h, msg.bake.gamma, msg.bake.tone, boxes);
 			// the browser may refuse bitmap memory: the pixels then travel as they are
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			if (runEpoch !== activeEpoch) {
+				bitmap?.close();
+				return;
+			}
 			finishMemory();
 			if (bitmap) {
 				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
@@ -296,7 +312,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			finishMemory();
+			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
 }
@@ -818,6 +834,10 @@ function nextWhole(ms: number): Promise<Blob | null> {
 const heapStats = () => {
 	const wasmBytes = heap().length;
 	const cacheBytes = cache?.bytes ?? 0;
+	if (!reportedBloat && wasmBytes > WASM_CACHE_LOW_BYTES) {
+		reportedBloat = true;
+		self.postMessage({ t: "bloated" });
+	}
 	return { heap: wasmBytes + cacheBytes, wasmBytes, cacheBytes, openPages: [...pages.keys()].reverse() };
 };
 
@@ -953,6 +973,7 @@ function attemptOpen(password: string | undefined): OpenResult | OpenFailure {
 	} catch (err) {
 		const kind = trapKind(err) ?? (isOutOfMemory(err) ? "oom" : null);
 		if (!kind) throw err;
+		self.postMessage({ t: "trapped" });
 		doc = 0;
 		form = 0;
 		return { code: "trap", trap: kind, message: `lector-engine: PDFium ${kind} in ${op} while opening the document: ${String((err as Error)?.message ?? err)}` };
@@ -1060,10 +1081,12 @@ async function renderEagerTile(job: EagerJob) {
 		let status = P.FPDF_RenderPageBitmap_Start(bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
 		while (status === FPDF_RENDER_TOBECONTINUED) {
 			await yieldToEvents();
+			if (cancelled || runEpoch !== activeEpoch) break;
 			sliceEnd = performance.now() + SLICE_MS;
 			status = P.FPDF_RenderPage_Continue(page, pause);
 		}
 		P.FPDF_RenderPage_Close(page);
+		if (cancelled || runEpoch !== activeEpoch) return;
 		if (status !== FPDF_RENDER_DONE) {
 			finishMemory();
 			send({ t: "eager-tile", page: job.page, scale, w, h, bakeTag: job.bakeTag, failed: true, ms: performance.now() - t0, ...heapStats() });
@@ -1083,6 +1106,10 @@ async function renderEagerTile(job: EagerJob) {
 			const px = new Uint8ClampedArray(buf);
 			bakePixels(px, w, h, job.bake.gamma, job.bake.tone, boxes);
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			if (runEpoch !== activeEpoch) {
+				bitmap?.close();
+				return;
+			}
 			finishMemory();
 			if (bitmap) {
 				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
@@ -1101,7 +1128,7 @@ async function renderEagerTile(job: EagerJob) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			finishMemory();
+			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
 }
@@ -1121,11 +1148,20 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 		send({ t: "error", message, code: code === "trap" ? "wasm-trap" : code, phase: "document-load", detail, ...(trap && { trap }) });
 		return;
 	}
+	if (runEpoch !== activeEpoch) return;
 	openedPassword = password;
 	let eager: { page: number; scale: number; w: number; h: number; baked: boolean; bakeTag: string } | undefined;
 	if (result.pageCount > 0 && eagerConfig && enqueueEager) {
-		const ep = Math.max(0, Math.min(result.pageCount - 1, Math.floor(eagerConfig.page) || 0));
+		let ep: number;
+		if (eagerConfig.view) {
+			const known: ({ w: number; h: number } | null)[] = new Array(result.pageCount).fill(null);
+			for (const [i, w, h] of result.sizes) if (i >= 0 && i < result.pageCount) known[i] = { w, h };
+			ep = resolveInitialPage(estimateSizes(known).sizes, eagerConfig.view);
+		} else {
+			ep = Math.max(0, Math.min(result.pageCount - 1, Math.floor(eagerConfig.page) || 0));
+		}
 		const s = sizeOf(ep);
+		if (!result.sizes.some(([i]) => i === ep) && s.w > 0 && s.h > 0) result.sizes.push([ep, s.w, s.h]);
 		if (Number.isFinite(s.w) && Number.isFinite(s.h) && s.w > 0 && s.h > 0) {
 			const scale = 2 ** Math.floor(Math.log2(EAGER_BASE_MAX / Math.max(s.w, s.h)));
 			const w = Math.max(1, Math.round(s.w * scale));
@@ -1133,9 +1169,10 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 			eager = { page: ep, scale, w, h, baked: !!eagerConfig.bake, bakeTag: eagerConfig.bakeTag ?? "" };
 		}
 	}
-	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs, ...heapStats() });
+	const stats = heapStats();
+	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs, ...stats });
 	// The main thread starts the other workers now, so they parse from the blocks this one shared.
-	self.postMessage({ t: "opened" });
+	self.postMessage({ t: "opened", wasmBytes: stats.wasmBytes, hasForm: !!form });
 	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag });
 }
 
@@ -1308,16 +1345,20 @@ function loadPdfium(wasmUrl: string, compiled?: WebAssembly.Module, jsUrl: strin
 	});
 }
 
-async function open(msg: Extract<ToRaster, { t: "init" }>) {
+async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
+	if (epoch !== activeEpoch) {
+		msg.port.close();
+		return;
+	}
+	runEpoch = epoch;
 	port = msg.port;
 	eagerConfig = msg.eagerTile;
 	// Jobs run one at a time; a tile render awaits between slices, so later messages queue behind it (a cancel does not).
 	const queue: (ToRaster | EagerJob)[] = [];
+	activeQueue = queue;
 	let running = false;
-	const run = async () => {
-		if (running) return;
-		running = true;
-		for (let m = queue.shift(); m; m = queue.shift()) {
+	const runLoop = async () => {
+		for (let m = queue.shift(); m && epoch === activeEpoch; m = queue.shift()) {
 			op = m.t;
 			try {
 				if (m.t === "eager") await renderEagerTile(m);
@@ -1334,6 +1375,8 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 				else if (m.t === "save") save(m.id);
 			} catch (err) {
 				const kind = trapKind(err);
+				if (kind) self.postMessage({ t: "trapped" });
+				if (epoch !== activeEpoch) break;
 				const recovered = kind ? await recover() : true;
 				if (m.t === "eager") {
 					if (!kind || recovered) {
@@ -1366,13 +1409,23 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 		}
 		running = false;
 	};
+	const run = () => {
+		if (running) return;
+		running = true;
+		self.postMessage({ t: "busy", on: true });
+		currentRun = runLoop().finally(() => {
+			running = false;
+			if (epoch === activeEpoch) self.postMessage({ t: "busy", on: false });
+		});
+	};
 	enqueueEager = (job) => {
+		if (epoch !== activeEpoch) return;
 		queue.unshift(job);
 		void run();
 	};
 	port.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		const m = ev.data;
-		if (!m || typeof m !== "object") return;
+		if (!m || typeof m !== "object" || epoch !== activeEpoch) return;
 		if (m.t === "cancel") {
 			if (m.id === rendering) cancelled = true;
 			else {
@@ -1403,13 +1456,18 @@ async function open(msg: Extract<ToRaster, { t: "init" }>) {
 			try {
 				P = await prewarmed.ready;
 			} catch {
+				pause = fileAccess = sizeBuf = destBuf = 0;
+				reportedBloat = false;
 				P = await loadPdfium(msg.wasmUrl, msg.module, msg.pdfiumJsUrl);
 				P.PDFiumExt_Init();
 			}
 		} else {
+			pause = fileAccess = sizeBuf = destBuf = 0;
+			reportedBloat = false;
 			P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module, msg.pdfiumJsUrl);
 			P.PDFiumExt_Init();
 		}
+		if (epoch !== activeEpoch) return;
 		wasmMs = performance.now() - t0;
 		wasmShared = sharedModuleUsed;
 	} catch (err) {
@@ -1455,8 +1513,78 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 	const m = ev.data;
 	// extensions that wrap Worker post their own messages (null, strings) to every worker
 	if (!m || typeof m !== "object") return;
+	if (m.t === "reset") {
+		activeEpoch++;
+		parked = true;
+		resetDepth++;
+		cancelled = true;
+		activeQueue.length = 0;
+		// Clear pre-open buffers synchronously; while resetDepth > 0, post-init `source`/`block`
+		// messages buffer into `wholeBlob`/`early` instead of hitting the old document's `source`/`cache`.
+		early.length = 0;
+		wholeBlob = null;
+		if (port) {
+			port.onmessage = null;
+			port.close();
+			port = undefined;
+		}
+		wholeWaiter?.(null);
+		wholeWaiter = null;
+		const token = m.token;
+		lifecycle = lifecycle.then(async () => {
+			try {
+				await currentRun?.catch(() => {});
+				if (P) {
+					for (const [, p] of [...pages]) {
+						if (form) P.FORM_OnBeforeClosePage(p, form);
+						P.FPDF_ClosePage(p);
+					}
+					if (doc) P.FPDF_CloseDocument(doc);
+				}
+			} catch {
+				// A WASM trap during close leaves PDFium corrupted; drop the instance so the next
+				// `open()` creates a fresh module instead of rejecting `lifecycle` and hanging.
+				P = undefined as unknown as Pdfium;
+				warmed = null;
+			}
+			pages.clear();
+			pinned.clear();
+			heavyPages.clear();
+			doc = pageCount = form = fileLen = fileOffset = rendering = 0;
+			op = "";
+			blockSize = BLOB_BLOCK;
+			urlCacheBaseMax = URL_CACHE_MAX;
+			pageSizes.length = formLog.length = 0;
+			cache?.clear();
+			formCtx = cache = source = readFailure = enqueueEager = null;
+			transforms.clear();
+			inverses.clear();
+			noteIcons.clear();
+			imageBoxes.clear();
+			rangeRead = cancelled = false;
+			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
+			if (P && !memoryCap) warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P) };
+			resetDepth--;
+			self.postMessage({ t: "reset-done", token });
+		});
+		return;
+	}
+	if (m.t === "init") {
+		parked = false;
+		const epoch = ++activeEpoch;
+		lifecycle = lifecycle.then(() =>
+			open(m, epoch).catch((err) => {
+				const message = String((err as Error)?.stack ?? err);
+				const { code, trap } = classifyOpenError(err);
+				if (port && epoch === activeEpoch) send({ t: "error", message, code, phase: "document-load", ...(trap && { trap }) });
+				else console.error(message);
+			}),
+		);
+		return;
+	}
+	if (parked) return;
 	if (m.t === "source") {
-		if (!source) {
+		if (resetDepth > 0 || !source) {
 			wholeBlob = m.blob;
 			early.length = 0;
 			return;
@@ -1480,8 +1608,8 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		return;
 	}
 	if (m.t === "block") {
-		if (!cache) {
-			if (source?.kind !== "blob") early.push([m.start, m.data]);
+		if (resetDepth > 0 || !cache) {
+			if (!wholeBlob && (resetDepth > 0 || source?.kind !== "blob")) early.push([m.start, m.data]);
 		} else if (source?.kind === "url") cache.seed(m.start, m.data);
 		return;
 	}
@@ -1499,11 +1627,4 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready };
 		return;
 	}
-	if (m.t !== "init") return;
-	open(m).catch((err) => {
-		const message = String((err as Error)?.stack ?? err);
-		const { code, trap } = classifyOpenError(err);
-		if (port) send({ t: "error", message, code, phase: "document-load", ...(trap && { trap }) });
-		else console.error(message);
-	});
 };

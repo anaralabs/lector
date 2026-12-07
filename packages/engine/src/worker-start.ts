@@ -36,6 +36,8 @@ export interface StartedWorker {
 	current: () => Worker;
 	/** resolves with the worker once it posted `boot`; never settles if it could not load */
 	booted: Promise<Worker>;
+	/** removes listeners attached by `startWorker` from the current worker (used before recycling it) */
+	detach: () => void;
 }
 
 function whenOnline(): Promise<void> {
@@ -45,6 +47,7 @@ function whenOnline(): Promise<void> {
 
 export function startWorker({ create, adopted, onmessage, onLoadFailed, onCrashed, stopped, delays = WORKER_RETRY_DELAYS_MS, online = whenOnline }: StartWorkerOptions): StartedWorker {
 	let worker: Worker;
+	let detachCurrent = () => {};
 	let resolveBooted: (w: Worker) => void = () => {};
 	const booted = new Promise<Worker>((resolve) => {
 		resolveBooted = resolve;
@@ -53,19 +56,21 @@ export function startWorker({ create, adopted, onmessage, onLoadFailed, onCrashe
 		const w = attempt === 0 && adopted ? adopted.worker : create(attempt);
 		worker = w;
 		let isBooted = attempt === 0 && !!adopted?.booted;
+		let onBoot: ((ev: MessageEvent) => void) | null = null;
 		if (onmessage) w.onmessage = onmessage;
 		if (isBooted) {
 			resolveBooted(w);
 		} else {
-			const onBoot = (ev: MessageEvent) => {
+			onBoot = (ev: MessageEvent) => {
 				if ((ev.data as { t?: string } | null)?.t !== "boot") return;
-				w.removeEventListener("message", onBoot);
+				w.removeEventListener("message", onBoot!);
+				onBoot = null;
 				isBooted = true;
 				resolveBooted(w);
 			};
 			w.addEventListener("message", onBoot);
 		}
-		w.addEventListener("error", (ev) => {
+		const onError = (ev: ErrorEvent) => {
 			if (stopped() || w !== worker) return;
 			if (isBooted) {
 				onCrashed(ev);
@@ -83,8 +88,16 @@ export function startWorker({ create, adopted, onmessage, onLoadFailed, onCrashe
 					if (!stopped()) start(attempt + 1);
 				});
 			}, delay);
-		});
+		};
+		w.addEventListener("error", onError);
+		detachCurrent = () => {
+			if (onBoot) {
+				w.removeEventListener("message", onBoot);
+				onBoot = null;
+			}
+			w.removeEventListener("error", onError);
+		};
 	};
 	start(0);
-	return { current: () => worker, booted };
+	return { current: () => worker, booted, detach: () => detachCurrent() };
 }

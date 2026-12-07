@@ -77,3 +77,67 @@ export function anchoredY(before: PageRect[], after: PageRect[], camY: number, v
 	const ny = within <= a.h && a.h > 0 ? b.y + (within / a.h) * b.h : b.y + b.h + (within - a.h);
 	return ny - viewH / 2;
 }
+
+export interface InitialViewHint {
+	vw: number;
+	vh: number;
+	pageGap: number;
+	initialZoom: "fit-width" | "fit-page" | number;
+	minZoom: number;
+	maxZoom: number;
+	initialPage: number;
+	initialOffset: number | null;
+	initialCamera: { x: number; y: number; zoom: number } | null;
+	fraction?: number;
+	/** Explicit page/rect `initialTarget` takes precedence over `initialOffset`, matching `ViewerCore.initCamera`. */
+	hasTargetPage?: boolean;
+}
+
+/**
+ * Resolves the first visible page index for a resumed/positioned open (`initialCamera`,
+ * `initialOffset`, `initialTarget.fraction`, or `initialPage`) matching `ViewerCore.initCamera`.
+ */
+export function resolveInitialPage(sizes: Size[], hint: InitialViewHint): number {
+	const n = sizes.length;
+	if (n === 0) return 0;
+	const page = Math.max(0, Math.min(n - 1, Math.floor(hint.initialPage) || 0));
+	const clampZoom = (z: number) => Math.min(hint.maxZoom, Math.max(hint.minZoom, z));
+	const strict = hint.vh > 0;
+	const firstVisible = (rects: PageRect[], camY: number): number => {
+		const p = pageAt(rects, camY);
+		const past = strict ? rects[p]!.y + rects[p]!.h <= camY : rects[p]!.y + rects[p]!.h < camY;
+		return past && p + 1 < n ? p + 1 : p;
+	};
+	if (hint.initialCamera) {
+		const { rects, docH } = buildLayout(sizes, hint.pageGap);
+		const zoom = clampZoom(hint.initialCamera.zoom);
+		const viewH = hint.vh > 0 ? hint.vh / zoom : 0;
+		const camY = docH <= viewH ? (docH - viewH) / 2 : Math.min(Math.max(hint.initialCamera.y, 0), docH - viewH);
+		return firstVisible(rects, camY);
+	}
+	const hasFraction = hint.fraction !== undefined && Number.isFinite(hint.fraction);
+	const hasOffset = !hint.hasTargetPage && hint.initialOffset != null && Number.isFinite(hint.initialOffset);
+	if (hasFraction || hasOffset) {
+		const { rects, docW, docH } = buildLayout(sizes, hint.pageGap);
+		let rawZoom: number;
+		if (hint.initialZoom === "fit-width") {
+			rawZoom = docW > 0 ? Math.min((hint.vw - 32) / docW, 2) : 1;
+		} else if (hint.initialZoom === "fit-page") {
+			const r = rects[page]!;
+			rawZoom =
+				r.w > 0 && r.h > 0
+					? Math.min((hint.vw - 32) / r.w, (hint.vh - 2 * hint.pageGap) / r.h)
+					: docW > 0
+						? Math.min((hint.vw - 32) / docW, 2)
+						: 1;
+		} else {
+			rawZoom = Number.isFinite(hint.initialZoom) && hint.initialZoom > 0 ? hint.initialZoom : 1;
+		}
+		const zoom = clampZoom(rawZoom);
+		const viewH = hint.vh > 0 ? hint.vh / zoom : 0;
+		const rawY = hasFraction ? Math.max(0, Math.min(1, hint.fraction!)) * Math.max(0, docH - viewH) : hint.initialOffset! / zoom;
+		const camY = docH <= viewH ? (docH - viewH) / 2 : Math.min(Math.max(rawY, 0), docH - viewH);
+		return firstVisible(rects, camY);
+	}
+	return page;
+}
