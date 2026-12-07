@@ -82,7 +82,7 @@ interface CoreInternal {
 	pool: { debugQueue(): string[]; pending: number };
 	tiles: Map<string, { key: string; page: number; scale: number; tex: unknown; arrived: boolean; lastWanted: number }>;
 	arrived: { tile: { key: string; page: number; scale: number; tex: unknown; arrived: boolean; lastWanted: number }; pixels: unknown; baked?: boolean }[];
-	uploadBudget: number;
+	uploadPacer: { budget: number };
 	frameId: number;
 	uploadArrived(visible: number[]): void;
 	cam: { x: number; y: number; zoom: number };
@@ -429,7 +429,7 @@ test("uploadArrived ranks flight destination base and sharp tiles ahead of depar
 			// Complete destination page 100 base tile -> sits in arrived[].
 			basePort.reply({ t: "tile", id: baseJob.id, bitmap: makeBitmap(baseJob.w, baseJob.h), baked: true, w: baseJob.w, h: baseJob.h, ms: 5, heap: 0 });
 			// Prepend a planned departure-page (page 0) tile with lastWanted === frameId ahead of page 100 in arrived[],
-			// and cap uploadBudget so only 1 tile uploads in this uploadArrived() call.
+			// and cap uploadPacer.budget so only 1 tile uploads in this uploadArrived() call.
 			const departureTile = {
 				key: "0:0.5:0:0@1",
 				page: 0,
@@ -445,7 +445,7 @@ test("uploadArrived ranks flight destination base and sharp tiles ahead of depar
 			};
 			internal.tiles.set(departureTile.key, departureTile);
 			internal.arrived.unshift({ tile: departureTile, pixels: makeBitmap(306, 396), baked: true });
-			internal.uploadBudget = 1;
+			internal.uploadPacer.budget = 1;
 
 			internal.uploadArrived([0]);
 
