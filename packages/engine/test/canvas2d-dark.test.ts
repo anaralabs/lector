@@ -240,6 +240,28 @@ test("ViewerCore on canvas2d drops stale-bakeTag tiles on dark toggle, skips non
 			internal.frame(160);
 			assert.equal(clipCalls, 1, "only the single overlapping photo box must trigger a clip pass");
 			assert.equal(drawImageCalls, 2, "expected 1 main tile blit + 1 clipped photo blit");
+
+			// At DPR 2 and zoom 1, an outline highlight draws a 2*dpr (= 4 device px = 2 page pt) border outside the rect.
+			// Placing the rect 1.5 page pt from photo box 1's right edge (x = 101.5) overlaps the photo by 0.5 page pt
+			// and must trigger the photo clip pass; placing it at 2.5 page pt away (x = 102.5) must skip it.
+			const glWithClip = internal.gl as unknown as { clip(r: unknown): void };
+			const origGlClip = glWithClip.clip.bind(glWithClip);
+			let photoClipCalls = 0;
+			glWithClip.clip = (rect: unknown) => {
+				if (rect) photoClipCalls++;
+				return origGlClip(rect);
+			};
+			core.handle({ type: "resize", w: 800, h: 600, dpr: 2 });
+			core.command({ type: "highlights", items: [{ id: "h1", page: 0, style: "outline", rects: [{ x: 101.5, y: 20, w: 60, h: 20 }] }] });
+			photoClipCalls = 0;
+			internal.frame(180);
+			assert.equal(photoClipCalls, 1, "DPR 2 outline stroke 1.5 page pt from a photo edge must trigger the photo clip pass");
+
+			core.command({ type: "highlights", items: [{ id: "h1", page: 0, style: "outline", rects: [{ x: 102.5, y: 20, w: 60, h: 20 }] }] });
+			photoClipCalls = 0;
+			internal.frame(200);
+			assert.equal(photoClipCalls, 0, "DPR 2 outline stroke >2 page pt from a photo edge must skip the photo clip pass");
+			glWithClip.clip = origGlClip;
 		} finally {
 			core.dispose();
 		}

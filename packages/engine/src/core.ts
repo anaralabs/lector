@@ -4269,14 +4269,16 @@ export class ViewerCore {
 			const allBaked = this.gl.kind === "canvas2d" && ready.every((t) => t.baked === true);
 			const images = dark && !(allBaked && !hasMarks) ? this.images.get(p) : undefined;
 			if (images) {
+				const outlinePad = (2 * px) / S;
 				let markPad = 0;
 				if (pageHighlights) {
 					for (const h of pageHighlights) {
+						const stroke = h.style === "outline" ? outlinePad : 0;
 						if (this.pulses.get(h.id)?.kind === "ripple") {
-							markPad = 16;
-							break;
+							markPad = Math.max(markPad, 16 + stroke);
+						} else if (stroke > 0) {
+							markPad = Math.max(markPad, stroke);
 						}
-						if (h.style === "outline") markPad = Math.max(markPad, 2 / S);
 					}
 				}
 				let clippedAny = false;
