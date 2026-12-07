@@ -197,8 +197,8 @@ export interface EagerTileInfo {
 
 export type FromRaster =
 	/** sizes: the pages read so far (all of them for `{ all: true }`) */
-	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; eager?: EagerTileInfo; heap?: number; wasmBytes?: number; cacheBytes?: number } & Partial<OpenTiming>)
-	| { t: "sizes"; id: number; sizes: SizeEntry[]; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| ({ t: "opened"; pageCount: number; sizes: SizeEntry[]; info: DocumentInfo; eager?: EagerTileInfo; heap?: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] } & Partial<OpenTiming>)
+	| { t: "sizes"; id: number; sizes: SizeEntry[]; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| {
 			t: "error";
 			message: string;
@@ -214,8 +214,8 @@ export type FromRaster =
 			trap?: TrapKind;
 	  }
 	/** heap: the worker's WASM heap plus its block cache, in bytes */
-	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
-	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| {
 			t: "text";
 			id: number;
@@ -239,12 +239,13 @@ export type FromRaster =
 			heap: number;
 			wasmBytes?: number;
 			cacheBytes?: number;
+			openPages?: number[];
 	  }
-	| { t: "images"; id: number; page: number; images: Float32Array; scans: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| { t: "images"; id: number; page: number; images: Float32Array; scans: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| { t: "outline"; id: number; items: OutlineItem[] }
 	| { t: "annots"; id: number; page: number; items: PdfAnnotation[] }
 	| { t: "figures"; id: number; page: number; items: PageFigure[] }
-	| { t: "cancelled"; id: number; heap: number; wasmBytes?: number; cacheBytes?: number }
+	| { t: "cancelled"; id: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	/** fields whose value a form edit changed; `reset`: a button that may have changed any field */
 	| { t: "form"; seq: number; changed: { name: string; value: string }[]; reset: boolean }
 	| { t: "saved"; id: number; buf?: ArrayBuffer; error?: string };

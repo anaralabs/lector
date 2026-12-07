@@ -66,6 +66,30 @@ const pages = new Map<number, number>(); // LRU: page index -> FPDF_PAGE
 const pinned = new Set<number>();
 /** Single-page WASM heap jump that triggers immediate eviction of other unpinned pages. */
 const HEAVY_PAGE_GROWTH_BYTES = 16 * 1024 * 1024;
+/** Pages whose load or render caused heavy WASM growth: close before loading another page so a worker never stacks multiple giant bitmaps. */
+const heavyPages = new Set<number>();
+
+function evictHeavyPages(keepIndex?: number) {
+	for (const idx of [...heavyPages]) {
+		if (idx === keepIndex || pinned.has(idx)) continue;
+		const oldPage = pages.get(idx);
+		if (!oldPage) continue;
+		pages.delete(idx);
+		if (form) P.FORM_OnBeforeClosePage(oldPage, form);
+		P.FPDF_ClosePage(oldPage);
+	}
+}
+
+function noteRenderMemory(pageIndex: number, wasmBefore: number) {
+	const wasm = heap().length;
+	const grown = wasm - wasmBefore;
+	if (grown >= HEAVY_PAGE_GROWTH_BYTES) {
+		heavyPages.add(pageIndex);
+		trimPages(0, 1, pageIndex);
+	} else {
+		trimPages(0, heavyPages.has(pageIndex) && pageCacheLimit(wasm) <= 2 ? 1 : undefined, pageIndex);
+	}
+}
 
 function loadPage(index: number): number {
 	const hit = pages.get(index);
@@ -74,6 +98,9 @@ function loadPage(index: number): number {
 		pages.set(index, hit);
 		return hit;
 	}
+	// Under heap pressure (pageCacheLimit <= 2), close unpinned heavy pages before loading a new
+	// page so PDFium reuses freed WASM memory instead of stacking decoded full-page scan bitmaps.
+	if (pageCacheLimit(heap().length) <= 2) evictHeavyPages(index);
 	// Close oldest unpinned pages before loading a new one so PDFium can reuse freed WASM memory instead of growing the heap.
 	trimPages(1);
 	const wasmBefore = heap().length;
@@ -83,8 +110,10 @@ function loadPage(index: number): number {
 	if (form) P.FORM_OnAfterLoadPage(page, form);
 	op = prev;
 	pages.set(index, page);
-	const grown = heap().length - wasmBefore;
-	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES ? 1 : undefined, index);
+	const wasm = heap().length;
+	const grown = wasm - wasmBefore;
+	if (grown >= HEAVY_PAGE_GROWTH_BYTES) heavyPages.add(index);
+	trimPages(0, grown >= HEAVY_PAGE_GROWTH_BYTES || (heavyPages.has(index) && pageCacheLimit(wasm) <= 2) ? 1 : undefined, index);
 	return page;
 }
 
@@ -101,6 +130,7 @@ function trimPages(reserve = 0, maxPages?: number, keepIndex?: number) {
 
 /** Runs `fn` with page `index` loaded and safe from eviction. */
 function withPage<T>(index: number, fn: (page: number) => T): T {
+	const wasmBefore = heap().length;
 	const page = loadPage(index);
 	const held = pinned.has(index);
 	pinned.add(index);
@@ -112,7 +142,7 @@ function withPage<T>(index: number, fn: (page: number) => T): T {
 		throw err;
 	} finally {
 		if (!held) pinned.delete(index);
-		if (!trapped) trimPages();
+		if (!trapped) noteRenderMemory(index, wasmBefore);
 	}
 }
 
@@ -193,6 +223,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 	const dy = -msg.y / r;
 	const pw = Math.round((size.w * msg.scale) / r);
 	const ph = Math.round((size.h * msg.scale) / r);
+	const wasmBefore = heap().length;
 	const page = loadPage(msg.page);
 	const held = pinned.has(msg.page);
 	pinned.add(msg.page);
@@ -203,6 +234,12 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 	if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
 	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
 	let trapped = false;
+	let noted = false;
+	const finishMemory = () => {
+		if (noted) return;
+		noted = true;
+		noteRenderMemory(msg.page, wasmBefore);
+	};
 	try {
 		P.FPDFBitmap_FillRect(bmp, 0, 0, sw, sh, 0xffffffff);
 		sliceEnd = performance.now() + SLICE_MS;
@@ -216,6 +253,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		}
 		P.FPDF_RenderPage_Close(page);
 		if (cancelled) {
+			finishMemory();
 			send({ t: "cancelled", id: msg.id, ...heapStats() });
 			return;
 		}
@@ -236,6 +274,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			bakePixels(px, w, h, msg.bake.gamma, msg.bake.tone, boxes);
 			// the browser may refuse bitmap memory: the pixels then travel as they are
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			finishMemory();
 			if (bitmap) {
 				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
@@ -243,6 +282,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			send({ t: "tile", id: msg.id, buf, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
+		finishMemory();
 		send({ t: "tile", id: msg.id, buf, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		// the trapped instance is discarded whole: calling into it again could trap over the original error
@@ -254,7 +294,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			trimPages();
+			finishMemory();
 		}
 	}
 }
@@ -772,7 +812,7 @@ function nextWhole(ms: number): Promise<Blob | null> {
 const heapStats = () => {
 	const wasmBytes = heap().length;
 	const cacheBytes = cache?.bytes ?? 0;
-	return { heap: wasmBytes + cacheBytes, wasmBytes, cacheBytes };
+	return { heap: wasmBytes + cacheBytes, wasmBytes, cacheBytes, openPages: [...pages.keys()].reverse() };
 };
 
 function fetchBlock(start: number, end: number): Uint8Array {
@@ -992,6 +1032,7 @@ async function renderEagerTile(job: EagerJob) {
 	const { w, h, scale } = job;
 	const pw = Math.round(size.w * scale);
 	const ph = Math.round(size.h * scale);
+	const wasmBefore = heap().length;
 	const page = loadPage(job.page);
 	const held = pinned.has(job.page);
 	pinned.add(job.page);
@@ -1000,6 +1041,12 @@ async function renderEagerTile(job: EagerJob) {
 	if (!notes) noteIcons.set(job.page, (notes = noteIconIndices(P, page)));
 	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
 	let trapped = false;
+	let noted = false;
+	const finishMemory = () => {
+		if (noted) return;
+		noted = true;
+		noteRenderMemory(job.page, wasmBefore);
+	};
 	try {
 		P.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
 		sliceEnd = performance.now() + SLICE_MS;
@@ -1012,6 +1059,7 @@ async function renderEagerTile(job: EagerJob) {
 		}
 		P.FPDF_RenderPage_Close(page);
 		if (status !== FPDF_RENDER_DONE) {
+			finishMemory();
 			send({ t: "eager-tile", page: job.page, scale, w, h, bakeTag: job.bakeTag, failed: true, ms: performance.now() - t0, ...heapStats() });
 			return;
 		}
@@ -1029,6 +1077,7 @@ async function renderEagerTile(job: EagerJob) {
 			const px = new Uint8ClampedArray(buf);
 			bakePixels(px, w, h, job.bake.gamma, job.bake.tone, boxes);
 			const bitmap = typeof createImageBitmap === "function" && typeof ImageData !== "undefined" ? await createImageBitmap(new ImageData(px, w, h)).catch(() => null) : null;
+			finishMemory();
 			if (bitmap) {
 				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
@@ -1036,6 +1085,7 @@ async function renderEagerTile(job: EagerJob) {
 			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
+		finishMemory();
 		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		trapped = !!trapKind(err);
@@ -1045,7 +1095,7 @@ async function renderEagerTile(job: EagerJob) {
 		if (!trapped) {
 			showNotes?.();
 			P.FPDFBitmap_Destroy(bmp);
-			trimPages();
+			finishMemory();
 		}
 	}
 }
@@ -1096,6 +1146,7 @@ async function recover(): Promise<boolean> {
 	cancelled = false;
 	pages.clear();
 	pinned.clear();
+	heavyPages.clear();
 	transforms.clear();
 	inverses.clear();
 	noteIcons.clear();
