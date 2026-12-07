@@ -570,7 +570,17 @@ test("built raster-worker closes orphaned ImageBitmap and avoids closed-port wri
 			},
 		});
 		// Wait until DocA's baked eager tile is deterministically paused inside createImageBitmap.
-		await bitmapStartedPromise;
+		let startTimer: ReturnType<typeof setTimeout> | null = null;
+		try {
+			await Promise.race([
+				bitmapStartedPromise,
+				new Promise<never>((_, reject) => {
+					startTimer = setTimeout(() => reject(new Error("timed out waiting for createImageBitmap to start")), 5_000);
+				}),
+			]);
+		} finally {
+			if (startTimer) clearTimeout(startTimer);
+		}
 		assert.equal(createdBitmaps.length, 1);
 
 		// Now send reset + DocB init WHILE createImageBitmap is still pending.
