@@ -12,6 +12,7 @@ import { createCompositor } from "./compositor";
 import { ContextRecovery } from "./context-loss";
 import type { Compositor, CompositorKind } from "./gl";
 import { anchoredY, buildLayout, estimateSizes } from "./layout";
+import { UploadPacer } from "./upload-pacer";
 import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
 import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
@@ -494,6 +495,10 @@ interface Tile {
 	failed?: boolean;
 	/** being read from the persistent cache */
 	loading?: boolean;
+	/** canvas2d bake signature (`""` for WebGL2); guards against drawing or uploading stale-tone tiles */
+	bakeTag?: string;
+	/** canvas2d: true when the tile pixels were baked by a worker (gamma + dark tone with photos untoned) */
+	baked?: boolean;
 }
 
 interface PageRect {
@@ -516,9 +521,6 @@ const PREVIEW_DIV = 4;
 const ZOOM_SETTLE_MS = 180;
 const CANVAS2D_BUDGET_MB = 256;
 const UPLOAD_BUDGET_MS = 2.5;
-/** per-frame texture upload budget (bytes): halves after a late frame, grows while frames are on time */
-const UPLOAD_MIN = TILE * TILE * 4;
-const UPLOAD_MAX = 64 * 1024 * 1024;
 /** at most this much texture memory is freed per frame below the hard budget */
 const EVICT_STEP = 16 * 1024 * 1024;
 const CLICK_SLOP = 4;
@@ -739,10 +741,7 @@ export class ViewerCore {
 	private over50 = 0;
 	private over100 = 0;
 	private uploadPeak = 0;
-	private uploadBudget = 8 * 1024 * 1024;
-	private uploadedLast = 0;
-	/** shortest recent continuous frame interval: the display's refresh interval */
-	private vsync = 1000 / 60;
+	private uploadPacer: UploadPacer;
 	private firstTileAt = 0;
 	private firstTileRasterMs = 0;
 	private eagerKey: string | null = null;
@@ -768,7 +767,9 @@ export class ViewerCore {
 		this.software = software;
 		this.opts = { ...defaultOptions, ...options };
 		this.motion = new MotionPolicy(this.opts.adaptive, software);
+		this.uploadPacer = new UploadPacer({ mainThread: typeof document !== "undefined" });
 		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback);
+		this.syncTone();
 		this.pool = new RasterPool(ports);
 		this.pool.onOpened = (pageCount, sizes, info, timing, eager) => this.opened(pageCount, sizes, info, timing, eager);
 		this.pool.onEagerTile = (res) => this.onEagerTile(res);
@@ -794,13 +795,17 @@ export class ViewerCore {
 		const next = this.recovery.swap(canvas, (c) => new Canvas2DCompositor(c, true));
 		if (!next) return;
 		const prev = this.gl;
+		for (const { pixels } of this.arrived) this.release(pixels, true);
+		this.arrived = [];
 		for (const tile of this.tiles.values()) {
-			if (tile.tex) {
-				if (prev.kind === "canvas2d") prev.free(tile.tex, tile.w, tile.h);
-				tile.tex = null;
-				if (!tile.arrived && !tile.failed && !tile.loading) this.placeholders.add(tile);
-			}
+			if (tile.tex && prev.kind === "canvas2d") prev.free(tile.tex, tile.w, tile.h);
+			tile.tex = null;
+			tile.arrived = false;
 		}
+		this.tiles.clear();
+		this.tilesByPage.clear();
+		this.placeholders.clear();
+		this.pool.retain(new Set());
 		prev.onLost = () => {};
 		prev.onRestored = () => {};
 		try {
@@ -809,6 +814,7 @@ export class ViewerCore {
 			// A broken GPU context's teardown must never abort the Canvas 2D switch.
 		}
 		this.gl = next;
+		this.syncTone();
 		this.bindCompositor();
 		this.drawnDpr = this.dpr;
 		this.gl.resize(Math.round(this.vw * this.dpr), Math.round(this.vh * this.dpr));
@@ -1008,7 +1014,7 @@ export class ViewerCore {
 		if (eager && !this.cache && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page >= 0 && eager.page < this.pages.length && !this.estimated[eager.page]) {
 			const key = this.tileKey(eager.page, eager.scale, 0, 0);
 			if (!this.tiles.has(key)) {
-				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: true, lastUsed: 0, lastWanted: this.frameId };
+				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: true, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
 				this.tiles.set(key, tile);
 				let set = this.tilesByPage.get(eager.page);
 				if (!set) this.tilesByPage.set(eager.page, (set = new Set()));
@@ -1052,7 +1058,7 @@ export class ViewerCore {
 		const targetKey = key ?? this.tileKey(res.page, res.scale, 0, 0);
 		let tile = this.tiles.get(targetKey);
 		if (!tile) {
-			tile = { key: targetKey, page: res.page, scale: res.scale, x: 0, y: 0, w: res.w, h: res.h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId };
+			tile = { key: targetKey, page: res.page, scale: res.scale, x: 0, y: 0, w: res.w, h: res.h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
 			this.tiles.set(targetKey, tile);
 			let set = this.tilesByPage.get(res.page);
 			if (!set) this.tilesByPage.set(res.page, (set = new Set()));
@@ -2183,9 +2189,13 @@ export class ViewerCore {
 				this.formEdit(cmd.op);
 				return;
 			case "options": {
+				const prevBakeTag = this.bakeTag();
 				const copyChanged = "copyOptions" in cmd.options && JSON.stringify(cmd.options.copyOptions) !== JSON.stringify(this.opts.copyOptions);
 				if (cmd.options.adaptive !== undefined && cmd.options.adaptive !== this.opts.adaptive) this.motion = new MotionPolicy(cmd.options.adaptive, this.software);
 				this.opts = { ...this.opts, ...cmd.options };
+				this.syncTone();
+				const nextBakeTag = this.bakeTag();
+				if (this.gl.kind === "canvas2d" && nextBakeTag !== prevBakeTag) this.dropMismatchedTiles(nextBakeTag);
 				// The copied text follows the new options.
 				if (copyChanged && this.selRange && !this.dragging) this.emitSelection(true);
 				this.requestFrame();
@@ -3472,6 +3482,28 @@ export class ViewerCore {
 		if (!(pixels instanceof Uint8Array) && (alwaysClose || this.gl.kind === "webgl2")) pixels.close();
 	}
 
+	private syncTone() {
+		this.gl.setTone(this.opts.dark ? { paper: this.opts.paper, ink: this.opts.ink } : null);
+	}
+
+	private tileMatchesBakeTag(tile: Tile, tag: string) {
+		return tile.bakeTag === undefined || tile.bakeTag === tag;
+	}
+
+	private dropMismatchedTiles(tag: string) {
+		if (this.arrived.length > 0) {
+			this.arrived = this.arrived.filter(({ tile, pixels }) => {
+				if (this.tileMatchesBakeTag(tile, tag)) return true;
+				this.release(pixels, true);
+				tile.arrived = false;
+				return false;
+			});
+		}
+		for (const tile of [...this.tiles.values()]) {
+			if (!this.tileMatchesBakeTag(tile, tag)) this.dropTile(tile);
+		}
+	}
+
 	private ensureTile(page: number, scale: number, x: number, y: number, w: number, h: number, priority: number, keep: Set<string>, pin = false) {
 		const key = this.tileKey(page, scale, x, y);
 		if (pin) this.pinned.add(key);
@@ -3480,7 +3512,7 @@ export class ViewerCore {
 		if (existing && (existing.tex || existing.arrived || existing.failed || existing.loading)) return;
 		let tile = existing;
 		if (!tile) {
-			tile = { key, page, scale, x, y, w, h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId };
+			tile = { key, page, scale, x, y, w, h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
 			this.tiles.set(key, tile);
 			this.placeholders.add(tile);
 			let set = this.tilesByPage.get(page);
@@ -3502,10 +3534,14 @@ export class ViewerCore {
 		const tag = this.bakeTag();
 		void this.cache!.get(tile.page, tile.scale, tile.w, tile.h, tag).then((bitmap) => {
 			tile.loading = false;
-			if (this.disposed || this.tiles.get(tile.key) !== tile || tile.tex || tile.arrived || !bitmap || bitmap.width !== tile.w || bitmap.height !== tile.h) {
+			if (this.disposed || this.tiles.get(tile.key) !== tile || tag !== this.bakeTag() || tile.tex || tile.arrived || !bitmap || bitmap.width !== tile.w || bitmap.height !== tile.h) {
 				if (bitmap) this.release(bitmap, true);
 				if (this.disposed) return;
-				if (this.tiles.get(tile.key) === tile && !tile.tex && !tile.arrived && !tile.failed) this.placeholders.add(tile);
+				if (this.tiles.get(tile.key) === tile && tag !== this.bakeTag() && !tile.tex) {
+					this.dropTile(tile);
+				} else if (this.tiles.get(tile.key) === tile && !tile.tex && !tile.arrived && !tile.failed) {
+					this.placeholders.add(tile);
+				}
 				// a miss renders it as usual on the next plan
 				this.requestFrame();
 				return;
@@ -3528,7 +3564,9 @@ export class ViewerCore {
 		const tag = this.bakeTag();
 		this.pool.request(key, priority, { t: "tile", page, scale, x, y, w, h, ...(bake && { bake }) }, (res) => {
 			if (res.t === "error") {
-				tile.failed = true;
+				const cur = this.tiles.get(key) ?? tile;
+				cur.failed = true;
+				this.placeholders.delete(cur);
 				this.placeholders.delete(tile);
 				this.requestFrame();
 			}
@@ -3539,8 +3577,12 @@ export class ViewerCore {
 			this.firstTileRasterMs ||= r.ms;
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
-			if (this.tiles.get(key) !== tile || tile.tex || tile.arrived) {
+			const live = this.tiles.get(key);
+			const target = live && !live.tex && !live.arrived && !live.failed && tag === this.bakeTag() ? live : null;
+			if (!target) {
 				this.release(pixels, true);
+				if (live === tile && tag !== this.bakeTag() && !tile.tex) this.dropTile(tile);
+				else if (live && !live.tex && !live.arrived && !live.failed) this.requestFrame();
 				return;
 			}
 			// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
@@ -3562,10 +3604,10 @@ export class ViewerCore {
 					);
 				}
 			}
-			tile.arrived = true;
-			this.placeholders.delete(tile);
+			target.arrived = true;
+			this.placeholders.delete(target);
 			if (r.bitmap && r.baked) this.gl.warm?.(r.bitmap);
-			this.arrived.push({ tile, pixels, baked: !!r.baked });
+			this.arrived.push({ tile: target, pixels, baked: !!r.baked });
 			this.requestFrame();
 		}, Math.min(1, frac));
 	}
@@ -3617,7 +3659,11 @@ export class ViewerCore {
 		const jumpFocus = !!flight || this.sharpWait?.cause === "jump";
 		const focusOnly = remoteBusy || jumpFocus;
 		const view = this.viewRect(0, cam);
-		const ahead = this.viewRect(focusOnly ? 0 : remote ? 0.25 : 0.75, cam);
+		const grow = focusOnly ? 0 : remote || this.uploadPacer.throttled ? 0.25 : 0.75;
+		const ahead = this.viewRect(grow, cam);
+		let arrivedBytes = 0;
+		for (const item of this.arrived) arrivedBytes += item.tile.w * item.tile.h * 4;
+		const uploadBackpressure = this.uploadPacer.backpressured(this.arrived.length, arrivedBytes);
 		const visible = this.pagesIn(this.viewRect());
 		const targetVisible = flight ? this.pagesIn(view) : visible;
 		const near = focusOnly ? targetVisible : this.pagesIn(ahead);
@@ -3667,10 +3713,11 @@ export class ViewerCore {
 
 		// 2. sharp tiles: destination/visible first (by distance from centre), then look-ahead.
 		// Skip intermediate scrolled-past pages during flight, offscreen look-ahead while focused on a jump/remote target,
-		// active zoom (scale changes again at ZOOM_SETTLE_MS), and 2D adaptive motion where raster competes with frame blits.
+		// active zoom (scale changes again at ZOOM_SETTLE_MS), when arrived uploads already back up behind the per-frame
+		// upload pacer, and on 2D adaptive motion where raster competes with frame blits.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
-			...(focusOnly || zooming || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
+			...(focusOnly || zooming || uploadBackpressure || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
@@ -3734,12 +3781,17 @@ export class ViewerCore {
 	}
 
 
-	/** Uploads arrived tiles, most visible first, within a byte budget so one frame never carries a burst. */
-	private uploadArrived(visible: number[]) {
+	/** Uploads arrived tiles, most visible first, within a paced byte & time budget so one frame never carries a burst. */
+	private uploadArrived(visible: number[], moving: boolean) {
 		const t0 = performance.now();
 		let bytes = 0;
-		// Off-screen pixels nothing plans any more are dropped; on-screen ones still serve as fallbacks (old zoom levels).
-		const stale = (tile: Tile) => tile.lastWanted !== this.frameId && (!visible.includes(tile.page) || tile.scale === this.targetScale);
+		const bakeTag = this.bakeTag();
+		// Ensure Canvas 2D sees the active tone before uploading any unbaked tile so tone baking stays budgeted here, not in drawTexture().
+		this.syncTone();
+		// Off-screen pixels nothing plans any more (and stale canvas2d bake variants) are dropped; on-screen ones still serve as fallbacks.
+		const stale = (tile: Tile) =>
+			!this.tileMatchesBakeTag(tile, bakeTag) ||
+			(tile.lastWanted !== this.frameId && (!visible.includes(tile.page) || tile.scale === this.targetScale));
 		if (this.arrived.some((a) => stale(a.tile))) {
 			this.arrived = this.arrived.filter(({ tile, pixels }) => {
 				if (!stale(tile)) return true;
@@ -3749,14 +3801,16 @@ export class ViewerCore {
 				return false;
 			});
 		}
+		const priorityPages = this.flight ? this.pagesIn(this.viewRect(0, this.flight.to)) : visible;
+		const rankOf = (t: Tile) => uploadRank(t, priorityPages, this.frameId, this.baseScale(t.page), this.targetScale);
 		if (this.arrived.length > 1) {
-			const priorityPages = this.flight ? this.pagesIn(this.viewRect(0, this.flight.to)) : visible;
-			const rank = (t: Tile) => uploadRank(t, priorityPages, this.frameId, this.baseScale(t.page), this.targetScale);
-			this.arrived.sort((a, b) => rank(a.tile) - rank(b.tile));
+			this.arrived.sort((a, b) => rankOf(a.tile) - rankOf(b.tile));
 		}
-		while (this.arrived.length > 0 && performance.now() - t0 < UPLOAD_BUDGET_MS) {
+		while (this.arrived.length > 0 && (bytes === 0 || performance.now() - t0 < UPLOAD_BUDGET_MS)) {
 			const next = this.arrived[0]!;
-			if (bytes > 0 && bytes + next.tile.w * next.tile.h * 4 > this.uploadBudget) break;
+			const tileBytes = next.tile.w * next.tile.h * 4;
+			const nextRank = rankOf(next.tile);
+			if (!this.uploadPacer.canUpload(nextRank, tileBytes, bytes, moving)) break;
 			this.arrived.shift();
 			const { tile, pixels, baked } = next;
 			tile.arrived = false;
@@ -3772,10 +3826,11 @@ export class ViewerCore {
 				if (!tile.failed && !tile.loading) this.placeholders.add(tile);
 				break;
 			}
+			tile.baked = !!baked;
 			if (this.dirt.edited(tile.page)) this.dropReplaced(tile);
-			bytes += tile.w * tile.h * 4;
+			bytes += tileBytes;
 		}
-		this.uploadedLast = bytes;
+		this.uploadPacer.recordUpload(bytes);
 		if (bytes > this.uploadPeak) this.uploadPeak = bytes;
 	}
 
@@ -3901,7 +3956,8 @@ export class ViewerCore {
 
 		this.trackMotion(now);
 		const visible = this.plan(now);
-		this.uploadArrived(visible);
+		const activeMotion = moving || this.moving(now) || now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		this.uploadArrived(visible, activeMotion);
 		const { sharp, settled } = this.draw(visible, now);
 		if (this.marksAnimating(now)) moving = true;
 		this.evict(this.frameId);
@@ -3944,14 +4000,8 @@ export class ViewerCore {
 		if (ms > SUSPENDED_MS) return;
 		// Wheel and touch input after a gap is not continuous, but a late frame there is just as visible.
 		if (this.adaptive && this.lastMoveAt === this.lastFrame) this.motion.observe(ms);
-		if (continuous) {
-			this.frameTimes.push(ms);
-			const late = ms > this.vsync * 1.5;
-			// Late frames without uploads are the display's cadence (30Hz, throttled tab), so they still move the estimate.
-			if (!late || this.uploadedLast === 0) this.vsync += (ms - this.vsync) * 0.05;
-			if (!late) this.uploadBudget = Math.min(UPLOAD_MAX, this.uploadBudget + UPLOAD_MIN);
-			else if (this.uploadedLast > 0) this.uploadBudget = Math.max(UPLOAD_MIN, this.uploadBudget / 2);
-		}
+		if (continuous) this.frameTimes.push(ms);
+		this.uploadPacer.observeFrame(ms, continuous);
 		this.windowFrames++;
 		if (ms > this.worstFrame) this.worstFrame = ms;
 		if (ms > 33) this.over33++;
@@ -4049,8 +4099,10 @@ export class ViewerCore {
 			const edited = this.dirt.edited(p);
 			const stale = new Set<Tile>();
 			const base = this.baseScale(p);
+			const bakeTag = this.bakeTag();
 			for (const t of this.tilesByPage.get(p) ?? []) {
 				if (!t.tex && !t.failed) continue;
+				if (!this.tileMatchesBakeTag(t, bakeTag)) continue;
 				if (t.x / t.scale > vx1 || (t.x + t.w) / t.scale < vx0 || t.y / t.scale > vy1 || (t.y + t.h) / t.scale < vy0) continue;
 				if (t.failed) {
 					settledTiles.push(t);
@@ -4211,24 +4263,45 @@ export class ViewerCore {
 			// original (usually light) colours, so marks there use the light style.
 			// Scan paper is not in `images` (the worker classifies it), so a
 			// scanned page darkens like any other and its marks use the dark style.
-			// 2D tiles are baked with photos untoned, so only marks over a photo need this pass.
+			// 2D tiles are baked with photos untoned, so only photo boxes actually
+			// overlapped by a highlight or selection need this pass.
 			const hasMarks = !!pageHighlights || pageSel;
-			const baked = this.gl.kind === "canvas2d" && !hasMarks;
-			const images = dark && !baked ? this.images.get(p) : undefined;
+			const allBaked = this.gl.kind === "canvas2d" && ready.every((t) => t.baked === true);
+			const images = dark && !(allBaked && !hasMarks) ? this.images.get(p) : undefined;
 			if (images) {
-				gl.setTone(null);
+				const outlinePad = (2 * px) / S;
+				let markPad = 0;
+				if (pageHighlights) {
+					for (const h of pageHighlights) {
+						const stroke = h.style === "outline" ? outlinePad : 0;
+						if (this.pulses.get(h.id)?.kind === "ripple") {
+							markPad = Math.max(markPad, 16 + stroke);
+						} else if (stroke > 0) {
+							markPad = Math.max(markPad, stroke);
+						}
+					}
+				}
+				let clippedAny = false;
 				for (let i = 0; i < images.length; i += 4) {
 					const l = Math.max(0, images[i]!);
 					const t = Math.max(0, images[i + 1]!);
 					const rr = Math.min(r.w, images[i + 2]!);
 					const b = Math.min(r.h, images[i + 3]!);
 					if (rr <= l || b <= t || rr < vx0 || l > vx1 || b < vy0 || t > vy1) continue;
+					const markOverlaps = hasMarks && this.marksOverlapBox(pageHighlights, p, l, t, rr, b, markPad);
+					if (allBaked && !markOverlaps) continue;
+					if (!clippedAny) {
+						gl.setTone(null);
+						clippedAny = true;
+					}
 					gl.clip({ x: sx + l * S, y: sy + t * S, w: (rr - l) * S, h: (b - t) * S });
 					drawTiles(true, l, t, rr, b);
-					if (hasMarks) drawMarks(false);
+					if (markOverlaps) drawMarks(false);
 				}
-				gl.clip(null);
-				gl.setTone({ paper, ink });
+				if (clippedAny) {
+					gl.clip(null);
+					gl.setTone({ paper, ink });
+				}
 			}
 		}
 		const ends = this.handles ? this.handleEnds() : null;
@@ -4243,6 +4316,23 @@ export class ViewerCore {
 			});
 		}
 		return { sharp, settled };
+	}
+
+	private marksOverlapBox(pageHighlights: Highlight[] | undefined, page: number, l: number, t: number, r: number, b: number, pad: number): boolean {
+		if (pageHighlights) {
+			for (const h of pageHighlights) {
+				for (const q of h.rects) {
+					if (q.x - pad < r && q.x + q.w + pad > l && q.y - pad < b && q.y + q.h + pad > t) return true;
+				}
+			}
+		}
+		for (const sel of this.selRects) {
+			if (sel.page !== page) continue;
+			for (const q of sel.rects) {
+				if (q.x < r && q.x + q.w > l && q.y < b && q.y + q.h > t) return true;
+			}
+		}
+		return false;
 	}
 
 	/**
