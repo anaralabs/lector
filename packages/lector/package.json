@@ -52,7 +52,7 @@
 		"@use-gesture/react": "^10.3.1",
 		"@vitejs/plugin-react": "^4.3.4",
 		"clsx": "^2.1.1",
-		"pdfjs-dist": "^5.5.207",
+		"pdfjs-dist": "^6.5.438",
 		"playwright": "^1.55.1",
 		"react": "^19.1.1",
 		"size-limit": "^11.1.6",
