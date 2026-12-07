@@ -15,6 +15,8 @@ export type CoreInput =
 export type CoreReply =
 	| { t: "boot" }
 	| { t: "core-started"; glInitMs: number }
+	/** clean reset completed before the worker is reused by the next viewer */
+	| { t: "reset-done"; token: number }
 	/** the compositor could not start in the worker; its unused raster ports come back */
 	| { t: "core-failed"; reason: string; ports: MessagePort[] };
 

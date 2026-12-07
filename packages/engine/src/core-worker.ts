@@ -26,6 +26,8 @@ function postEvent(e: CoreEvent) {
 
 type Msg =
 	| { t: "init"; canvas: OffscreenCanvas; ports: MessagePort[]; options: Partial<CoreOptions>; debug?: boolean; software?: boolean }
+	/** reset the core for reuse by the next viewer without terminating this worker thread */
+	| { t: "reset"; token: number }
 	/** the viewer is destroyed: free GPU resources and ports, then exit */
 	| { t: "dispose" }
 	| CoreInput;
@@ -46,6 +48,13 @@ self.onmessage = (ev: MessageEvent<Msg | null>) => {
 	const m = ev.data;
 	// extensions that wrap Worker post their own messages (null, strings) to every worker
 	if (!m || typeof m !== "object") return;
+	if (m.t === "reset") {
+		core?.dispose();
+		core = null;
+		pending.length = 0;
+		reply({ t: "reset-done", token: m.token });
+		return;
+	}
 	if (m.t === "dispose") {
 		core?.dispose();
 		core = null;

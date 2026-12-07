@@ -28,7 +28,7 @@ import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
-import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount } from "./raster-pool";
+import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, HEAD_BYTES, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { buildSortedBounds, findStartxref, mergeXref, nextBoundAfter, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
@@ -1326,6 +1326,10 @@ function isPending(source: ViewerSource): source is PromiseLike<string | ArrayBu
 
 /** the other raster workers wait at most this long for the first one to open the document */
 const STAGGER_MAX_MS = 3000;
+/** after lane 0 opens, wait up to this long for first paint before spawning secondary workers */
+const SECONDARY_SPAWN_FALLBACK_MS = 150;
+/** monotonic token paired with `{ t: "reset", token }` / `{ t: "reset-done", token }` barriers on recycled workers */
+let nextResetToken = 1;
 
 /** presses closer than this (ms, css px) count as a double/triple click */
 const MULTI_CLICK_MS = 500;
@@ -1681,15 +1685,29 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const coreKey = standbyKey("core", workerType, workerUrls?.core, createWorker);
 		const spawn = (kind: WorkerKind, name: string, onmessage: (ev: MessageEvent) => void, onLoadFailed: (ev: ErrorEvent) => void, allowStandby = false) => {
 			let adopted: { worker: Worker; booted: boolean } | undefined;
+			let waitReset = 0;
 			if (allowStandby) {
 				const key = kind === "raster" ? rasterKey : coreKey;
 				const claimed = standbyPool.claim(key);
-				if (claimed) adopted = { worker: claimed.worker, booted: claimed.booted };
+				if (claimed) {
+					adopted = { worker: claimed.worker, booted: claimed.booted };
+					waitReset = claimed.pendingResetToken;
+				}
 			}
+			const gatedOnMessage = waitReset
+				? (ev: MessageEvent) => {
+						const d = ev.data as { t?: string; token?: number } | null;
+						if (waitReset) {
+							if (d?.t === "reset-done" && d.token === waitReset) waitReset = 0;
+							return;
+						}
+						onmessage(ev);
+					}
+				: onmessage;
 			return startWorker({
 				create: (attempt) => createEngineWorker(kind, name, workerType, workerUrls?.[kind], createWorker, attempt),
 				adopted,
-				onmessage,
+				onmessage: gatedOnMessage,
 				stopped: () => destroyed,
 				onLoadFailed,
 				onCrashed: (ev) => workerFailed(name, ev),
@@ -1934,10 +1952,50 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const rasterWorkers: (() => Worker)[] = [];
 		/** the worker currently serving each pool lane */
 		const laneWorkers: (() => Worker)[] = [];
+		type WorkerHealth = { opened: boolean; hasForm: boolean; bloated: boolean; trapped: boolean; lowMemory: boolean; busy: boolean };
+		const workerHealth = new WeakMap<Worker, WorkerHealth>();
+		const markWorker = (w: Worker | null, patch: Partial<WorkerHealth>) => {
+			if (!w) return;
+			const cur = workerHealth.get(w) ?? { opened: false, hasForm: false, bloated: false, trapped: false, lowMemory: false, busy: false };
+			workerHealth.set(w, { ...cur, ...patch });
+		};
+		const workerDetach = new WeakMap<Worker, () => void>();
 		const corePorts: MessagePort[] = [];
 		const lanePorts: MessagePort[] = [];
 		cleanups.push(() => {
-			for (const w of rasterWorkers) w().terminate();
+			let parked: Worker | null = null;
+			if (!pdfiumJsUrl && (!dead || dead.code === "destroyed") && livePdfiumWorkers - n < PAGE_PDFIUM_BUDGET) {
+				// Prefer an idle worker; for local Blob/memory sources a busy worker can still be
+				// cancelled cleanly via the reset barrier (unlike range XHR workers that may block on network).
+				let candidate: Worker | null = null;
+				for (const getW of rasterWorkers) {
+					const w = getW();
+					const st = workerHealth.get(w);
+					if (!st || !st.opened || st.hasForm || st.bloated || st.trapped || st.lowMemory) continue;
+					if (!st.busy) {
+						candidate = w;
+						break;
+					}
+					if (blob && !candidate) candidate = w;
+				}
+				if (candidate) {
+					const token = nextResetToken++;
+					workerDetach.get(candidate)?.();
+					candidate.onmessage = null;
+					if (standbyPool.park(rasterKey, candidate, { resetToken: token })) {
+						try {
+							candidate.postMessage({ t: "reset", token } satisfies ToRaster);
+							parked = candidate;
+						} catch {
+							standbyPool.claim(rasterKey);
+						}
+					}
+				}
+			}
+			for (const w of rasterWorkers) {
+				const worker = w();
+				if (worker !== parked) worker.terminate();
+			}
 			for (const port of [...corePorts, ...lanePorts]) port.close();
 		});
 		// Compile pdfium.wasm once per page and share the WebAssembly.Module across every raster worker (and subsequent opens).
@@ -1965,6 +2023,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				});
 			});
 		};
+		let spawnedHelper = false;
 		let spawnedRest = false;
 		let primaryLane = 0;
 		const retiredLanes = new Set<number>();
@@ -1977,10 +2036,43 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		};
 		cleanups.push(clearWatchdog);
 		// A block one worker downloaded goes to the others, so each byte crosses the network once.
-		const relay = (ev: MessageEvent<ToRaster | { t: "opened" } | { t: "whole"; blob: Blob }>) => {
+		const relay = (ev: MessageEvent<ToRaster | { t: "opened"; wasmBytes?: number; hasForm?: boolean } | { t: "busy"; on: boolean } | { t: "bloated" } | { t: "trapped" } | { t: "whole"; blob: Blob }>) => {
+			const sender = ev.target as Worker | null;
+			if (ev.data?.t === "busy") {
+				markWorker(sender, { busy: ev.data.on });
+				return;
+			}
+			if (ev.data?.t === "bloated") {
+				markWorker(sender, { bloated: true });
+				return;
+			}
+			if (ev.data?.t === "trapped") {
+				markWorker(sender, { trapped: true });
+				return;
+			}
 			if (ev.data?.t === "opened") {
+				markWorker(sender, { opened: true, ...(ev.data.hasForm && { hasForm: true }), ...((ev.data.wasmBytes ?? 0) > WASM_CACHE_LOW_BYTES && { bloated: true }) });
 				resolveFirstOpened();
-				spawnRemaining();
+				if (!spawnedRest && n > 1 && !destroyed) {
+					// Spawn 1 helper worker right at open so RasterPool's `eagerHelper` can paint a fast
+					// 512px visible tile in parallel if lane 0's whole-page eager render is slow; defer any
+					// remaining workers (lanes 2..n-1) until first paint so their boots don't contend on TTFP.
+					if (!spawnedHelper) {
+						spawnedHelper = true;
+						spawnRaster(1);
+						if (n <= 2) {
+							spawnedRest = true;
+							clearWatchdog();
+							maybeClearSharedSeeds();
+						}
+					}
+					if (!spawnedRest) {
+						clearWatchdog();
+						staggerWatchdog = setTimeout(() => {
+							if (!destroyed) spawnRemaining();
+						}, SECONDARY_SPAWN_FALLBACK_MS);
+					}
+				}
 			}
 			// range reads could not open the document; a worker opened it from the whole file instead
 			if (ev.data?.t === "whole") {
@@ -2014,7 +2106,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			corePorts.push(channel.port2);
 			lanePorts.push(channel.port1);
 		}
-		const wantEager = !tileCache && targetFraction === undefined && !coreOptions.initialOffset && !coreOptions.initialCamera;
+		const initialRect = container.getBoundingClientRect();
+		const hasCameraOrOffset = coreOptions.initialOffset != null || !!coreOptions.initialCamera;
+		const hasViewPosition = targetFraction !== undefined || hasCameraOrOffset;
 		const initialOpts: CoreOptions = { ...defaultOptions, ...coreOptions };
 		const initialBakeTag =
 			compositor !== "canvas2d"
@@ -2034,15 +2128,31 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		};
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
 		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false) => {
+			if (lowMemory) markWorker(worker, { lowMemory: true });
 			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => {
 				if (destroyed) return;
 				// A full file that arrived before this worker (e.g. after a retry or respawn) replaces range requests.
 				const first = !opened && (restart || i === primaryLane);
 				const sizes: SizeHint | undefined = !first ? undefined : blob ? { all: true } : sizeHint;
+				const wantEagerForLane = blob ? true : !tileCache && !hasViewPosition;
 				const eagerTile =
-					first && !restart && wantEager
+					first && !restart && wantEagerForLane
 						? {
 								page: targetPage,
+								...(hasViewPosition && {
+									view: {
+										vw: initialRect.width,
+										vh: initialRect.height,
+										pageGap: initialOpts.pageGap,
+										initialZoom: initialOpts.initialZoom,
+										minZoom: initialOpts.minZoom,
+										maxZoom: initialOpts.maxZoom,
+										initialPage: targetPage,
+										initialOffset: initialOpts.initialOffset,
+										initialCamera: initialOpts.initialCamera,
+										...(targetFraction !== undefined && { fraction: targetFraction }),
+									},
+								}),
 								bakeTag: initialBakeTag,
 								...(compositor === "canvas2d" && { bake: { gamma: initialOpts.gamma, tone: initialOpts.dark ? [...initialOpts.paper, ...initialOpts.ink] : null } }),
 							}
@@ -2085,10 +2195,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			maybeClearSharedSeeds();
 		};
 		const spawnRaster = (k: number) => {
-			const { current, booted } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true), k === 0);
+			const { current, booted, detach } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true), k === 0);
 			rasterWorkers.push(current);
 			void booted.then((worker) => {
 				if (destroyed) return;
+				workerDetach.set(worker, detach);
 				const i = lanesTaken++;
 				if (i === 0) workerBootMs = Math.max(0, epochNow() - buildAt);
 				laneWorkers[i] = current;
@@ -2099,11 +2210,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (spawnedRest || destroyed) return;
 			spawnedRest = true;
 			clearWatchdog();
-			for (let k = 1; k < n; k++) spawnRaster(k);
+			const start = spawnedHelper ? 2 : 1;
+			spawnedHelper = true;
+			for (let k = start; k < n; k++) spawnRaster(k);
 			maybeClearSharedSeeds();
 		};
-		// Start lane 0 immediately; stagger secondary workers until the first opens (or 300ms if lane 0 fails to boot,
-		// and at most STAGGER_MAX_MS if lane 0 booted and stalled) to avoid N-way WASM init contention on TTFP.
+		// Start lane 0 immediately; defer secondary workers until first paint (or SECONDARY_SPAWN_FALLBACK_MS after
+		// open, 300ms if lane 0 fails to boot, and at most STAGGER_MAX_MS if lane 0 stalled) so N-1 extra worker
+		// boots + WASM instantiations never compete with lane 0's first-tile raster.
 		if (n > 0) spawnRaster(0);
 		if (n > 1) {
 			staggerWatchdog = setTimeout(() => {
@@ -2113,12 +2227,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					if (!destroyed) spawnRemaining();
 				}, STAGGER_MAX_MS);
 			}, 300);
-			void firstOpened.then(() => spawnRemaining());
 		}
 		/** A fresh worker for lane `i`; returns the port the core's end of that lane switches to. */
 		const restartRaster = (i: number, lowMemory: boolean) => {
 			const channel = new MessageChannel();
-			const { current, booted } = spawn("raster", `lector-raster-${i}`, relay, (ev) => {
+			const { current, booted, detach } = spawn("raster", `lector-raster-${i}`, relay, (ev) => {
 				try {
 					channel.port1.postMessage({ t: "error", message: ev.message || "raster worker failed to start", code: "wasm", phase: "engine-load" });
 				} catch {}
@@ -2130,7 +2243,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else rasterWorkers.push(current);
 			laneWorkers[i] = current;
 			void booted.then((worker) => {
-				if (!destroyed) initLane(worker, i, channel.port1, true, lowMemory);
+				if (destroyed) return;
+				workerDetach.set(worker, detach);
+				initLane(worker, i, channel.port1, true, lowMemory);
 			});
 			return channel.port2;
 		};
@@ -2316,6 +2431,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				flights.get(e.id)?.(e.landed);
 				flights.delete(e.id);
 			} else if (e.type === "painted") {
+				// First paint landed: spawn remaining raster workers immediately so sharp tiles parallelize.
+				spawnRemaining();
 				// Range loading: wait for page 1 to sharpen (or 1.5s max) before starting the background full download so it does not compete with sharp tiles.
 				if (autoFetch && !blob && !autoFetchTimer) autoFetchTimer = setTimeout(() => triggerAutoFetch(), 1500);
 				else if (!autoFetch && !loadTimings) stream?.stop();
@@ -2454,9 +2571,12 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		if (offscreenNow) {
 			const offscreen = canvas.transferControlToOffscreen();
 			let worker: Worker | null = null;
+			let coreStarted = false;
+			let coreErrored = false;
 			/** messages the worker's core has not confirmed starting with, replayed into a main-thread core if it could not */
 			let unconfirmed: CoreInput[] | null = [];
 			const coreFailed = (ports: MessagePort[], reason: string) => {
+				coreErrored = true;
 				worker?.terminate();
 				const sent = unconfirmed ?? [];
 				unconfirmed = null;
@@ -2478,12 +2598,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					const data = ev.data;
 					if ("type" in data) handleEvent(data);
 					else if (data.t === "core-started") {
+						coreStarted = true;
 						unconfirmed = null;
 						glInitMs = data.glInitMs;
 					}
 					else if (data.t === "core-failed" && !destroyed) coreFailed(data.ports, data.reason);
 				},
 				(ev) => {
+					coreErrored = true;
 					// The compositor script never loaded: composite on the main thread instead, on a canvas that was not transferred.
 					postToCore = () => {};
 					if (startOnMainThread(corePorts) !== null) {
@@ -2496,8 +2618,21 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			);
 			cleanups.push(() => {
 				if (!offscreenNow) return;
-				// The worker disposes its core (GPU resources, ports, timers) and closes itself.
 				const w = spawned.current();
+				if (worker === w && coreStarted && !coreErrored && (!dead || dead.code === "destroyed")) {
+					const token = nextResetToken++;
+					spawned.detach();
+					w.onmessage = null;
+					if (standbyPool.park(coreKey, w, { resetToken: token })) {
+						try {
+							w.postMessage({ t: "reset", token });
+							return;
+						} catch {
+							standbyPool.claim(coreKey);
+						}
+					}
+				}
+				// The worker disposes its core (GPU resources, ports, timers) and closes itself.
 				w.postMessage({ t: "dispose" });
 				setTimeout(() => w.terminate(), 1000);
 			});

@@ -1011,11 +1011,12 @@ export class ViewerCore {
 			}
 			return;
 		}
-		if (eager && !this.cache && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page >= 0 && eager.page < this.pages.length && !this.estimated[eager.page]) {
+		if (eager && !this.dirt.edited(eager.page) && eager.baked === (this.gl.kind === "canvas2d") && eager.bakeTag === this.bakeTag() && eager.page >= 0 && eager.page < this.pages.length && !this.estimated[eager.page]) {
 			const key = this.tileKey(eager.page, eager.scale, 0, 0);
 			if (!this.tiles.has(key)) {
-				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: true, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
+				const tile: Tile = { key, page: eager.page, scale: eager.scale, x: 0, y: 0, w: eager.w, h: eager.h, tex: null, arrived: false, loading: !this.cache, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
 				this.tiles.set(key, tile);
+				if (this.cache) this.placeholders.add(tile);
 				let set = this.tilesByPage.get(eager.page);
 				if (!set) this.tilesByPage.set(eager.page, (set = new Set()));
 				set.add(tile);
@@ -1074,10 +1075,11 @@ export class ViewerCore {
 		this.firstTileAt ||= epochNow();
 		this.firstTileRasterMs ||= res.ms;
 		if (this.tileLog.length < 5000) this.tileLog.push({ page: res.page, base: true, ms: res.ms, waitMs: res.ms });
+		this.maybeCacheTile(res.page, res.scale, res.w, res.h, pixels, res.ms, !!res.baked, res.bakeTag ?? "");
 		tile.arrived = true;
 		if (res.bitmap && res.baked) this.gl.warm?.(res.bitmap);
 		this.arrived.push({ tile, pixels, baked: !!res.baked });
-		this.requestFrame();
+		this.paintNow();
 	}
 
 	private relayout() {
@@ -1232,10 +1234,10 @@ export class ViewerCore {
 			} else if (t && "page" in t) {
 				const top = t.topFraction !== undefined && Number.isFinite(t.topFraction) ? t.topFraction * r.h : Number.isFinite(t.top) ? t.top! : 0;
 				if (this.fitMode === "page" && !top) this.cam = this.fitPageCam(page, zoom);
-				else this.cam.y = r.y + top - this.opts.pageGap;
+				else this.cam.y = r.y + top - Math.min(this.opts.pageGap, this.vh / zoom / 4);
 			} else if (o.initialOffset != null) this.cam.y = o.initialOffset / zoom;
 			else if (this.fitMode === "page") this.cam = this.fitPageCam(page, zoom);
-			else this.cam.y = r.y + o.initialTop - this.opts.pageGap;
+			else this.cam.y = r.y + o.initialTop - Math.min(this.opts.pageGap, this.vh / zoom / 4);
 		}
 		this.clampCamera();
 		this.landPending();
@@ -3524,6 +3526,7 @@ export class ViewerCore {
 			this.loadCached(tile);
 			return;
 		}
+		if (this.eagerKey === key) return;
 		keep.add(key);
 		this.requestTile(tile, priority);
 	}
@@ -3551,8 +3554,41 @@ export class ViewerCore {
 			tile.arrived = true;
 			if (tag) this.gl.warm?.(bitmap);
 			this.arrived.push({ tile, pixels: bitmap, baked: tag !== "" });
-			this.requestFrame();
+			this.paintNow();
 		});
+	}
+
+	private maybeCacheTile(page: number, scale: number, w: number, h: number, pixels: Uint8Array | ImageBitmap, ms: number, baked: boolean, tag: string) {
+		// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
+		// Never after an edit: the cache holds the document as it was opened.
+		if (!this.cache || this.dirt.any || ms < CACHE_MIN_MS || scale !== this.baseScale(page)) return;
+		if (pixels instanceof Uint8Array) {
+			this.cache.put(page, scale, pixels, w, h, baked ? tag : "");
+			if (this.cache.queued) this.cacheWhenIdle();
+		} else if (typeof createImageBitmap === "function") {
+			// Give TileCache its own ImageBitmap handle so Canvas2DCompositor.free() can deterministically close its copy.
+			void createImageBitmap(pixels).then(
+				(copy) => {
+					if (!this.disposed && this.cache && !this.dirt.any) {
+						this.cache.put(page, scale, copy, w, h, baked ? tag : "", true);
+						if (this.cache.queued) this.cacheWhenIdle();
+					} else copy.close();
+				},
+				() => {},
+			);
+		}
+	}
+
+	/** Uploads and draws immediately on first-tile arrival instead of waiting an extra vsync rAF. */
+	private paintNow() {
+		if (!this.painted && this.canAim() && !this.gl.lost && !this.inFrame && (this.gl.kind === "webgl2" || typeof OffscreenCanvas !== "undefined" || typeof document !== "undefined")) {
+			const now = performance.now();
+			this.wantedAt = now;
+			this.dirty = true;
+			this.frame(now);
+		} else {
+			this.requestFrame();
+		}
 	}
 
 	private requestTile(tile: Tile, priority: number) {
@@ -3573,8 +3609,10 @@ export class ViewerCore {
 			if (res.t !== "tile") return;
 			const r = res as TileResult;
 			this.tileMs.push(r.ms);
-			this.firstTileAt ||= epochNow();
-			this.firstTileRasterMs ||= r.ms;
+			if (!this.firstTileAt && (!this.canAim() || this.pagesIn(this.viewRect()).includes(page))) {
+				this.firstTileAt = epochNow();
+				this.firstTileRasterMs ||= r.ms;
+			}
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
 			const live = this.tiles.get(key);
@@ -3585,30 +3623,12 @@ export class ViewerCore {
 				else if (live && !live.tex && !live.arrived && !live.failed) this.requestFrame();
 				return;
 			}
-			// Slow pages are worth keeping for the next open; cheap ones render faster than they decode.
-			// Never after an edit: the cache holds the document as it was opened.
-			if (this.cache && !this.dirt.any && r.ms >= CACHE_MIN_MS && scale === this.baseScale(page)) {
-				if (pixels instanceof Uint8Array) {
-					this.cache.put(page, scale, pixels, w, h, r.baked ? tag : "");
-					if (this.cache.queued) this.cacheWhenIdle();
-				} else if (typeof createImageBitmap === "function") {
-					// Give TileCache its own ImageBitmap handle so Canvas2DCompositor.free() can deterministically close its copy.
-					void createImageBitmap(pixels).then(
-						(copy) => {
-							if (!this.disposed && this.cache && !this.dirt.any) {
-								this.cache.put(page, scale, copy, w, h, r.baked ? tag : "", true);
-								if (this.cache.queued) this.cacheWhenIdle();
-							} else copy.close();
-						},
-						() => {},
-					);
-				}
-			}
+			this.maybeCacheTile(page, scale, w, h, pixels, r.ms, !!r.baked, tag);
 			target.arrived = true;
 			this.placeholders.delete(target);
 			if (r.bitmap && r.baked) this.gl.warm?.(r.bitmap);
 			this.arrived.push({ tile: target, pixels, baked: !!r.baked });
-			this.requestFrame();
+			this.paintNow();
 		}, Math.min(1, frac));
 	}
 
@@ -3622,10 +3642,11 @@ export class ViewerCore {
 	private pagesIn(v: { y0: number; y1: number }) {
 		const out: number[] = [];
 		if (this.layout.length === 0) return out;
+		const strict = v.y1 > v.y0;
 		for (let p = this.pageAtDocY(v.y0); p < this.layout.length; p++) {
 			const r = this.layout[p]!;
-			if (r.y > v.y1) break;
-			if (r.y + r.h >= v.y0) out.push(p);
+			if (strict ? r.y >= v.y1 : r.y > v.y1) break;
+			if (strict ? r.y + r.h > v.y0 : r.y + r.h >= v.y0) out.push(p);
 		}
 		return out;
 	}
@@ -3755,7 +3776,7 @@ export class ViewerCore {
 		this.pool.pump();
 		// Placeholder tiles that will never be rendered are forgotten.
 		for (const tile of [...this.placeholders]) {
-			if (!tile.tex && !tile.arrived && !tile.failed && !tile.loading && !keep.has(tile.key) && !this.pool.has(tile.key)) this.dropTile(tile);
+			if (!tile.tex && !tile.arrived && !tile.failed && !tile.loading && tile.key !== this.eagerKey && !keep.has(tile.key) && !this.pool.has(tile.key)) this.dropTile(tile);
 		}
 		return visible;
 	}
@@ -4175,9 +4196,8 @@ export class ViewerCore {
 					if (!this.painted) {
 						this.painted = true;
 						this.emit({ type: "painted", page: p, timing: { firstTileAt: this.firstTileAt || epochNow(), paintedAt: epochNow(), cacheHits: this.cacheHits, firstTileRasterMs: this.firstTileRasterMs } });
-						if ((this.unknown > 0 && (!this.pool.affinity || this.pendingFraction !== null)) || (this.pool.affinity && this.sharpWait === null)) {
-							this.requestFrame();
-						}
+						// Unlock look-ahead tiles, visible text extraction, and background page sizes on the next frame.
+						this.requestFrame();
 					}
 				}
 				if (reordered && firstFallback >= 0) gl.clipRects?.(null);

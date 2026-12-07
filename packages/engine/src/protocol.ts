@@ -4,6 +4,7 @@
 import type { PdfAnnotation } from "./annotations";
 import type { PageFigure } from "./figures";
 import type { FormOp, FormWidget } from "./forms";
+import type { InitialViewHint } from "./layout";
 import type { TrapKind } from "./wasm-trap";
 
 export interface PageSize {
@@ -52,7 +53,15 @@ export type DocSource =
  * (`all`), or only these pages (the rest are read later through `sizes` jobs).
  * `fraction`: also the pages around that fraction of the document.
  */
-export type SizeHint = { all: true } | { all: false; pages: number[]; fraction?: number; /** read all pages upfront when pageCount <= maxAll */ maxAll?: number };
+export type SizeHint =
+	| { all: true }
+	| {
+			all: false;
+			pages: number[];
+			fraction?: number;
+			/** read all pages upfront when pageCount <= maxAll */
+			maxAll?: number;
+	  };
 
 export type ToRaster =
 	/** pre-instantiate PDFium in an idle standby worker before any document arrives */
@@ -72,8 +81,10 @@ export type ToRaster =
 			lowMemory?: boolean;
 			/** per-worker URL range block cache ceiling (bytes), bounded by pool worker count */
 			cacheMaxBytes?: number;
-			eagerTile?: { page: number; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string };
+			eagerTile?: { page: number; view?: InitialViewHint; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string };
 	  }
+	/** sent to the worker itself: close the current document and reset per-doc state while keeping PDFium warm */
+	| { t: "reset"; token: number }
 	/** sent to the worker itself (not the port): the full file arrived, read from it from now on */
 	| { t: "source"; blob: Blob }
 	/** sent to the worker itself: the bytes of one range request another worker made */

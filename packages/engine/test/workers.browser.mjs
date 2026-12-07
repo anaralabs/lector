@@ -91,6 +91,74 @@ window.result = (async () => {
 		disposeWarmWorkers();
 		return { first, second, afterWarmup, afterFirst, afterReplenish, afterSecond, errors };
 	}
+	if (mode === "recycle") {
+		const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
+		const bytes = new Uint8Array(await (await fetch("/doc.pdf")).arrayBuffer());
+		const openOnce = async (initialCamera) => {
+			let loadTimings = null;
+			let spawnedAtLoad = -1;
+			let v = null;
+			const painted = new Promise((resolve) => {
+				createViewer(document.getElementById("v"), bytes, {
+					wasmUrl: "/assets/pdfium.wasm",
+					workerUrls,
+					workers: 1,
+					createWorker,
+					...(initialCamera ? { initialCamera } : {}),
+					onEvent: (e) => {
+						if (e.type === "error") errors.push(e.code + ": " + e.message);
+						if (e.type === "load") {
+							loadTimings = e.timings;
+							spawnedAtLoad = spawned.length;
+							resolve();
+						}
+					},
+				}).then((viewer) => {
+					v = viewer;
+				});
+			});
+			await painted;
+			const { info } = await v.loaded;
+			const text = await v.pageText(info.pageCount - 1);
+			v.destroy();
+			return { pages: info.pageCount, text, loadTimings, spawnedAtLoad };
+		};
+		const first = await openOnce(null);
+		// Immediate back-to-back switch (same tick after destroy, no warmupWorkers called) + resumed initialCamera!
+		const second = await openOnce({ x: -306, y: 12 + 2 * 804, zoom: 1.2 });
+		// Rapid open/destroy cancellation followed by a clean third open.
+		const rapid = await createViewer(document.getElementById("v"), bytes, { wasmUrl: "/assets/pdfium.wasm", workerUrls, workers: 1, createWorker });
+		rapid.destroy();
+		const third = await openOnce(null);
+		disposeWarmWorkers();
+		return { first, second, third, errors };
+	}
+	if (mode === "highzoom") {
+		const el = document.getElementById("v");
+		el.style.width = "600px";
+		el.style.height = "240px";
+		let paintedPage = null;
+		let loadFired = false;
+		const viewPages = [];
+		const v = await createViewer(el, "/doc.pdf", {
+			wasmUrl: "/assets/pdfium.wasm",
+			workerUrls: { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" },
+			workers: 2,
+			initialPage: 3,
+			initialZoom: 24,
+			onEvent: (e) => {
+				if (e.type === "error") errors.push(e.code + ": " + e.message);
+				if (e.type === "painted") paintedPage = e.page;
+				if (e.type === "load") loadFired = true;
+				if (e.type === "view") viewPages.push(e.page);
+			},
+		});
+		const { info } = await v.loaded;
+		const deadline = performance.now() + 5000;
+		while ((!loadFired || paintedPage === null) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+		v.destroy();
+		return { pages: info.pageCount, paintedPage, loadFired, viewPages, errors };
+	}
 	if (mode === "warm-fail") {
 		const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
 		warmupWorkers({ wasmUrl: "/assets/pdfium.wasm", workerUrls, createWorker });
@@ -341,12 +409,39 @@ const cases = [
 		},
 	},
 	{
+		name: "switching PDFs without warmupWorkers recycles clean raster and core workers with ~0ms boot and survives rapid destroy/reopen",
+		query: "mode=recycle",
+		check: (r) => {
+			assert.equal(r.first.pages, 4, JSON.stringify(r));
+			assert.equal(r.second.pages, 4, JSON.stringify(r));
+			assert.equal(r.third.pages, 4, JSON.stringify(r));
+			assert.match(r.second.text, /page 4/);
+			assert.match(r.third.text, /page 4/);
+			assert.deepEqual(r.errors, []);
+			// Second viewer reused both recycled workers with zero extra spawns!
+			assert.equal(r.second.spawnedAtLoad, r.first.spawnedAtLoad, JSON.stringify(r));
+			assert.ok(r.second.loadTimings.workerBootMs >= 0 && r.second.loadTimings.workerBootMs < 20, JSON.stringify(r.second.loadTimings));
+			assert.ok(r.second.loadTimings.wasmMs >= 0 && r.second.loadTimings.wasmMs < 15, JSON.stringify(r.second.loadTimings));
+		},
+	},
+	{
 		name: "failed standby workers are discarded silently and createViewer falls back to cold spawn",
 		query: "mode=warm-fail",
 		drop: { "assets/raster-worker.js": 1, "assets/core-worker.js": 1 },
 		check: (r) => {
 			assert.equal(r.pages, 4, JSON.stringify(r));
 			assert.match(r.text, /page 1/);
+			assert.deepEqual(r.errors, []);
+		},
+	},
+	{
+		name: "resumed initialPage at max zoom in a short viewport paints the requested page without stalling",
+		query: "mode=highzoom",
+		check: (r) => {
+			assert.equal(r.pages, 4, JSON.stringify(r));
+			assert.equal(r.paintedPage, 3, JSON.stringify(r));
+			assert.equal(r.loadFired, true, JSON.stringify(r));
+			assert.equal(r.viewPages.includes(0), false, JSON.stringify(r));
 			assert.deepEqual(r.errors, []);
 		},
 	},
