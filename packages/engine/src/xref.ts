@@ -345,8 +345,9 @@ export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at
 	const classic = parseXrefDetailed(bytes, base, at, shift);
 	if (classic.status !== "invalid") return classic;
 	const local = at - base;
-	// Reject mid-token offsets (e.g. X+1 landing on `5 0 obj` inside `15 0 obj` when a small prefix uses file-relative offsets).
-	if (local > 0 && !isPdfDelim(bytes[local - 1]!)) return { status: "invalid" };
+	// Reject mid-token starts only when probing a shifted offset (e.g. X+1 landing on `5 0 obj` inside `15 0 obj`);
+	// shift === 0 preserves the prior path even for malformed `endobj15 0 obj` boundaries.
+	if (shift > 0 && local > 0 && !isPdfDelim(bytes[local - 1]!)) return { status: "invalid" };
 	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 16384));
 	const headAtEof = local + headSlice.length >= bytes.length;
 	const headText = latin1(headSlice);

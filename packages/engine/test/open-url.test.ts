@@ -1360,4 +1360,42 @@ test("openUrl and loadRangeXref shift xref and page-path offsets when leading by
 			assert.equal(loaded.rangeXref.xref.offsets.get(3), oneObj3At);
 		},
 	);
+
+	// Unprefixed PDF (shift=0) whose XRef stream immediately follows `endobj` with no separator keeps parsing.
+	const tightParts: Uint8Array[] = [enc("%PDF-1.5\n")];
+	let tightCur = tightParts[0]!.length;
+	const tightAdd = (s: string) => {
+		const b = enc(s);
+		tightParts.push(b);
+		tightCur += b.length;
+	};
+	const tightObj1At = tightCur;
+	tightAdd("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj");
+	const tightXrefAt = tightCur;
+	const tightEntries = new Uint8Array([...oneRow(0, 0, 255), ...oneRow(1, tightObj1At, 0), ...oneRow(1, tightXrefAt, 0)]);
+	tightAdd(`2 0 obj\n<< /Type /XRef /Size 3 /W [1 3 1] /Root 1 0 R /Length ${tightEntries.length} >>\nstream\n`);
+	tightParts.push(tightEntries);
+	tightCur += tightEntries.length;
+	tightAdd(`\nendstream\nendobj\nstartxref\n${tightXrefAt}\n%%EOF\n`);
+	const tightBytes = new Uint8Array(tightCur);
+	let tightAt = 0;
+	for (const p of tightParts) {
+		tightBytes.set(p, tightAt);
+		tightAt += p.length;
+	}
+	await withMockFetch(
+		async () => new Response(null, { status: 500 }),
+		async () => {
+			const loaded = await loadRangeXref(
+				"https://example.test/tight-unprefixed-xrefstm.pdf",
+				tightBytes.length,
+				0,
+				[[0, tightBytes]],
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				new AbortController().signal,
+			);
+			assert.ok(loaded?.rangeXref, "unprefixed PDF with `endobj2 0 obj` must still parse under shift=0");
+			assert.equal(loaded.rangeXref.startxref, tightXrefAt);
+		},
+	);
 });
