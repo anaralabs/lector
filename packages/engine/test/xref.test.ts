@@ -1435,15 +1435,23 @@ test("pagePathObjects expands 3-level balanced preceding /Pages subtrees and bou
 	let tid = 10;
 	for (let s = 0; s < 130; s++) {
 		const sid = tid++;
-		const lid = tid++;
 		truncSibs.push(sid);
-		truncObjs.push([sid, `<< /Type /Pages /Parent 2 0 R /Count 1 ${padComment}/Kids [${lid} 0 R] >>`]);
-		truncObjs.push([lid, page(sid)]);
+		if (s === 0) {
+			// Give the first preceding subtree 2 pages so root /Count (132) !== root /Kids.length (131) and walkPagePath enters subtree traversal.
+			const l1 = tid++;
+			const l2 = tid++;
+			truncObjs.push([sid, `<< /Type /Pages /Parent 2 0 R /Count 2 ${padComment}/Kids [${l1} 0 R ${l2} 0 R] >>`]);
+			truncObjs.push([l1, page(sid)], [l2, page(sid)]);
+		} else {
+			const lid = tid++;
+			truncObjs.push([sid, `<< /Type /Pages /Parent 2 0 R /Count 1 ${padComment}/Kids [${lid} 0 R] >>`]);
+			truncObjs.push([lid, page(sid)]);
+		}
 	}
 	const targetPid = tid++;
 	truncSibs.push(targetPid);
 	truncObjs.push([targetPid, page(2)]);
-	truncObjs.push([2, `<< /Type /Pages /Count 131 /Kids [${truncSibs.map((x) => `${x} 0 R`).join(" ")}] >>`]);
+	truncObjs.push([2, `<< /Type /Pages /Count 132 /Kids [${truncSibs.map((x) => `${x} 0 R`).join(" ")}] >>`]);
 	const truncDoc = pdf(truncObjs, 1);
 	let fullReads = 0;
 	const truncReader = {
@@ -1453,8 +1461,8 @@ test("pagePathObjects expands 3-level balanced preceding /Pages subtrees and bou
 		},
 		readMany: async (objs: [number, number][]) => objs.map(([, o]) => truncDoc.bytes.subarray(o, o + 4096)),
 	};
-	const truncPath = await pagePathObjects(parseXref(truncDoc.bytes, 0, findStartxref(truncDoc.bytes)!)!, 130, truncReader);
+	const truncPath = await pagePathObjects(parseXref(truncDoc.bytes, 0, findStartxref(truncDoc.bytes)!)!, 131, truncReader);
 	assert.ok(truncPath && truncPath.includes(truncDoc.offsets.get(targetPid)!));
-	// 2 initial reads (Catalog + Root /Pages) + at most 128 capped frontier full reads = <= 130.
-	assert.ok(fullReads <= 130, `truncated 130-sibling frontier must cap full reads at 128 (got ${fullReads} total reads)`);
+	// 2 initial reads (Catalog + Root /Pages) + 128 capped frontier full reads = 130 (would be 132 uncapped).
+	assert.equal(fullReads, 130, `truncated 130-sibling frontier must cap full reads at 128 (+2 root reads = 130, got ${fullReads})`);
 });
