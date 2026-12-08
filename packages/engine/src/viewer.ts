@@ -43,7 +43,7 @@ import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./wor
 export interface ViewerOptions extends Partial<CoreOptions> {
 	/** URL of the package's `pdfium.wasm` (`@anaralabs/lector-engine/pdfium.wasm`) */
 	wasmUrl: string;
-	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off (see `./vite-wasm`) */
+	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off, and as a last-resort fallback if a `lowMemory` worker exhausts every WASM cap with OOM (see `./vite-wasm`) */
 	pdfiumJsUrl?: string;
 	/** number of PDFium raster workers (default: half the cores, 2-4; 2 on touch devices or with 4GB or less; without a GPU 1, or 2 from 8 cores) */
 	workers?: number;
@@ -1376,7 +1376,7 @@ const standbyPool = new StandbyWorkerPool();
 export interface WarmupWorkersOptions {
 	/** URL of `pdfium.wasm` (also precompiles it via `preloadPdfium` when WebAssembly is available) */
 	wasmUrl: string;
-	/** URL of `pdfium.asm.js`, used where WebAssembly is off */
+	/** URL of `pdfium.asm.js`, used where WebAssembly is off (and by `createViewer` as a `lowMemory` OOM fallback) */
 	pdfiumJsUrl?: string;
 	/** URLs of the bundled worker scripts, matching the options passed to `createViewer` */
 	workerUrls?: { raster: string; core: string };
@@ -1570,7 +1570,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
 	const wasmUrl = new URL(wasmUrlOption, location.href).href;
 	if (support.pdfium === "js" && !pdfiumJsUrlOption) throw new EngineError("lector-engine: WebAssembly is off in this browser and no pdfiumJsUrl was given", "wasm", "engine-load");
-	const pdfiumJsUrl = support.pdfium === "js" && pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
+	const resolvedPdfiumJsUrl = pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
+	const pdfiumJsUrl = support.pdfium === "js" ? resolvedPdfiumJsUrl : undefined;
+	const pdfiumFallbackJsUrl = support.pdfium === "wasm" ? resolvedPdfiumJsUrl : undefined;
 	// One Blob shared by every raster worker (posting a Blob does not copy it);
 	// workers read blocks from it on demand. Range loading starts from the URL.
 	// The workers start (and compile pdfium) while the file downloads.
@@ -2201,6 +2203,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					port,
 					wasmUrl,
 					...(pdfiumJsUrl && { pdfiumJsUrl }),
+					...(pdfiumFallbackJsUrl && { pdfiumFallbackJsUrl }),
 					password: latestPassword,
 					sizes,
 					cacheMaxBytes: urlCacheCap,

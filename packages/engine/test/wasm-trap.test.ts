@@ -110,7 +110,7 @@ test("instantiateCappedWasm fails immediately on non-OOM errors and rethrows whe
 		}),
 		(err) => err === "out of memory",
 	);
-	assert.deepEqual(tried, [8192, 4096, 2048]);
+	assert.deepEqual(tried, [8192, 4096, 2048, 1024]);
 });
 
 test("classifyOpenError preserves Firefox bare-string OOM as wasm-trap/oom", () => {
@@ -423,4 +423,57 @@ test("built raster-worker preserves trap: oom through attemptOpen and startOver 
 		assert.deepEqual(fatal, [], mode);
 		assert.deepEqual(restarts, [{ index: 0, lowMemory: true }], mode);
 	}
+});
+
+test("built raster-worker falls back to pdfiumFallbackJsUrl after exhausting every lowMemory WASM cap with OOM", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+	const pdfiumJsFileUrl = new URL("../dist/pdfium.asm.js", import.meta.url).href;
+	const ch = new MessageChannel();
+	const pool = new RasterPool([ch.port2]);
+	const seenCaps: number[] = [];
+	const errors: string[] = [];
+	let openedPages = 0;
+
+	const opened = new Promise<void>((resolve, reject) => {
+		pool.onError = (message, code, phase) => {
+			errors.push(`${code}/${phase}: ${message}`);
+			reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+		};
+		pool.onOpened = (pageCount) => {
+			openedPages = pageCount;
+			resolve();
+		};
+	});
+
+	const worker = spawnBuiltRasterWorker({
+		wasmBytes,
+		onInstantiate: async (src) => {
+			const buf = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
+			const [, max] = memoryLimits(buf);
+			seenCaps.push(max!);
+			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+		},
+	});
+	worker.send({
+		t: "init",
+		source: { kind: "blob", blob: worker.blob(pdfBytes) },
+		port: ch.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		pdfiumFallbackJsUrl: pdfiumJsFileUrl,
+		sizes: { all: true },
+		lowMemory: true,
+	});
+
+	try {
+		await opened;
+	} finally {
+		pool.dispose();
+		ch.port1.close();
+		worker.dispose();
+	}
+	assert.deepEqual(errors, []);
+	assert.deepEqual(seenCaps, [...LOW_MEMORY_CAPS], "must try every lowMemory WASM cap (down to 64 MiB) before asm.js fallback");
+	assert.equal(LOW_MEMORY_CAPS.at(-1), 1024);
+	assert.equal(openedPages, 1);
 });

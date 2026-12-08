@@ -17,8 +17,8 @@ export function isOutOfMemory(err: unknown): boolean {
 	return trapKind(err) === "oom" || /out of memory|could not allocate|allocation failed/i.test(String((err as Error)?.message ?? err));
 }
 
-/** Stepped wasm page ceilings (`1GB → 512MB → 256MB → 128MB`) tried on a single downloaded binary when `lowMemory` is active. */
-export const LOW_MEMORY_CAPS: readonly number[] = [16384, 8192, 4096, 2048];
+/** Stepped wasm page ceilings (`1GB → 512MB → 256MB → 128MB → 64MB`) tried on a single downloaded binary when `lowMemory` is active. */
+export const LOW_MEMORY_CAPS: readonly number[] = [16384, 8192, 4096, 2048, 1024];
 
 /**
  * Instantiates `bytes` with `capWasmMemory`, stepping down through `LOW_MEMORY_CAPS`

@@ -75,6 +75,8 @@ export type ToRaster =
 			port: MessagePort;
 			wasmUrl: string;
 			pdfiumJsUrl?: string;
+			/** optional plain-JS PDFium fallback used only if a `lowMemory` worker exhausts every WASM cap with OOM */
+			pdfiumFallbackJsUrl?: string;
 			module?: WebAssembly.Module;
 			password?: string;
 			sizes?: SizeHint;
