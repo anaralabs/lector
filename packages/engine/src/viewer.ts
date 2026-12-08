@@ -29,7 +29,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
-import { abandonWhole, abandonWholeSearch, HEAD_BYTES, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { buildSortedBounds, findStartxref, mergeXref, nextBoundAfter, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -913,15 +913,27 @@ export async function prefetchPageFromXref(
 async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Promise<RangeXref | null> {
 	const tail = store.bytes(tailStart, Number.MAX_SAFE_INTEGER);
 	if (!tail) return null;
-	const startxref = findStartxref(tail);
-	if (startxref === null || startxref >= tailStart + tail.length) return null;
-	const readXrefAt = async (at: number, isRoot: boolean): Promise<ParsedXref | null> => {
+	const rawStartxref = findStartxref(tail);
+	if (rawStartxref === null) return null;
+	// PDFs with leading garbage bytes before `%PDF-` store startxref, /Prev, /XRefStm, and xref offsets
+	// relative to `%PDF-`; shift them into raw file coordinates matching SeedBlocks / BlockCache.
+	let headEnd = 0;
+	const headLimit = Math.min(store.length, HEAD_BYTES);
+	while (headEnd < headLimit) {
+		const blk = store.blocks.get(headEnd);
+		if (!blk) break;
+		headEnd += blk.length;
+	}
+	const head = headEnd > 0 ? store.bytes(0, headEnd) : null;
+	const rawHoff = head ? headerOffset(head) : -1;
+	const hoff = rawHoff > 0 ? rawHoff : 0;
+	const readXrefAt = async (at: number, isRoot: boolean, shift: number): Promise<ParsedXref | null> => {
 		if (at < 0 || at >= store.length) return null;
 		const from = Math.floor(at / RANGE_GRANULE) * RANGE_GRANULE;
 		if (at >= tailStart) {
 			const table = store.bytes(from, Number.MAX_SAFE_INTEGER);
 			if (!table) return null;
-			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			const parsed = await parseXrefAsyncDetailed(table, from, at, shift);
 			return parsed.status === "ok" ? parsed.xref : null;
 		}
 		// Linearized first-page xrefs often live in the already-seeded head window: check contiguous cached bytes
@@ -935,7 +947,7 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 		}
 		const cached = cachedEnd > at ? store.bytes(from, cachedEnd) : null;
 		if (cached) {
-			const parsed = await parseXrefAsyncDetailed(cached, from, at);
+			const parsed = await parseXrefAsyncDetailed(cached, from, at, shift);
 			if (parsed.status === "ok") return parsed.xref;
 			if (parsed.status === "invalid") return null;
 		}
@@ -944,7 +956,7 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 			await store.ensure([[at, tailStart]]);
 			const table = store.bytes(from, Number.MAX_SAFE_INTEGER);
 			if (!table) return null;
-			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			const parsed = await parseXrefAsyncDetailed(table, from, at, shift);
 			return parsed.status === "ok" ? parsed.xref : null;
 		}
 		// Large /Prev tables or >64 KiB linearized head xrefs grow progressively only while `status === "truncated"`.
@@ -954,13 +966,22 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 			await store.ensure([[at, spanEnd]]);
 			const table = store.bytes(from, spanEnd);
 			if (!table) return null;
-			const parsed = await parseXrefAsyncDetailed(table, from, at);
+			const parsed = await parseXrefAsyncDetailed(table, from, at, shift);
 			if (parsed.status === "ok") return parsed.xref;
 			if (parsed.status === "invalid" || win >= MAX_XREF_BYTES || spanEnd >= store.length) return null;
 			win = Math.min(MAX_XREF_BYTES, win * 4);
 		}
 	};
-	let xref = await readXrefAt(startxref, true);
+	// Prefer header-relative offsets (+hoff, matching PDFium); if a prefixed PDF stores file-relative offsets
+	// instead, fall back to shift=0 and carry the selected coordinate convention through the entire xref chain.
+	let selectedShift = hoff;
+	let startxref = rawStartxref + hoff;
+	let xref = startxref < tailStart + tail.length ? await readXrefAt(startxref, true, hoff) : null;
+	if (!xref && hoff > 0 && rawStartxref < tailStart + tail.length) {
+		selectedShift = 0;
+		startxref = rawStartxref;
+		xref = await readXrefAt(startxref, true, 0);
+	}
 	if (!xref) return null;
 	// Follow hybrid /XRefStm (same-revision) and up to MAX_XREF_HOPS /Prev incremental xref hops if needed.
 	// Merge each revision's /XRefStm into that revision (hybrid=true) before merging into newer
@@ -984,7 +1005,7 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 		seen.add(rev.xrefStm);
 		boundaryOffsets.push(rev.xrefStm);
 		hops++;
-		const stm = await readXrefAt(rev.xrefStm, false);
+		const stm = await readXrefAt(rev.xrefStm, false, selectedShift);
 		if (!stm) {
 			completeXref = false;
 			return rev;
@@ -1002,7 +1023,7 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 		seen.add(prevAt);
 		boundaryOffsets.push(prevAt);
 		hops++;
-		let older = await readXrefAt(prevAt, false);
+		let older = await readXrefAt(prevAt, false, selectedShift);
 		if (!older) {
 			completeXref = false;
 			break;

@@ -55,8 +55,9 @@ export type ParseXrefResult =
  * `bytes` mid-table/trailer, so a larger Range window can complete it) from
  * `invalid` (syntax/format mismatch that retrying with more bytes cannot fix).
  */
-export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number): ParseXrefResult {
+export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number, offsetShift = 0): ParseXrefResult {
 	if (at < base || at >= base + bytes.length) return { status: "invalid" };
+	const shift = offsetShift > 0 && Number.isSafeInteger(offsetShift) ? offsetShift : 0;
 	const text = latin1(bytes.subarray(at - base));
 	let pos = skipWsAndComments(text, 0);
 	if (pos >= text.length) return { status: "truncated" };
@@ -89,7 +90,7 @@ export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number): 
 			pos = entry.lastIndex;
 			const num = first + i;
 			if (offsets.has(num) || free.has(num)) continue;
-			if (e[3] === "n") offsets.set(num, Number(e[1]));
+			if (e[3] === "n") offsets.set(num, Number(e[1]) + shift);
 			else free.add(num);
 		}
 	}
@@ -112,8 +113,10 @@ export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number): 
 	if (afterTrailer + 9 < text.length && !isPdfDelim(text.charCodeAt(afterTrailer + 9))) return { status: "invalid" };
 	const trailer = dictRes.dict;
 	const strippedTrailer = stripStrings(trailer);
-	const prev = numOf(strippedTrailer, "Prev");
-	const xrefStm = numOf(strippedTrailer, "XRefStm");
+	const rawPrev = numOf(strippedTrailer, "Prev");
+	const prev = rawPrev !== null ? rawPrev + shift : null;
+	const rawXrefStm = numOf(strippedTrailer, "XRefStm");
+	const xrefStm = rawXrefStm !== null ? rawXrefStm + shift : null;
 	return {
 		status: "ok",
 		xref: { offsets, ...(free.size > 0 && { free }), trailer, ...(prev !== null && { prev }), ...(xrefStm !== null && { xrefStm }) },
@@ -125,8 +128,8 @@ export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number): 
  * (which start at file offset `base`), plus its trailer. Null for an xref
  * stream or a table that is not all inside `bytes`.
  */
-export function parseXref(bytes: Uint8Array, base: number, at: number): ParsedXref | null {
-	const res = parseXrefDetailed(bytes, base, at);
+export function parseXref(bytes: Uint8Array, base: number, at: number, offsetShift = 0): ParsedXref | null {
+	const res = parseXrefDetailed(bytes, base, at, offsetShift);
 	return res.status === "ok" ? res.xref : null;
 }
 
@@ -336,9 +339,10 @@ function readBigEndian(bytes: Uint8Array, pos: number, width: number): number {
  * that returns `{ status: "truncated" }` only when reading past the end of
  * `bytes` prevented completing an otherwise supported xref.
  */
-export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at: number): Promise<ParseXrefResult> {
+export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at: number, offsetShift = 0): Promise<ParseXrefResult> {
 	if (at < base || at >= base + bytes.length) return { status: "invalid" };
-	const classic = parseXrefDetailed(bytes, base, at);
+	const shift = offsetShift > 0 && Number.isSafeInteger(offsetShift) ? offsetShift : 0;
+	const classic = parseXrefDetailed(bytes, base, at, shift);
 	if (classic.status !== "invalid") return classic;
 	const local = at - base;
 	const headSlice = bytes.subarray(local, Math.min(bytes.length, local + 16384));
@@ -432,12 +436,13 @@ export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at
 			pos += entryWidth;
 			const num = first + i;
 			if (offsets.has(num) || compressed.has(num) || free.has(num)) continue;
-			if (type === 1) offsets.set(num, f1);
+			if (type === 1) offsets.set(num, f1 + shift);
 			else if (type === 2) compressed.set(num, [f1, f2]);
 			else free.add(num); // type 0 (free) or unknown type (>2, treated as null object per PDF 1.7 §7.5.8.3)
 		}
 	}
-	const prev = numOf(clean, "Prev");
+	const rawPrev = numOf(clean, "Prev");
+	const prev = rawPrev !== null ? rawPrev + shift : null;
 	return { status: "ok", xref: { offsets, compressed, ...(free.size > 0 && { free }), trailer: dict, ...(prev !== null && { prev }) } };
 }
 
@@ -445,8 +450,8 @@ export async function parseXrefAsyncDetailed(bytes: Uint8Array, base: number, at
  * Parses either a classic xref table or a PDF 1.5+ `/Type /XRef` stream at `at`
  * within `bytes` (starting at file offset `base`).
  */
-export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number): Promise<ParsedXref | null> {
-	const res = await parseXrefAsyncDetailed(bytes, base, at);
+export async function parseXrefAsync(bytes: Uint8Array, base: number, at: number, offsetShift = 0): Promise<ParsedXref | null> {
+	const res = await parseXrefAsyncDetailed(bytes, base, at, offsetShift);
 	return res.status === "ok" ? res.xref : null;
 }
 

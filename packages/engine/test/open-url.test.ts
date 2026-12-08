@@ -29,7 +29,7 @@ export async function load(url, c, n) {
 `;
 register(`data:text/javascript,${encodeURIComponent(loader)}`);
 
-const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, markKnownGranules, openUrl, prefetchPageFromXref, SearchWholeAbandoned } = await import("../src/viewer.ts");
+const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, loadRangeXref, markKnownGranules, openUrl, prefetchPageFromXref, SearchWholeAbandoned } = await import("../src/viewer.ts");
 
 const BIG_SIZE = RACE_FILE_MAX + 1024 * 1024; // 33 MiB
 
@@ -1148,4 +1148,163 @@ test("openUrl avoids bogus spill-over RTTs for objects cached inside head, prefe
 	assert.equal(known.size, 768, "markKnownGranules must evict at custom knownMax");
 	assert.equal(known.has(0), false, "oldest granule evicted past 768 cap");
 	assert.equal(pages.size, 0, "eviction clears cached page-residency flags");
+});
+
+test("openUrl and loadRangeXref shift xref and page-path offsets when leading bytes precede %PDF-", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const buildPrefixedPdf = (prefixLen: number) => {
+		const parts: Uint8Array[] = [];
+		const relOffsets = new Map<number, number>();
+		let cur = 0;
+		const push = (b: Uint8Array) => {
+			parts.push(b);
+			cur += b.length;
+		};
+		const addObj = (num: number, body: Uint8Array | string) => {
+			relOffsets.set(num, cur);
+			push(enc(`${num} 0 obj\n`));
+			push(typeof body === "string" ? enc(body) : body);
+			push(enc("\nendobj\n"));
+		};
+		push(enc("%PDF-1.4\n"));
+		addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+		addObj(2, "<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>");
+		addObj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+		addObj(4, "<< /Length 4 >>\nstream\ntest\nendstream");
+		// Push Page 2 past the initial 64 KiB head seed so prefetchPageFromXref must read its shifted offset.
+		const filler = new Uint8Array(128 * 1024).fill(0x41);
+		addObj(5, new Uint8Array([...enc(`<< /Length ${filler.length} >>\nstream\n`), ...filler, ...enc("\nendstream")]));
+		addObj(6, "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>");
+		addObj(7, "<< /Length 4 >>\nstream\npg02\nendstream");
+		// Push the tail xref past Page 2 so Page 2 sits outside both the 64 KiB head seed and 64 KiB tail seed.
+		const fillerTail = new Uint8Array(96 * 1024).fill(0x42);
+		addObj(8, new Uint8Array([...enc(`<< /Length ${fillerTail.length} >>\nstream\n`), ...fillerTail, ...enc("\nendstream")]));
+		const relXrefAt = cur;
+		const maxObj = Math.max(...relOffsets.keys());
+		let xrefStr = `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+		for (let i = 1; i <= maxObj; i++) {
+			xrefStr += `${String(relOffsets.get(i) ?? 0).padStart(10, "0")} 00000 ${relOffsets.has(i) ? "n" : "f"} \n`;
+		}
+		xrefStr += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${relXrefAt}\n%%EOF\n`;
+		push(enc(xrefStr));
+		const prefix = new Uint8Array(prefixLen).fill(0x23);
+		const out = new Uint8Array(prefixLen + cur);
+		out.set(prefix, 0);
+		let at = prefixLen;
+		for (const p of parts) {
+			out.set(p, at);
+			at += p.length;
+		}
+		return { bytes: out, relOffsets, relXrefAt };
+	};
+
+	for (const prefixLen of [128, 2048]) {
+		const { bytes, relOffsets, relXrefAt } = buildPrefixedPdf(prefixLen);
+		const tailStart = Math.floor(Math.max(0, bytes.length - 65536) / 16384) * 16384;
+		await withMockFetch(
+			async (_url, init) => {
+				const [s, e] = parseRange(new Headers(init?.headers).get("Range"))!;
+				const end = Math.min(e, bytes.length - 1);
+				return new Response(bytes.subarray(s, end + 1), {
+					status: 206,
+					headers: { "Content-Range": `bytes ${s}-${end}/${bytes.length}`, "Content-Length": String(end - s + 1) },
+				});
+			},
+			async () => {
+				const loaded = await loadRangeXref(
+					`https://example.test/prefixed-${prefixLen}.pdf`,
+					bytes.length,
+					tailStart,
+					[
+						[0, bytes.subarray(0, 65536)],
+						[tailStart, bytes.subarray(tailStart)],
+					],
+					{ requests: 0, firstByteAt: 0, bytes: 0 },
+					new AbortController().signal,
+				);
+				assert.ok(loaded?.rangeXref, `loadRangeXref must parse PDF with ${prefixLen}-byte header prefix`);
+				const xr = loaded.rangeXref;
+				assert.equal(xr.startxref, relXrefAt + prefixLen);
+				assert.equal(xr.xref.offsets.get(6), relOffsets.get(6)! + prefixLen);
+				const jump = await prefetchPageFromXref(
+					xr,
+					`https://example.test/prefixed-${prefixLen}.pdf`,
+					1,
+					{ requests: 0, firstByteAt: 0, bytes: 0 },
+					new AbortController().signal,
+				);
+				assert.equal(jump.complete, true);
+				const p2Off = relOffsets.get(6)! + prefixLen;
+				assert.ok(
+					jump.runs.some(([s, b]) => s <= p2Off && s + b.length > p2Off),
+					`prefetchPageFromXref must return shifted Page 2 run for ${prefixLen}-byte prefix`,
+				);
+			},
+		);
+	}
+
+	// W5: Prefixed PDF whose xref table already stores file-relative (absolute) offsets must keep working like main.
+	const absPrefix = 128;
+	const absParts: Uint8Array[] = [new Uint8Array(absPrefix).fill(0x23)];
+	const absOffsets = new Map<number, number>();
+	let absCur = absPrefix;
+	const absPush = (b: Uint8Array) => {
+		absParts.push(b);
+		absCur += b.length;
+	};
+	const absAdd = (num: number, body: Uint8Array | string) => {
+		absOffsets.set(num, absCur);
+		absPush(enc(`${num} 0 obj\n`));
+		absPush(typeof body === "string" ? enc(body) : body);
+		absPush(enc("\nendobj\n"));
+	};
+	absPush(enc("%PDF-1.4\n"));
+	absAdd(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	absAdd(2, "<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>");
+	absAdd(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+	absAdd(4, "<< /Length 4 >>\nstream\ntest\nendstream");
+	const absMid = new Uint8Array(128 * 1024).fill(0x41);
+	absAdd(5, new Uint8Array([...enc(`<< /Length ${absMid.length} >>\nstream\n`), ...absMid, ...enc("\nendstream")]));
+	absAdd(6, "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>");
+	absAdd(7, "<< /Length 4 >>\nstream\npg02\nendstream");
+	const absEnd = new Uint8Array(96 * 1024).fill(0x42);
+	absAdd(8, new Uint8Array([...enc(`<< /Length ${absEnd.length} >>\nstream\n`), ...absEnd, ...enc("\nendstream")]));
+	const absXrefAt = absCur;
+	let absXrefStr = "xref\n0 9\n0000000000 65535 f \n";
+	for (let i = 1; i <= 8; i++) absXrefStr += `${String(absOffsets.get(i) ?? 0).padStart(10, "0")} 00000 ${absOffsets.has(i) ? "n" : "f"} \n`;
+	absXrefStr += `trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n${absXrefAt}\n%%EOF\n`;
+	absPush(enc(absXrefStr));
+	const absBytes = new Uint8Array(absCur);
+	let absAt = 0;
+	for (const p of absParts) {
+		absBytes.set(p, absAt);
+		absAt += p.length;
+	}
+	const absTailStart = Math.floor(Math.max(0, absBytes.length - 65536) / 16384) * 16384;
+	await withMockFetch(
+		async (_url, init) => {
+			const [s, e] = parseRange(new Headers(init?.headers).get("Range"))!;
+			const end = Math.min(e, absBytes.length - 1);
+			return new Response(absBytes.subarray(s, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${s}-${end}/${absBytes.length}`, "Content-Length": String(end - s + 1) },
+			});
+		},
+		async () => {
+			const loaded = await loadRangeXref(
+				"https://example.test/prefixed-abs.pdf",
+				absBytes.length,
+				absTailStart,
+				[
+					[0, absBytes.subarray(0, 65536)],
+					[absTailStart, absBytes.subarray(absTailStart)],
+				],
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				new AbortController().signal,
+			);
+			assert.ok(loaded?.rangeXref, "prefixed PDF with file-relative xrefs must fall back to shift=0 cleanly");
+			assert.equal(loaded.rangeXref.startxref, absXrefAt);
+			assert.equal(loaded.rangeXref.xref.offsets.get(6), absOffsets.get(6));
+		},
+	);
 });
