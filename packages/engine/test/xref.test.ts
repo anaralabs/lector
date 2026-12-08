@@ -48,7 +48,7 @@ test("flat tree: the kids up to the target and two after", async () => {
 	assert.equal(half!.length, 1 + 23);
 });
 
-test("nested tree: only the subtree holding the target is walked", async () => {
+test("nested tree: preceding /Pages subtrees are expanded to match PDFium TraversePDFPages while trailing pages stay unwalked", async () => {
 	// root 2 -> [10 (pages 0-9), 11 (pages 10-19)]
 	const objects: [number, string][] = [[1, "<< /Type /Catalog /Pages 2 0 R >>"], [2, "<< /Type /Pages /Count 20 /Kids [10 0 R 11 0 R] >>"]];
 	const kids = (from: number) => Array.from({ length: 10 }, (_, i) => `${from + i} 0 R`).join(" ");
@@ -59,9 +59,11 @@ test("nested tree: only the subtree holding the target is walked", async () => {
 	const xref = parseXref(bytes, 0, findStartxref(bytes)!)!;
 	const path = await pagePathObjects(xref, 14, reader(bytes));
 	assert.ok(path);
+	assert.ok(path.includes(offsets.get(10)!));
 	assert.ok(path.includes(offsets.get(11)!));
-	for (let i = 30; i <= 36; i++) assert.ok(path.includes(offsets.get(i)!), `page object ${i}`);
-	for (let i = 20; i < 30; i++) assert.ok(!path.includes(offsets.get(i)!), `skipped subtree object ${i}`);
+	for (let i = 20; i < 30; i++) assert.ok(path.includes(offsets.get(i)!), `preceding subtree page object ${i}`);
+	for (let i = 30; i <= 36; i++) assert.ok(path.includes(offsets.get(i)!), `target subtree page object ${i}`);
+	for (let i = 37; i < 40; i++) assert.ok(!path.includes(offsets.get(i)!), `trailing page object ${i} stays unwalked`);
 });
 
 test("xref streams and tables outside the bytes give up in sync parseXref", () => {
@@ -1328,4 +1330,139 @@ test("parseXref and parseXrefAsync shift offsets, /Prev, and /XRefStm by headerO
 	assert.deepEqual(stmXref.compressed?.get(3), [10, 2]);
 	const pathStm = await pagePathObjects(stmXref, 0, reader(shiftedStream));
 	assert.deepEqual(pathStm, [obj10At + 2048]);
+});
+
+test("pagePathObjects expands 3-level balanced preceding /Pages subtrees and bounds cyclic or huge trees", async () => {
+	// 3-level balanced tree: root 2 -> 3 mid nodes (10,11,12), each -> 2 leaf-group nodes (20..25), each -> 10 pages (100..159).
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 60 /Kids [10 0 R 11 0 R 12 0 R] >>"],
+		[10, "<< /Type /Pages /Parent 2 0 R /Count 20 /Kids [20 0 R 21 0 R] >>"],
+		[11, "<< /Type /Pages /Parent 2 0 R /Count 20 /Kids [22 0 R 23 0 R] >>"],
+		[12, "<< /Type /Pages /Parent 2 0 R /Count 20 /Kids [24 0 R 25 0 R] >>"],
+	];
+	for (let g = 0; g < 6; g++) {
+		const parent = 10 + Math.floor(g / 2);
+		const firstPageObj = 100 + g * 10;
+		const kidsStr = Array.from({ length: 10 }, (_, i) => `${firstPageObj + i} 0 R`).join(" ");
+		objects.push([20 + g, `<< /Type /Pages /Parent ${parent} 0 R /Count 10 /Kids [${kidsStr}] >>`]);
+		for (let i = 0; i < 10; i++) objects.push([firstPageObj + i, page(20 + g)]);
+	}
+	const { bytes, offsets } = pdf(objects, 1);
+	const xref = parseXref(bytes, 0, findStartxref(bytes)!)!;
+
+	// Jump to page 45 (in mid 12 -> group 24 -> page obj 145): must include all 40 preceding leaf pages (100..139) + 140..147.
+	const r = reader(bytes);
+	const path45 = await pagePathObjects(xref, 45, r);
+	assert.ok(path45);
+	for (const nodeId of [2, 10, 11, 12, 20, 21, 22, 23, 24]) {
+		assert.ok(path45.includes(offsets.get(nodeId)!), `expected /Pages node ${nodeId}`);
+	}
+	for (let id = 100; id <= 147; id++) {
+		assert.ok(path45.includes(offsets.get(id)!), `expected preceding/target leaf /Page ${id}`);
+	}
+	for (let id = 148; id <= 159; id++) {
+		assert.ok(!path45.includes(offsets.get(id)!), `trailing leaf /Page ${id} should stay excluded`);
+	}
+
+	// Target 0 must NOT expand sibling subtrees (keeps Page-0 open minimal).
+	const path0 = await pagePathObjects(xref, 0, reader(bytes));
+	assert.ok(path0);
+	assert.ok(!path0.includes(offsets.get(11)!), "page 0 must not expand sibling mid node 11");
+	assert.ok(!path0.includes(offsets.get(120)!), "page 0 must not expand sibling leaf pages");
+
+	// Cyclic preceding subtree terminates cleanly without looping.
+	const cycObjects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 20 /Kids [10 0 R 11 0 R] >>"],
+		[10, "<< /Type /Pages /Parent 2 0 R /Count 10 /Kids [10 0 R 12 0 R] >>"],
+		[12, "<< /Type /Pages /Parent 10 0 R /Count 10 /Kids [10 0 R] >>"],
+		[11, "<< /Type /Pages /Parent 2 0 R /Count 10 /Kids [30 0 R 31 0 R 32 0 R 33 0 R 34 0 R 35 0 R 36 0 R 37 0 R 38 0 R 39 0 R] >>"],
+	];
+	for (let i = 0; i < 10; i++) cycObjects.push([30 + i, page(11)]);
+	const cyc = pdf(cycObjects, 1);
+	const t0 = performance.now();
+	const cycPath = await pagePathObjects(parseXref(cyc.bytes, 0, findStartxref(cyc.bytes)!)!, 12, reader(cyc.bytes));
+	assert.ok(cycPath && cycPath.includes(cyc.offsets.get(32)!), "cyclic preceding subtree must still resolve target page");
+	assert.ok(performance.now() - t0 < 250, "cyclic preceding subtree must terminate quickly");
+
+	// Large preceding tree (800 preceding pages) stays bounded by MAX_PRECEDING_PAGE_OFFSETS (512).
+	const bigObjects: [number, string][] = [[1, "<< /Type /Catalog /Pages 2 0 R >>"]];
+	const groupIds: number[] = [];
+	let nextId = 10;
+	for (let g = 0; g < 81; g++) {
+		const gId = nextId++;
+		groupIds.push(gId);
+		const pIds: number[] = [];
+		for (let i = 0; i < 10; i++) {
+			const pid = nextId++;
+			pIds.push(pid);
+			bigObjects.push([pid, page(gId)]);
+		}
+		bigObjects.push([gId, `<< /Type /Pages /Parent 2 0 R /Count 10 /Kids [${pIds.map((x) => `${x} 0 R`).join(" ")}] >>`]);
+	}
+	bigObjects.push([2, `<< /Type /Pages /Count 810 /Kids [${groupIds.map((x) => `${x} 0 R`).join(" ")}] >>`]);
+	const bigDoc = pdf(bigObjects, 1);
+	const t1 = performance.now();
+	const bigPath = await pagePathObjects(parseXref(bigDoc.bytes, 0, findStartxref(bigDoc.bytes)!)!, 802, reader(bigDoc.bytes));
+	const bigMs = performance.now() - t1;
+	assert.ok(bigPath);
+	assert.ok(bigPath.length <= 81 + 10 + 512 + 5, `preceding expansion must stay bounded, got ${bigPath.length}`);
+	assert.ok(bigMs < 250, `800-page preceding expansion took ${bigMs.toFixed(1)}ms`);
+
+	// W7: Unary one-page preceding /Pages wrapper (/Count 1 /Kids [innerPages] -> /Count 1 /Kids [leafPage]) must expand to leafPage.
+	const unaryDoc = pdf(
+		[
+			[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+			[2, "<< /Type /Pages /Count 3 /Kids [10 0 R 20 0 R] >>"],
+			[10, "<< /Type /Pages /Parent 2 0 R /Count 1 /Kids [11 0 R] >>"],
+			[11, "<< /Type /Pages /Parent 10 0 R /Count 1 /Kids [12 0 R] >>"],
+			[12, page(11)],
+			[20, "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [21 0 R 22 0 R] >>"],
+			[21, page(20)],
+			[22, page(20)],
+		],
+		1,
+	);
+	const unaryPath = await pagePathObjects(parseXref(unaryDoc.bytes, 0, findStartxref(unaryDoc.bytes)!)!, 1, reader(unaryDoc.bytes));
+	assert.ok(unaryPath && unaryPath.includes(unaryDoc.offsets.get(11)!), "unary wrapper intermediate /Pages must be included");
+	assert.ok(unaryPath && unaryPath.includes(unaryDoc.offsets.get(12)!), "unary wrapper leaf /Page must be included");
+
+	// W6: Frontier with 130 truncated preceding sibling /Pages nodes must cap full reads at MAX_PRECEDING_SUBTREE_NODES (128).
+	const truncObjs: [number, string][] = [[1, "<< /Type /Catalog /Pages 2 0 R >>"]];
+	const truncSibs: number[] = [];
+	const padComment = `% ${"z".repeat(4200)}\n`;
+	let tid = 10;
+	for (let s = 0; s < 130; s++) {
+		const sid = tid++;
+		truncSibs.push(sid);
+		if (s === 0) {
+			// Give the first preceding subtree 2 pages so root /Count (132) !== root /Kids.length (131) and walkPagePath enters subtree traversal.
+			const l1 = tid++;
+			const l2 = tid++;
+			truncObjs.push([sid, `<< /Type /Pages /Parent 2 0 R /Count 2 ${padComment}/Kids [${l1} 0 R ${l2} 0 R] >>`]);
+			truncObjs.push([l1, page(sid)], [l2, page(sid)]);
+		} else {
+			const lid = tid++;
+			truncObjs.push([sid, `<< /Type /Pages /Parent 2 0 R /Count 1 ${padComment}/Kids [${lid} 0 R] >>`]);
+			truncObjs.push([lid, page(sid)]);
+		}
+	}
+	const targetPid = tid++;
+	truncSibs.push(targetPid);
+	truncObjs.push([targetPid, page(2)]);
+	truncObjs.push([2, `<< /Type /Pages /Count 132 /Kids [${truncSibs.map((x) => `${x} 0 R`).join(" ")}] >>`]);
+	const truncDoc = pdf(truncObjs, 1);
+	let fullReads = 0;
+	const truncReader = {
+		read: async (_num: number, offset: number) => {
+			fullReads++;
+			return truncDoc.bytes.subarray(offset, offset + 65536);
+		},
+		readMany: async (objs: [number, number][]) => objs.map(([, o]) => truncDoc.bytes.subarray(o, o + 4096)),
+	};
+	const truncPath = await pagePathObjects(parseXref(truncDoc.bytes, 0, findStartxref(truncDoc.bytes)!)!, 131, truncReader);
+	assert.ok(truncPath && truncPath.includes(truncDoc.offsets.get(targetPid)!));
+	// 2 initial reads (Catalog + Root /Pages) + 128 capped frontier full reads = 130 (would be 132 uncapped).
+	assert.equal(fullReads, 130, `truncated 130-sibling frontier must cap full reads at 128 (+2 root reads = 130, got ${fullReads})`);
 });

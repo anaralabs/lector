@@ -610,6 +610,8 @@ const MAX_AUX_REFS = 32;
 const MAX_AUX_SINGLE_BYTES = 512 * 1024;
 const MAX_META_SINGLE_BYTES = 128 * 1024;
 const MAX_ANNOT_SINGLE_BYTES = 64 * 1024;
+const MAX_PRECEDING_SUBTREE_NODES = 128;
+const MAX_PRECEDING_PAGE_OFFSETS = 512;
 
 /** Deduplicated sorted byte offsets across all xref objects and boundaries, ending with `fileLength`. */
 export function buildSortedBounds(
@@ -920,6 +922,7 @@ interface PageWalkResult {
 	inheritedResources: DictKeyValue | null;
 	readObjText: (num: number) => Promise<string | null>;
 	readManyTexts: (nums: number[]) => Promise<(string | null)[]>;
+	finishPreceding: () => Promise<void>;
 }
 
 async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<PageWalkResult | null> {
@@ -1005,6 +1008,97 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 	let nodeText: string | null = null;
 	let inheritedResources: DictKeyValue | null = null;
 	const visitedNodes = new Set<number>();
+	const precedingSubtrees: { num: number; text: string }[] = [];
+
+	// PDFium's CPDF_Document::TraversePDFPages does not trust /Count on /Pages nodes and descends into
+	// every preceding /Pages subtree to count leaf /Page objects. Expand those preceding subtrees in
+	// parallel (bounded) so their leaf /Page dicts are prefetched instead of causing serial worker misses.
+	const expandPrecedingSubtrees = async () => {
+		if (!precedingSubtrees.length) return;
+		let frontier: { num: number; text: string | null }[] = precedingSubtrees;
+		const seenSub = new Set<number>(visitedNodes);
+		let expandedNodes = 0;
+		let addedOffsets = 0;
+		let inspectedKids = 0;
+		for (let lvl = 0; lvl < 8 && frontier.length > 0 && expandedNodes < MAX_PRECEDING_SUBTREE_NODES && addedOffsets < MAX_PRECEDING_PAGE_OFFSETS; lvl++) {
+			// Deduplicate and enforce the remaining node cap BEFORE dispatching any full reads.
+			const batch: { num: number; text: string | null }[] = [];
+			for (const item of frontier) {
+				if (expandedNodes >= MAX_PRECEDING_SUBTREE_NODES) break;
+				if (seenSub.has(item.num)) continue;
+				seenSub.add(item.num);
+				expandedNodes++;
+				batch.push(item);
+			}
+			if (batch.length === 0) break;
+			const needFull: number[] = [];
+			for (const item of batch) {
+				if (!item.text || !extractDict(item.text)) needFull.push(item.num);
+			}
+			const fullMap = new Map<number, string | null>();
+			if (needFull.length > 0) {
+				const fullTexts = await Promise.all(needFull.map((id) => readObjText(id)));
+				for (let i = 0; i < needFull.length; i++) fullMap.set(needFull[i]!, fullTexts[i] ?? null);
+			}
+			const nextChildNums: number[] = [];
+			const seenChild = new Set<number>();
+			const indirectKidsRefs: number[] = [];
+			const processKids = (kList: number[]) => {
+				for (const k of kList) {
+					if (addedOffsets >= MAX_PRECEDING_PAGE_OFFSETS) break;
+					const off = offsetOf(k);
+					if (off !== undefined) {
+						if (!wantedSet.has(off)) addedOffsets++;
+						pushOffset(off);
+					}
+					if (!seenSub.has(k) && !seenChild.has(k) && inspectedKids + nextChildNums.length < MAX_PRECEDING_PAGE_OFFSETS) {
+						seenChild.add(k);
+						nextChildNums.push(k);
+					}
+				}
+			};
+			for (const item of batch) {
+				if (addedOffsets >= MAX_PRECEDING_PAGE_OFFSETS) break;
+				const txt = fullMap.has(item.num) ? fullMap.get(item.num)! : item.text;
+				if (!txt) continue;
+				let kList = kidsOf(txt);
+				if (!kList) {
+					const kidsSpec = extractTopLevelKey(txt, "Kids");
+					if (kidsSpec?.arrayRefs) kList = kidsSpec.arrayRefs;
+					else if (kidsSpec?.ref !== undefined) {
+						const kidsOff = offsetOf(kidsSpec.ref);
+						if (kidsOff !== undefined) pushOffset(kidsOff);
+						indirectKidsRefs.push(kidsSpec.ref);
+						continue;
+					}
+				}
+				if (kList && kList.length > 0) processKids(kList);
+			}
+			if (indirectKidsRefs.length > 0) {
+				const indTexts = await Promise.all(indirectKidsRefs.map((ref) => readObjText(ref)));
+				for (let i = 0; i < indirectKidsRefs.length; i++) {
+					const kidsText = indTexts[i];
+					if (!kidsText) continue;
+					const cleanKids = stripStrings(kidsText);
+					const arrStart = cleanKids.indexOf("[");
+					const arrEnd = arrStart >= 0 ? cleanKids.lastIndexOf("]") : -1;
+					if (arrStart >= 0 && arrEnd > arrStart) {
+						const kList = [...cleanKids.slice(arrStart + 1, arrEnd).matchAll(/(\d+)\s+\d+\s+R\b/g)].map((k) => Number(k[1]));
+						if (kList.length > 0) processKids(kList);
+					}
+				}
+			}
+			if (nextChildNums.length === 0 || expandedNodes >= MAX_PRECEDING_SUBTREE_NODES || addedOffsets >= MAX_PRECEDING_PAGE_OFFSETS) break;
+			inspectedKids += nextChildNums.length;
+			const childTexts = await readManyTexts(nextChildNums);
+			const nextFrontier: { num: number; text: string | null }[] = [];
+			for (let i = 0; i < nextChildNums.length; i++) {
+				const ct = childTexts[i];
+				if (ct && /\/Type\s*\/Pages\b/.test(ct)) nextFrontier.push({ num: nextChildNums[i]!, text: ct });
+			}
+			frontier = nextFrontier;
+		}
+	};
 	for (let depth = 0; depth < 8 && nodeNum !== null; depth++) {
 		if (visitedNodes.has(nodeNum)) return null;
 		visitedNodes.add(nodeNum);
@@ -1048,7 +1142,7 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				pushOffset(kidAt[i]!);
 			}
 			const targetIdx = Math.max(0, Math.min(kids.length - 1, skip));
-			return { offsets: wanted, catalogText: catalog, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText, readManyTexts };
+			return { offsets: wanted, catalogText: catalog, targetPageNum: kids[targetIdx] ?? null, targetPageText: null, inheritedResources, readObjText, readManyTexts, finishPreceding: expandPrecedingSubtrees };
 		}
 		// Subtrees: when descending to the first page (skip === 0), only inspect kids from the left
 		// until a non-empty subtree/page is found instead of fanning out requests for every sibling subtree.
@@ -1071,7 +1165,9 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 							if (kidAt[i + k] !== undefined) pushOffset(kidAt[i + k]!);
 						}
 					}
-					if (next === null) return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText, readManyTexts };
+					if (next === null) {
+						return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: t, inheritedResources, readObjText, readManyTexts, finishPreceding: expandPrecedingSubtrees };
+					}
 					nodeText = t;
 					break;
 				}
@@ -1089,12 +1185,13 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 				if (skip < n) {
 					next = n > 1 || isPages ? kids[i]! : null;
 					if (next === null) {
-						return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText, readManyTexts };
+						return { offsets: wanted, catalogText: catalog, targetPageNum: kids[i]!, targetPageText: extractDict(t) ? t : null, inheritedResources, readObjText, readManyTexts, finishPreceding: expandPrecedingSubtrees };
 					}
 					// Do NOT cache `t` into `nodeText` here: `readMany` may return only a 4 KiB prefix
 					// that truncates a large `/Kids [...]` array; the next depth re-reads with `NODE_BYTES`.
 					break;
 				}
+				if (isPages && n > 0) precedingSubtrees.push({ num: kids[i]!, text: t });
 				skip -= n;
 			}
 		}
@@ -1112,7 +1209,9 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
  */
 export async function pagePathObjects(xref: ParsedXref, target: number | ((pageCount: number) => number), reader: PageTreeReader): Promise<number[] | null> {
 	const res = await walkPagePath(xref, target, reader);
-	return res ? res.offsets : null;
+	if (!res) return null;
+	await res.finishPreceding();
+	return res.offsets;
 }
 
 /**
@@ -1131,7 +1230,10 @@ export async function pagePathResources(
 ): Promise<PagePathResources | null> {
 	const walked = await walkPagePath(xref, target, reader);
 	if (!walked) return null;
+	// Expand preceding /Pages subtrees concurrently with target-page resource discovery (zero extra RTTs).
+	const precedingDone = walked.finishPreceding().catch(() => {});
 	if (!walked.targetPageNum || opts.completeXref === false || opts.fileLength <= 0) {
+		await precedingDone;
 		return { offsets: walked.offsets, spans: [] };
 	}
 	const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESOURCE_BYTES;
@@ -1148,7 +1250,10 @@ export async function pagePathResources(
 	};
 
 	const pageText = walked.targetPageText ?? (await walked.readObjText(walked.targetPageNum));
-	if (!pageText) return { offsets: walked.offsets, spans: [] };
+	if (!pageText) {
+		await precedingDone;
+		return { offsets: walked.offsets, spans: [] };
+	}
 
 	const contentSpans: [number, number][] = [];
 	const contents = extractTopLevelKey(pageText, "Contents");
@@ -1483,5 +1588,6 @@ export async function pagePathResources(
 			spans.push([s, e]);
 		}
 	}
+	await precedingDone;
 	return { offsets: walked.offsets, spans };
 }

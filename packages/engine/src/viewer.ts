@@ -887,9 +887,12 @@ export async function prefetchPageFromXref(
 	const toFetch = [...missingDicts, ...missingRes];
 	if (toFetch.length) {
 		await store.ensure(toFetch);
-		for (const [s, e] of missingDicts) touchSpan(s, e, true);
+		for (const [s, e] of missingDicts) touchSpan(s, e, false);
 		for (const [s, e] of missingRes) touchSpan(s, e, false);
 	}
+	// Re-record page-path granules in reverse order so the root /Pages and path ancestors stay MRU
+	// in the 128-granule dictCache instead of being evicted by preceding-subtree leaf pages.
+	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, rangeXref.objStmOffsets);
 	if (signal.aborted) return { runs: [], complete: false };
 	let complete = true;
 	for (const [s, e] of toFetch) {
