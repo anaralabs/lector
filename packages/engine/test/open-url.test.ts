@@ -1243,7 +1243,7 @@ test("openUrl and loadRangeXref shift xref and page-path offsets when leading by
 		);
 	}
 
-	// W5: Prefixed PDF whose xref table already stores file-relative (absolute) offsets must keep working like main.
+	// Prefixed PDF whose xref table already stores file-relative (absolute) offsets must keep working like main.
 	const absPrefix = 128;
 	const absParts: Uint8Array[] = [new Uint8Array(absPrefix).fill(0x23)];
 	const absOffsets = new Map<number, number>();
@@ -1305,6 +1305,59 @@ test("openUrl and loadRangeXref shift xref and page-path offsets when leading by
 			assert.ok(loaded?.rangeXref, "prefixed PDF with file-relative xrefs must fall back to shift=0 cleanly");
 			assert.equal(loaded.rangeXref.startxref, absXrefAt);
 			assert.equal(loaded.rangeXref.xref.offsets.get(6), absOffsets.get(6));
+		},
+	);
+
+	// 1-byte prefix (`\n` before `%PDF-1.5`) with file-relative offsets and a 2-digit XRef stream (`15 0 obj`):
+	// `rawStartxref + 1` points at `5 0 obj` mid-token and must be rejected so shift=0 wins with exact offsets.
+	const oneParts: Uint8Array[] = [enc("\n%PDF-1.5\n")];
+	let oneCur = oneParts[0]!.length;
+	const oneAdd = (s: string) => {
+		const b = enc(s);
+		oneParts.push(b);
+		oneCur += b.length;
+	};
+	const oneObj1At = oneCur;
+	oneAdd("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+	const oneObj2At = oneCur;
+	oneAdd("2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+	const oneObj3At = oneCur;
+	oneAdd("3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+	const oneXrefAt = oneCur;
+	const oneRow = (t: number, f1: number, f2: number) => [t, (f1 >> 16) & 0xff, (f1 >> 8) & 0xff, f1 & 0xff, f2];
+	const oneRawEntries = new Uint8Array([
+		...oneRow(0, 0, 255),
+		...oneRow(1, oneObj1At, 0),
+		...oneRow(1, oneObj2At, 0),
+		...oneRow(1, oneObj3At, 0),
+		...Array.from({ length: 11 }, () => oneRow(0, 0, 0)).flat(),
+		...oneRow(1, oneXrefAt, 0),
+	]);
+	oneAdd(`15 0 obj\n<< /Type /XRef /Size 16 /W [1 3 1] /Root 1 0 R /Length ${oneRawEntries.length} >>\nstream\n`);
+	oneParts.push(oneRawEntries);
+	oneCur += oneRawEntries.length;
+	oneAdd(`\nendstream\nendobj\nstartxref\n${oneXrefAt}\n%%EOF\n`);
+	const oneBytes = new Uint8Array(oneCur);
+	let oneAt = 0;
+	for (const p of oneParts) {
+		oneBytes.set(p, oneAt);
+		oneAt += p.length;
+	}
+	await withMockFetch(
+		async () => new Response(null, { status: 500 }),
+		async () => {
+			const loaded = await loadRangeXref(
+				"https://example.test/one-byte-prefix-abs-xrefstm.pdf",
+				oneBytes.length,
+				0,
+				[[0, oneBytes]],
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				new AbortController().signal,
+			);
+			assert.ok(loaded?.rangeXref, "1-byte prefixed file-relative /Type /XRef stream must fall back to shift=0");
+			assert.equal(loaded.rangeXref.startxref, oneXrefAt, "must not accept mid-token `5 0 obj` at X+1");
+			assert.equal(loaded.rangeXref.xref.offsets.get(1), oneObj1At);
+			assert.equal(loaded.rangeXref.xref.offsets.get(3), oneObj3At);
 		},
 	);
 });

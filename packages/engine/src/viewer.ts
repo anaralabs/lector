@@ -976,7 +976,10 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 	// instead, fall back to shift=0 and carry the selected coordinate convention through the entire xref chain.
 	let selectedShift = hoff;
 	let startxref = rawStartxref + hoff;
-	let xref = startxref < tailStart + tail.length ? await readXrefAt(startxref, true, hoff) : null;
+	// Guard exact granule-boundary starts (`startxref % RANGE_GRANULE === 0`) against landing mid-token (e.g. `5 0 obj` inside `15 0 obj`).
+	const prevCh = hoff > 0 && startxref > 0 ? store.bytes(startxref - 1, startxref)?.[0] : undefined;
+	const shiftedOnBoundary = prevCh === undefined || prevCh <= 0x20 || prevCh === 0x2f || prevCh === 0x3c || prevCh === 0x3e || prevCh === 0x5b || prevCh === 0x5d || prevCh === 0x28 || prevCh === 0x29 || prevCh === 0x25;
+	let xref = shiftedOnBoundary && startxref < tailStart + tail.length ? await readXrefAt(startxref, true, hoff) : null;
 	if (!xref && hoff > 0 && rawStartxref < tailStart + tail.length) {
 		selectedShift = 0;
 		startxref = rawStartxref;
