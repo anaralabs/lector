@@ -1225,3 +1225,107 @@ test("pagePathResources seeds hierarchical skip=0 sibling pages, prefetches /Col
 	assert.ok(coalesced.length > 0);
 	assert.ok(elapsedMs < 250, `30k scattered xref bounds + 10k lookups + coalesce took ${elapsedMs.toFixed(1)}ms (budget <250ms CI / <50ms unloaded)`);
 });
+
+test("parseXref and parseXrefAsync shift offsets, /Prev, and /XRefStm by headerOffset while preserving ObjStm compressed entries", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const concat = (parts: Uint8Array[]) => {
+		const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+		let at = 0;
+		for (const p of parts) {
+			out.set(p, at);
+			at += p.length;
+		}
+		return out;
+	};
+
+	// 1. Classic xref + incremental /Prev update with 128-byte leading garbage before %PDF-1.4.
+	const baseDoc = pdf(
+		[
+			[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+			[2, "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>"],
+			[3, page(2)],
+			[4, page(2)],
+		],
+		1,
+	);
+	const baseXrefAt = findStartxref(baseDoc.bytes)!;
+	const updatedBody = new TextDecoder("latin1").decode(baseDoc.bytes);
+	const obj4UpdatedAt = updatedBody.length;
+	const incObj = `4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>\nendobj\n`;
+	const incXrefAt = updatedBody.length + incObj.length;
+	const incFull =
+		updatedBody +
+		incObj +
+		`xref\n4 1\n${String(obj4UpdatedAt).padStart(10, "0")} 00000 n \n` +
+		`trailer\n<< /Size 5 /Root 1 0 R /Prev ${baseXrefAt} >>\nstartxref\n${incXrefAt}\n%%EOF\n`;
+
+	const prefix128 = enc("JUNK_PREFIX_".repeat(12)).subarray(0, 128);
+	assert.equal(prefix128.length, 128);
+	const shiftedClassic = concat([prefix128, enc(incFull)]);
+	const rawSx = findStartxref(shiftedClassic)!;
+	assert.equal(rawSx, incXrefAt);
+	// Without headerOffset shift, parsing at rawSx fails.
+	assert.equal(parseXref(shiftedClassic, 0, rawSx), null);
+	// With headerOffset = 128, both head revision and /Prev revision parse and land on exact raw file offsets.
+	const rev1 = parseXref(shiftedClassic, 0, rawSx + 128, 128);
+	assert.ok(rev1, "shifted classic xref must parse");
+	assert.equal(rev1.offsets.get(4), obj4UpdatedAt + 128);
+	assert.equal(rev1.prev, baseXrefAt + 128);
+	const rev0 = parseXref(shiftedClassic, 0, rev1.prev!, 128);
+	assert.ok(rev0, "shifted /Prev classic xref must parse");
+	const merged = mergeXref(rev1, rev0, false);
+	assert.equal(merged.offsets.get(1), baseDoc.offsets.get(1)! + 128);
+	assert.equal(merged.offsets.get(4), obj4UpdatedAt + 128);
+	const pathClassic = await pagePathObjects(merged, 1, reader(shiftedClassic));
+	assert.deepEqual(pathClassic, [baseDoc.offsets.get(2)! + 128, baseDoc.offsets.get(3)! + 128, obj4UpdatedAt + 128]);
+
+	// 2. PDF 1.5+ /Type /XRef stream + /ObjStm with 2048-byte leading garbage (>= PDFIUM_HEADER_WINDOW).
+	const parts: Uint8Array[] = [];
+	let cur = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cur += b.length;
+	};
+	push(enc("%PDF-1.5\n"));
+	const obj1 = "<< /Type /Catalog /Pages 2 0 R >>";
+	const obj2 = "<< /Type /Pages /Count 1 /Kids [3 0 R] >>";
+	const obj3 = page(2);
+	const stmHdr = `1 0 2 ${obj1.length} 3 ${obj1.length + obj2.length} `;
+	const stmDeflated = new Uint8Array(deflateSync(enc(stmHdr + obj1 + obj2 + obj3)));
+	const obj10At = cur;
+	push(enc(`10 0 obj\n<< /Type /ObjStm /N 3 /First ${stmHdr.length} /Filter /FlateDecode /Length ${stmDeflated.length} >>\nstream\n`));
+	push(stmDeflated);
+	push(enc("\nendstream\nendobj\n"));
+	const xrefStmAt = cur;
+	const row = (t: number, f1: number, f2: number) => [t, (f1 >> 16) & 0xff, (f1 >> 8) & 0xff, f1 & 0xff, f2];
+	const rawXref = new Uint8Array([
+		...row(0, 0, 255),
+		...row(2, 10, 0),
+		...row(2, 10, 1),
+		...row(2, 10, 2),
+		...row(0, 0, 0),
+		...row(0, 0, 0),
+		...row(0, 0, 0),
+		...row(0, 0, 0),
+		...row(0, 0, 0),
+		...row(0, 0, 0),
+		...row(1, obj10At, 0),
+		...row(1, xrefStmAt, 0),
+	]);
+	const xrefDeflated = new Uint8Array(deflateSync(rawXref));
+	push(enc(`11 0 obj\n<< /Type /XRef /Size 12 /W [1 3 1] /Root 1 0 R /Filter /FlateDecode /Length ${xrefDeflated.length} >>\nstream\n`));
+	push(xrefDeflated);
+	push(enc(`\nendstream\nendobj\nstartxref\n${xrefStmAt}\n%%EOF\n`));
+
+	const prefix2048 = new Uint8Array(2048).fill(0x20);
+	const shiftedStream = concat([prefix2048, ...parts]);
+	const rawStmSx = findStartxref(shiftedStream)!;
+	assert.equal(await parseXrefAsync(shiftedStream, 0, rawStmSx), null);
+	const stmXref = await parseXrefAsync(shiftedStream, 0, rawStmSx + 2048, 2048);
+	assert.ok(stmXref, "shifted /Type /XRef stream must parse");
+	assert.equal(stmXref.offsets.get(10), obj10At + 2048, "type-1 ObjStm offset must shift by +2048");
+	assert.deepEqual(stmXref.compressed?.get(1), [10, 0], "type-2 compressed [objStmNum, idx] must NOT shift");
+	assert.deepEqual(stmXref.compressed?.get(3), [10, 2]);
+	const pathStm = await pagePathObjects(stmXref, 0, reader(shiftedStream));
+	assert.deepEqual(pathStm, [obj10At + 2048]);
+});
