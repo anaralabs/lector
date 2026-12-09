@@ -15,8 +15,9 @@ import { estimateSizes, resolveInitialPage } from "./layout";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
-import { ONLINE_WAIT_MS, retryingSync, untilOnline } from "./retry";
+import { backoffMs, isNetworkError, ONLINE_WAIT_MS, retryableStatus, retryingSync, untilOnline, wait } from "./retry";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
+import { retryUrl } from "./worker-start";
 
 const FPDF_ANNOT = 0x01;
 const FPDF_REVERSE_BYTE_ORDER = 0x10; // RGBA instead of BGRA
@@ -1262,16 +1263,42 @@ function readInfo(password: string | undefined): DocumentInfo {
  * Compiles the wasm while it downloads (instantiateStreaming), falling back to
  * a buffered compile when the server sends another Content-Type.
  */
-const WASM_FETCH_RETRY_MS = [500, 1500];
+const WASM_FETCH_ATTEMPTS = 4;
 
 class RetryableHttpError extends Error {}
 
+function wasmFetchUrl(url: string, attempt: number): string {
+	if (attempt === 0) return url;
+	try {
+		return retryUrl(new URL(url), attempt).href;
+	} catch {
+		return `${url}${url.includes("?") ? "&" : "?"}lector-retry=${attempt}-${Date.now().toString(36)}`;
+	}
+}
+
+interface WasmFetchBudget {
+	onlineWaitMs: number;
+	attemptsLeft: number;
+}
+
+interface WasmFetchOptions {
+	signal?: AbortSignal;
+	budget?: WasmFetchBudget;
+}
+
 /**
  * Download and compile pdfium.wasm, retrying the whole attempt when the network
- * drops (headers or body: a TypeError) or the server 5xxs. A 4xx, a compile
- * error or running out of memory fails at once.
+ * drops (headers or body: a TypeError) or the server returns a retryable status
+ * (408/429/5xx). Shares one offline wait budget across tries, aborts promptly on
+ * worker reset, and cache-busts retry URLs with `no-store`. A 4xx, compile error,
+ * or running out of memory fails at once.
  */
-async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, compiled?: WebAssembly.Module): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+async function instantiatePdfium(
+	wasmUrl: string,
+	imports: WebAssembly.Imports,
+	compiled?: WebAssembly.Module,
+	fetchOpts: WasmFetchOptions = {},
+): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
 	if (compiled) {
 		try {
 			const instance = await WebAssembly.instantiate(compiled, imports);
@@ -1282,11 +1309,37 @@ async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, 
 			if (isOutOfMemory(err)) throw err;
 		}
 	}
+	const budget = fetchOpts.budget ?? { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
+	if (budget.attemptsLeft <= 0) throw new TypeError("Failed to fetch");
+	if (fetchOpts.signal?.aborted) throw fetchOpts.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+	const isRetryable = (err: unknown) => isNetworkError(err) || err instanceof RetryableHttpError;
+	const isOnline = () => typeof navigator === "undefined" || navigator.onLine !== false;
+	const connectivity = {
+		online: isOnline,
+		events: typeof (globalThis as Partial<EventTarget>).addEventListener === "function" ? (globalThis as unknown as EventTarget) : null,
+	};
 	for (let attempt = 0; ; attempt++) {
-		const wait = WASM_FETCH_RETRY_MS[attempt];
+		// Always run the first fetch immediately regardless of navigator.onLine so an HTTP cache or service worker hit answers without an offline stall.
+		if (attempt > 0 && budget.onlineWaitMs > 0 && !isOnline()) {
+			const t0 = Date.now();
+			const remaining = budget.onlineWaitMs;
+			try {
+				const back = await untilOnline(remaining, fetchOpts.signal, connectivity);
+				budget.onlineWaitMs = back ? Math.max(0, remaining - (Date.now() - t0)) : 0;
+			} catch (err) {
+				budget.onlineWaitMs = isOnline() ? Math.max(0, remaining - (Date.now() - t0)) : 0;
+				throw err;
+			}
+		}
+		if (fetchOpts.signal?.aborted) throw fetchOpts.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+		budget.attemptsLeft = Math.max(0, budget.attemptsLeft - 1);
 		try {
-			const res = await fetch(wasmUrl, { credentials: "same-origin" });
-			if (!res.ok) throw res.status >= 500 ? new RetryableHttpError(`HTTP ${res.status}`) : new Error(`HTTP ${res.status}`);
+			const res = await fetch(wasmFetchUrl(wasmUrl, attempt), {
+				credentials: "same-origin",
+				...(attempt > 0 && { cache: "no-store" as const }),
+				...(fetchOpts.signal && { signal: fetchOpts.signal }),
+			});
+			if (!res.ok) throw retryableStatus(res.status) ? new RetryableHttpError(`HTTP ${res.status}`) : new Error(`HTTP ${res.status}`);
 			if (memoryCap) {
 				const { source, cap } = await instantiateCappedWasm(new Uint8Array(await res.arrayBuffer()), imports, memoryCap);
 				memoryCap = cap;
@@ -1295,10 +1348,10 @@ async function instantiatePdfium(wasmUrl: string, imports: WebAssembly.Imports, 
 			const streaming = typeof WebAssembly.instantiateStreaming === "function" && res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
 			return streaming ? await WebAssembly.instantiateStreaming(res, imports) : await WebAssembly.instantiate(await res.arrayBuffer(), imports);
 		} catch (err) {
-			const retryable = err instanceof TypeError || err instanceof RetryableHttpError;
-			if (!retryable || wait === undefined) throw err;
-			await new Promise((r) => setTimeout(r, wait));
+			if (fetchOpts.signal?.aborted || budget.attemptsLeft <= 0 || !isRetryable(err)) throw err;
 		}
+		// Back off exponentially when online (or once the offline wait budget is spent); when offline with budget remaining, enter untilOnline immediately.
+		if (isOnline() || budget.onlineWaitMs <= 0) await wait(backoffMs(attempt + 1), fetchOpts.signal);
 	}
 }
 
@@ -1312,11 +1365,25 @@ let wasmModule: WebAssembly.Module | undefined;
 let wasmMs: number | undefined;
 let wasmShared = false;
 let sharedModuleUsed = false;
+/** aborts any in-flight pdfium.wasm download or offline wait immediately on worker reset */
+let wasmFetchAbort: AbortController | null = null;
+
+function newWasmFetchSignal(): AbortSignal {
+	wasmFetchAbort?.abort();
+	wasmFetchAbort = new AbortController();
+	return wasmFetchAbort.signal;
+}
 
 /** set where WebAssembly is off (or after a lowMemory worker falls back on OOM): PDFium runs from this plain-JS build */
 let pdfiumJsUrl: string | undefined;
+interface WarmedPdfium {
+	wasmUrl: string;
+	pdfiumJsUrl: string | undefined;
+	ready: Promise<Pdfium>;
+	budget: WasmFetchBudget;
+}
 /** PDFium pre-instantiated during standby warmup before any document arrived */
-let warmed: { wasmUrl: string; pdfiumJsUrl: string | undefined; ready: Promise<Pdfium> } | null = null;
+let warmed: WarmedPdfium | null = null;
 
 /** The JS build's exports stand in for a wasm instance; the glue only reads `exports`. */
 async function instantiatePdfiumJs(url: string, imports: WebAssembly.Imports): Promise<WebAssembly.Instance> {
@@ -1330,6 +1397,7 @@ function loadPdfium(
 	wasmUrl: string,
 	compiled?: WebAssembly.Module,
 	jsUrl: string | undefined = pdfiumJsUrl,
+	fetchOpts?: WasmFetchOptions,
 	fallbackJsUrl?: string,
 ): Promise<Pdfium> {
 	return new Promise<Pdfium>((resolve, reject) => {
@@ -1341,11 +1409,11 @@ function loadPdfium(
 						return;
 					}
 					try {
-						const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled);
+						const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled, fetchOpts);
 						wasmModule = module;
 						receive(instance, module);
 					} catch (err) {
-						if (memoryCap && fallbackJsUrl && isOutOfMemory(err)) {
+						if (memoryCap && fallbackJsUrl && !fetchOpts?.signal?.aborted && isOutOfMemory(err)) {
 							pdfiumJsUrl = fallbackJsUrl;
 							wasmModule = undefined;
 							receive(await instantiatePdfiumJs(fallbackJsUrl, imports), undefined as unknown as WebAssembly.Module);
@@ -1470,16 +1538,33 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 		if (prewarmed) {
 			try {
 				P = await prewarmed.ready;
-			} catch {
+			} catch (err) {
+				if (epoch !== activeEpoch) return;
+				const compiled = memoryCap ? undefined : msg.module;
+				const online = typeof navigator === "undefined" || navigator.onLine !== false;
+				if (!compiled && prewarmed.budget.attemptsLeft <= 0 && !online) throw err;
+				const budget: WasmFetchBudget =
+					prewarmed.budget.attemptsLeft > 0
+						? prewarmed.budget
+						: { onlineWaitMs: 0, attemptsLeft: online ? 1 : 0 };
 				pause = fileAccess = sizeBuf = destBuf = 0;
 				reportedBloat = false;
-				P = await loadPdfium(msg.wasmUrl, msg.module, msg.pdfiumJsUrl);
+				P = await loadPdfium(msg.wasmUrl, compiled, msg.pdfiumJsUrl, {
+					signal: newWasmFetchSignal(),
+					budget,
+				});
 				P.PDFiumExt_Init();
 			}
 		} else {
 			pause = fileAccess = sizeBuf = destBuf = 0;
 			reportedBloat = false;
-			P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module, msg.pdfiumJsUrl, memoryCap ? msg.pdfiumFallbackJsUrl : undefined);
+			P = await loadPdfium(
+				msg.wasmUrl,
+				memoryCap ? undefined : msg.module,
+				msg.pdfiumJsUrl,
+				{ signal: newWasmFetchSignal() },
+				memoryCap ? msg.pdfiumFallbackJsUrl : undefined,
+			);
 			P.PDFiumExt_Init();
 		}
 		if (epoch !== activeEpoch) return;
@@ -1533,6 +1618,8 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		parked = true;
 		resetDepth++;
 		cancelled = true;
+		wasmFetchAbort?.abort();
+		wasmFetchAbort = null;
 		activeQueue.length = 0;
 		// Clear pre-open buffers synchronously; while resetDepth > 0, post-init `source`/`block`
 		// messages buffer into `wholeBlob`/`early` instead of hitting the old document's `source`/`cache`.
@@ -1578,7 +1665,8 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			imageBoxes.clear();
 			rangeRead = cancelled = false;
 			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
-			if (P && !memoryCap) warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P) };
+			if (P && !memoryCap)
+				warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
 			resetDepth--;
 			self.postMessage({ t: "reset-done", token });
 		});
@@ -1634,12 +1722,13 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		const jsUrl = m.pdfiumJsUrl;
 		wasmUrl = url;
 		pdfiumJsUrl = jsUrl;
-		const ready = loadPdfium(url, m.module, jsUrl).then((instance) => {
+		const budget: WasmFetchBudget = { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
+		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }).then((instance) => {
 			instance.PDFiumExt_Init();
 			return instance;
 		});
 		ready.catch(() => {});
-		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready };
+		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready, budget };
 		return;
 	}
 };
