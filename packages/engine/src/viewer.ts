@@ -43,7 +43,7 @@ import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./wor
 export interface ViewerOptions extends Partial<CoreOptions> {
 	/** URL of the package's `pdfium.wasm` (`@anaralabs/lector-engine/pdfium.wasm`) */
 	wasmUrl: string;
-	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off (see `./vite-wasm`) */
+	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off, and as a last-resort fallback if a `lowMemory` worker exhausts every WASM cap with OOM (see `./vite-wasm`) */
 	pdfiumJsUrl?: string;
 	/** number of PDFium raster workers (default: half the cores, 2-4; 2 on touch devices or with 4GB or less; without a GPU 1, or 2 from 8 cores) */
 	workers?: number;
@@ -1376,7 +1376,7 @@ const standbyPool = new StandbyWorkerPool();
 export interface WarmupWorkersOptions {
 	/** URL of `pdfium.wasm` (also precompiles it via `preloadPdfium` when WebAssembly is available) */
 	wasmUrl: string;
-	/** URL of `pdfium.asm.js`, used where WebAssembly is off */
+	/** URL of `pdfium.asm.js`, used where WebAssembly is off (and by `createViewer` as a `lowMemory` OOM fallback) */
 	pdfiumJsUrl?: string;
 	/** URLs of the bundled worker scripts, matching the options passed to `createViewer` */
 	workerUrls?: { raster: string; core: string };
@@ -1570,7 +1570,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
 	const wasmUrl = new URL(wasmUrlOption, location.href).href;
 	if (support.pdfium === "js" && !pdfiumJsUrlOption) throw new EngineError("lector-engine: WebAssembly is off in this browser and no pdfiumJsUrl was given", "wasm", "engine-load");
-	const pdfiumJsUrl = support.pdfium === "js" && pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
+	const resolvedPdfiumJsUrl = pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
+	const pdfiumJsUrl = support.pdfium === "js" ? resolvedPdfiumJsUrl : undefined;
+	const pdfiumFallbackJsUrl = support.pdfium === "wasm" ? resolvedPdfiumJsUrl : undefined;
 	// One Blob shared by every raster worker (posting a Blob does not copy it);
 	// workers read blocks from it on demand. Range loading starts from the URL.
 	// The workers start (and compile pdfium) while the file downloads.
@@ -2157,7 +2159,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 		};
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
-		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false) => {
+		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false, lastLane = false) => {
 			if (lowMemory) markWorker(worker, { lowMemory: true });
 			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => {
 				if (destroyed) return;
@@ -2201,6 +2203,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					port,
 					wasmUrl,
 					...(pdfiumJsUrl && { pdfiumJsUrl }),
+					...(lowMemory && lastLane && pdfiumFallbackJsUrl && { pdfiumFallbackJsUrl }),
 					password: latestPassword,
 					sizes,
 					cacheMaxBytes: urlCacheCap,
@@ -2260,7 +2263,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}, 300);
 		}
 		/** A fresh worker for lane `i`; returns the port the core's end of that lane switches to. */
-		const restartRaster = (i: number, lowMemory: boolean) => {
+		const restartRaster = (i: number, lowMemory: boolean, lastLane = false) => {
 			const channel = new MessageChannel();
 			const { current, booted, detach } = spawn("raster", `lector-raster-${i}`, relay, (ev) => {
 				try {
@@ -2276,7 +2279,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			void booted.then((worker) => {
 				if (destroyed) return;
 				workerDetach.set(worker, detach);
-				initLane(worker, i, channel.port1, true, lowMemory);
+				initLane(worker, i, channel.port1, true, lowMemory, lastLane);
 			});
 			return channel.port2;
 		};
@@ -2424,7 +2427,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					spawnRemaining();
 					return;
 				}
-				const port = restartRaster(e.index, e.lowMemory);
+				const port = restartRaster(e.index, e.lowMemory, !!e.lastLane);
 				if (core) core.replaceRaster(e.index, port);
 				else postToCore({ t: "raster-port", index: e.index, port }, [port]);
 				return;

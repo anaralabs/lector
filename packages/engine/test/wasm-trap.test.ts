@@ -110,7 +110,7 @@ test("instantiateCappedWasm fails immediately on non-OOM errors and rethrows whe
 		}),
 		(err) => err === "out of memory",
 	);
-	assert.deepEqual(tried, [8192, 4096, 2048]);
+	assert.deepEqual(tried, [8192, 4096, 2048, 1024]);
 });
 
 test("classifyOpenError preserves Firefox bare-string OOM as wasm-trap/oom", () => {
@@ -423,4 +423,214 @@ test("built raster-worker preserves trap: oom through attemptOpen and startOver 
 		assert.deepEqual(fatal, [], mode);
 		assert.deepEqual(restarts, [{ index: 0, lowMemory: true }], mode);
 	}
+});
+
+test("built raster-worker falls back to pdfiumFallbackJsUrl after exhausting every lowMemory WASM cap with OOM", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+	const pdfiumJsFileUrl = new URL("../dist/pdfium.asm.js", import.meta.url).href;
+	const ch = new MessageChannel();
+	const pool = new RasterPool([ch.port2]);
+	const seenCaps: number[] = [];
+	const errors: string[] = [];
+	let openedPages = 0;
+
+	const opened = new Promise<void>((resolve, reject) => {
+		pool.onError = (message, code, phase) => {
+			errors.push(`${code}/${phase}: ${message}`);
+			reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+		};
+		pool.onOpened = (pageCount) => {
+			openedPages = pageCount;
+			resolve();
+		};
+	});
+
+	const worker = spawnBuiltRasterWorker({
+		wasmBytes,
+		onInstantiate: async (src) => {
+			const buf = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
+			const [, max] = memoryLimits(buf);
+			seenCaps.push(max!);
+			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+		},
+	});
+	worker.send({
+		t: "init",
+		source: { kind: "blob", blob: worker.blob(pdfBytes) },
+		port: ch.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		pdfiumFallbackJsUrl: pdfiumJsFileUrl,
+		sizes: { all: true },
+		lowMemory: true,
+	});
+
+	try {
+		await opened;
+	} finally {
+		pool.dispose();
+		ch.port1.close();
+		worker.dispose();
+	}
+	assert.deepEqual(errors, []);
+	assert.deepEqual(seenCaps, [...LOW_MEMORY_CAPS], "must try every lowMemory WASM cap (down to 64 MiB) before asm.js fallback");
+	assert.equal(LOW_MEMORY_CAPS.at(-1), 1024);
+	assert.equal(openedPages, 1);
+});
+
+test("built raster-worker does not fall back to asm.js when recover() OOMs after booting capped WASM", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+	const pdfiumJsFileUrl = new URL("../dist/pdfium.asm.js", import.meta.url).href;
+	const ch = new MessageChannel();
+	let instantiateCalls = 0;
+
+	const worker = spawnBuiltRasterWorker({
+		wasmBytes,
+		onInstantiate: async (src, imports, realInstantiate) => {
+			instantiateCalls++;
+			if (instantiateCalls === 1) {
+				const res = await realInstantiate(src as BufferSource, imports);
+				const exports = { ...res.instance.exports };
+				exports.FPDFText_LoadPage = () => {
+					throw new WebAssembly.RuntimeError("memory access out of bounds");
+				};
+				return { instance: { exports } as unknown as WebAssembly.Instance, module: res.module };
+			}
+			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+		},
+	});
+
+	const messages: Record<string, unknown>[] = [];
+	const gotError = new Promise<Record<string, unknown>>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("timed out waiting for wasm-trap error")), 10_000);
+		ch.port2.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+			messages.push(ev.data);
+			if (ev.data.t === "opened") {
+				ch.port2.postMessage({ t: "text", id: 1, page: 0 });
+			} else if (ev.data.t === "error") {
+				clearTimeout(timer);
+				resolve(ev.data);
+			}
+		};
+	});
+
+	worker.send({
+		t: "init",
+		source: { kind: "blob", blob: worker.blob(pdfBytes) },
+		port: ch.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		pdfiumFallbackJsUrl: pdfiumJsFileUrl,
+		sizes: { all: true },
+		lowMemory: true,
+	});
+
+	let errMsg: Record<string, unknown>;
+	try {
+		errMsg = await gotError;
+	} finally {
+		ch.port1.close();
+		ch.port2.close();
+		worker.dispose();
+	}
+	assert.equal(instantiateCalls, 2, "initial capped WASM boot + one failed recover() re-instantiation");
+	assert.equal(errMsg.code, "wasm-trap");
+	assert.equal(errMsg.recovered, false, "recover() OOM must report recovered:false for fresh worker restart instead of switching permanently to asm.js");
+});
+
+test("RasterPool retries a fresh lowMemory worker when startOver() OOMs on the last lane after capped WASM booted", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+	const pdfiumJsFileUrl = new URL("../dist/pdfium.asm.js", import.meta.url).href;
+	const ch0 = new MessageChannel();
+	const pool = new RasterPool([ch0.port2]);
+	const restarts: { index: number; lowMemory: boolean; lastLane: boolean }[] = [];
+	const errors: string[] = [];
+	const workers: ReturnType<typeof spawnBuiltRasterWorker>[] = [];
+	const channels: MessageChannel[] = [ch0];
+	let openedPages = 0;
+
+	const opened = new Promise<void>((resolve, reject) => {
+		pool.onError = (message, code, phase) => {
+			errors.push(`${code}/${phase}: ${message}`);
+			reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+		};
+		pool.onOpened = (pageCount) => {
+			openedPages = pageCount;
+			resolve();
+		};
+	});
+
+	pool.onRestart = (index, lowMemory, lastLane) => {
+		restarts.push({ index, lowMemory, lastLane });
+		const ch = new MessageChannel();
+		channels.push(ch);
+		pool.replace(index, ch.port2);
+		const attemptNum = restarts.length;
+		let instantiateCalls = 0;
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			onInstantiate: async (src, imports, realInstantiate) => {
+				instantiateCalls++;
+				if (attemptNum === 1) {
+					if (instantiateCalls === 1) {
+						// First lowMemory worker boots capped WASM, then traps on FPDF_LoadCustomDocument.
+						const res = await realInstantiate(src as BufferSource, imports);
+						const exports = { ...res.instance.exports };
+						exports.FPDF_LoadCustomDocument = () => {
+							throw new WebAssembly.RuntimeError("memory access out of bounds");
+						};
+						return { instance: { exports } as unknown as WebAssembly.Instance, module: res.module };
+					}
+					// startOver() OOMs trying to re-instantiate the cached module while the trapped instance is still live.
+					throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+				}
+				// Second fresh lowMemory worker opens cleanly on capped WASM.
+				return realInstantiate(src as BufferSource, imports);
+			},
+		});
+		workers.push(worker);
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			...(lowMemory && lastLane && { pdfiumFallbackJsUrl: pdfiumJsFileUrl }),
+			sizes: { all: true },
+			lowMemory,
+		});
+	};
+
+	// Initial full-heap worker fails engine-load with OOM -> triggers lowMemory + lastLane restart #1.
+	const w0 = spawnBuiltRasterWorker({
+		wasmBytes,
+		onInstantiate: async () => {
+			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+		},
+	});
+	workers.push(w0);
+	w0.send({
+		t: "init",
+		source: { kind: "blob", blob: w0.blob(pdfBytes) },
+		port: ch0.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		sizes: { all: true },
+	});
+
+	try {
+		await opened;
+	} finally {
+		pool.dispose();
+		for (const ch of channels) {
+			ch.port1.close();
+			ch.port2.close();
+		}
+		for (const w of workers) w.dispose();
+	}
+	assert.deepEqual(errors, []);
+	assert.equal(openedPages, 1);
+	assert.deepEqual(restarts, [
+		{ index: 0, lowMemory: true, lastLane: true },
+		{ index: 0, lowMemory: true, lastLane: true },
+	]);
 });

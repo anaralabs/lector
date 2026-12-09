@@ -403,7 +403,7 @@ export type CoreEvent =
 	 */
 	| { type: "page-failed"; page: number; code: ErrorCode; phase: "render" | "text"; message: string }
 	/** viewer-internal: replace raster worker `index` with a fresh one and pass its port to `replaceRaster`, or terminate it (`retire`) */
-	| { type: "raster-worker"; index: number; action: "restart" | "retire"; lowMemory: boolean }
+	| { type: "raster-worker"; index: number; action: "restart" | "retire"; lowMemory: boolean; lastLane?: boolean }
 	/** a page's form field widgets became known (AcroForm documents; pages with fields only) */
 	| { type: "form-widgets"; page: number; widgets: FormWidget[] }
 	/** an edit changed a field's value (`name` is the field's full name; every widget of it shows `value`) */
@@ -775,7 +775,7 @@ export class ViewerCore {
 		this.pool.onEagerTile = (res) => this.onEagerTile(res);
 		this.pool.onError = (message, code, phase, detail) => this.emit({ type: "error", message, code, phase, ...(detail && { detail }) });
 		this.pool.onPageFailed = (page, failure) => this.emit({ type: "page-failed", page, ...failure });
-		this.pool.onRestart = (index, lowMemory) => this.emit({ type: "raster-worker", index, action: "restart", lowMemory });
+		this.pool.onRestart = (index, lowMemory, lastLane) => this.emit({ type: "raster-worker", index, action: "restart", lowMemory, lastLane });
 		this.pool.onRetire = (index) => this.emit({ type: "raster-worker", index, action: "retire", lowMemory: false });
 		this.pool.onIdle = () => this.scheduleRecycle();
 		this.pool.onMemoryCheck = () => this.maybeRecycleActive();
