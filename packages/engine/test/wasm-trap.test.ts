@@ -135,18 +135,29 @@ function spawnBuiltRasterWorker(opts: {
 		imports: WebAssembly.Imports,
 		real: typeof WebAssembly.instantiate,
 	) => Promise<WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance>;
+	onFetch?: (
+		url: string,
+		init: RequestInit | undefined,
+		attempt: number,
+	) => Promise<{ ok: boolean; status: number; headers: Headers; arrayBuffer: () => Promise<ArrayBuffer> }>;
+	online?: () => boolean;
+	onPostMessage?: (msg: unknown) => void;
+	fastTimers?: boolean;
 }) {
 	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
 	let fetches = 0;
+	const fetchCalls: { url: string; init: RequestInit | undefined }[] = [];
+	const scheduledDelays: number[] = [];
 	const posted: unknown[] = [];
 	const trackedPorts: MessagePort[] = [];
 	const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
 	const trackedIntervals = new Set<ReturnType<typeof setInterval>>();
 	const trackedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+		scheduledDelays.push(ms ?? 0);
 		const id = setTimeout(() => {
 			trackedTimers.delete(id);
 			fn(...args);
-		}, ms);
+		}, opts.fastTimers ? 1 : ms);
 		trackedTimers.add(id);
 		return id;
 	}) as typeof setTimeout;
@@ -204,14 +215,31 @@ function spawnBuiltRasterWorker(opts: {
 		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) =>
 			opts.onInstantiate(src, imports, WebAssembly.instantiate.bind(WebAssembly)),
 	};
+	const fakeTarget = new EventTarget();
 	const fakeSelf: Record<string, unknown> = {
-		postMessage: (m: unknown) => posted.push(m),
+		postMessage: (m: unknown) => {
+			posted.push(m);
+			opts.onPostMessage?.(m);
+		},
 		onmessage: null as ((ev: MessageEvent) => void) | null,
 		location: { href: "https://example.test/raster-worker.js" },
+		addEventListener: fakeTarget.addEventListener.bind(fakeTarget),
+		removeEventListener: fakeTarget.removeEventListener.bind(fakeTarget),
 	};
 	fakeSelf.self = fakeSelf;
-	const fakeFetch = async () => {
-		fetches++;
+	const fakeGlobal = new Proxy(globalThis, {
+		get(target, prop, receiver) {
+			if (prop === "addEventListener") return fakeSelf.addEventListener;
+			if (prop === "removeEventListener") return fakeSelf.removeEventListener;
+			if (prop === "navigator") return fakeNavigator;
+			const v = Reflect.get(target, prop, receiver);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+	const fakeFetch = async (url: string, init?: RequestInit) => {
+		const attempt = fetches++;
+		fetchCalls.push({ url, init });
+		if (opts.onFetch) return opts.onFetch(url, init, attempt);
 		return {
 			ok: true,
 			status: 200,
@@ -219,8 +247,16 @@ function spawnBuiltRasterWorker(opts: {
 			arrayBuffer: async () => opts.wasmBytes.slice().buffer,
 		};
 	};
+	const fakeNavigator = opts.online
+		? {
+				get onLine() {
+					return opts.online!();
+				},
+			}
+		: globalThis.navigator;
 	const fakeConsole = { ...console, error: () => {} };
 	const runner = new Function(
+		"globalThis",
 		"self",
 		"fetch",
 		"WebAssembly",
@@ -228,6 +264,7 @@ function spawnBuiltRasterWorker(opts: {
 		"FileReaderSync",
 		"console",
 		"location",
+		"navigator",
 		"setTimeout",
 		"clearTimeout",
 		"setInterval",
@@ -235,6 +272,7 @@ function spawnBuiltRasterWorker(opts: {
 		workerSource,
 	);
 	runner(
+		fakeGlobal,
 		fakeSelf,
 		fakeFetch,
 		fakeWebAssembly,
@@ -242,6 +280,7 @@ function spawnBuiltRasterWorker(opts: {
 		FakeFileReaderSync,
 		fakeConsole,
 		fakeSelf.location,
+		fakeNavigator,
 		trackedSetTimeout,
 		trackedClearTimeout,
 		trackedSetInterval,
@@ -253,6 +292,15 @@ function spawnBuiltRasterWorker(opts: {
 		},
 		get fetches() {
 			return fetches;
+		},
+		get fetchCalls() {
+			return fetchCalls;
+		},
+		get scheduledDelays() {
+			return scheduledDelays;
+		},
+		get posted() {
+			return posted;
 		},
 		send(data: unknown) {
 			(fakeSelf.onmessage as (ev: MessageEvent) => void)({ data } as MessageEvent);
@@ -633,4 +681,441 @@ test("RasterPool retries a fresh lowMemory worker when startOver() OOMs on the l
 		{ index: 0, lowMemory: true, lastLane: true },
 		{ index: 0, lowMemory: true, lastLane: true },
 	]);
+});
+
+
+test("built raster-worker retries transient pdfium.wasm drops, 503, and 429 with cache-busted no-store URLs", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+	const ch = new MessageChannel();
+	const pool = new RasterPool([ch.port2]);
+	let openedPages = 0;
+
+	const opened = new Promise<void>((resolve, reject) => {
+		pool.onError = (message, code, phase) => reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+		pool.onOpened = (pageCount) => {
+			openedPages = pageCount;
+			resolve();
+		};
+	});
+
+	const worker = spawnBuiltRasterWorker({
+		wasmBytes,
+		onFetch: async (_url, _init, attempt) => {
+			if (attempt === 0) throw new TypeError("Failed to fetch");
+			if (attempt === 1) return { ok: false, status: 503, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+			if (attempt === 2) return { ok: false, status: 429, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+			return {
+				ok: true,
+				status: 200,
+				headers: new Headers({ "Content-Type": "application/wasm" }),
+				arrayBuffer: async () => wasmBytes.slice().buffer,
+			};
+		},
+		onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+	});
+	worker.send({
+		t: "init",
+		source: { kind: "blob", blob: worker.blob(pdfBytes) },
+		port: ch.port1,
+		wasmUrl: "https://example.test/pdfium.wasm",
+		sizes: { all: true },
+	});
+
+	try {
+		await opened;
+	} finally {
+		pool.dispose();
+		ch.port1.close();
+		worker.dispose();
+	}
+	assert.equal(openedPages, 1);
+	assert.equal(worker.fetchCalls.length, 4);
+	assert.equal(worker.fetchCalls[0]!.url, "https://example.test/pdfium.wasm");
+	assert.equal(worker.fetchCalls[0]!.init?.cache, undefined);
+	for (let i = 1; i <= 3; i++) {
+		assert.match(worker.fetchCalls[i]!.url, new RegExp(`^https://example\\.test/pdfium\\.wasm\\?lector-retry=${i}-`));
+		assert.equal(worker.fetchCalls[i]!.init?.cache, "no-store");
+	}
+	// Backoffs must follow the exponential retry schedule (retry 1: 125-250ms, retry 2: 250-500ms, retry 3: 500-1000ms).
+	const retryDelays = worker.scheduledDelays.filter((ms) => ms >= 100 && ms <= 1000);
+	assert.equal(retryDelays.length, 3, `expected 3 exponential backoff waits, got ${JSON.stringify(retryDelays)}`);
+	assert.ok(retryDelays[0]! >= 125 && retryDelays[0]! <= 250, `retry 1 backoff out of range: ${retryDelays[0]}`);
+	assert.ok(retryDelays[1]! >= 250 && retryDelays[1]! <= 500, `retry 2 backoff out of range: ${retryDelays[1]}`);
+	assert.ok(retryDelays[2]! >= 500 && retryDelays[2]! <= 1000, `retry 3 backoff out of range: ${retryDelays[2]}`);
+});
+
+test("built raster-worker aborts an offline pdfium.wasm wait immediately on reset and shares offline budget across warmup and init", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdfBytes = await makeTinyPdf();
+
+	// 1. Real-timer reset during an offline wait must complete immediately (< 500ms, not 15,000ms).
+	{
+		let resolveReset!: () => void;
+		const resetDone = new Promise<void>((resolve) => {
+			resolveReset = resolve;
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => false,
+			onFetch: async () => {
+				throw new TypeError("Failed to fetch");
+			},
+			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onPostMessage: (m) => {
+				if (m && typeof m === "object" && (m as { t?: string; token?: number }).t === "reset-done" && (m as { token?: number }).token === 7) {
+					resolveReset();
+				}
+			},
+		});
+		const ch = new MessageChannel();
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+		let resetGuard: ReturnType<typeof setTimeout> | undefined;
+		let elapsed = 0;
+		let offlineDelays: number[] = [];
+		try {
+			await new Promise((r) => setTimeout(r, 30));
+			const t0 = performance.now();
+			worker.send({ t: "reset", token: 7 });
+			await Promise.race([
+				resetDone,
+				new Promise<never>((_, reject) => {
+					resetGuard = setTimeout(() => reject(new Error("reset-done stalled behind offline wait")), 1000);
+				}),
+			]);
+			elapsed = performance.now() - t0;
+			offlineDelays = worker.scheduledDelays.filter((ms) => ms >= 10_000);
+		} finally {
+			if (resetGuard) clearTimeout(resetGuard);
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		assert.equal(offlineDelays.length, 1, "expected worker to actually enter the 15s offline wait before reset");
+		assert.ok(elapsed < 500, `reset-done took ${elapsed.toFixed(1)}ms instead of aborting immediately`);
+	}
+
+	// 2. Persistently offline warmup + adopted init shares one offline budget and does not re-run a second retry storm.
+	{
+		const ch = new MessageChannel();
+		const pool = new RasterPool([ch.port2]);
+		const errors: { code: string; phase: string }[] = [];
+		const failed = new Promise<void>((resolve) => {
+			pool.onError = (_msg, code, phase) => {
+				errors.push({ code, phase });
+				resolve();
+			};
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => false,
+			fastTimers: true,
+			onFetch: async () => {
+				throw new TypeError("Failed to fetch");
+			},
+			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+		});
+		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+		try {
+			await failed;
+		} finally {
+			pool.dispose();
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		const scheduledOfflineWaits = worker.scheduledDelays.filter((ms) => ms >= 5000);
+		assert.deepEqual(errors, [{ code: "wasm", phase: "engine-load" }]);
+		assert.equal(worker.fetches, 4, "offline init adopting failed warmup must not start a second 4-try storm");
+		assert.equal(scheduledOfflineWaits.length, 1, `expected exactly 1 shared offline wait, got ${scheduledOfflineWaits.length}`);
+	}
+
+	// 3. Connectivity flickering online through warmup's final rejection then dropping before init still shares the spent budget.
+	{
+		const ch = new MessageChannel();
+		const pool = new RasterPool([ch.port2]);
+		const errors: { code: string; phase: string }[] = [];
+		const failed = new Promise<void>((resolve) => {
+			pool.onError = (_msg, code, phase) => {
+				errors.push({ code, phase });
+				resolve();
+			};
+		});
+		let isOnline = false;
+		let warmupFourthFetch!: () => void;
+		const warmupSettled = new Promise<void>((resolve) => {
+			warmupFourthFetch = resolve;
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => isOnline,
+			fastTimers: true,
+			onFetch: async (_url, _init, attempt) => {
+				if (attempt === 3) {
+					isOnline = true;
+					warmupFourthFetch();
+				}
+				throw new TypeError("Failed to fetch");
+			},
+			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+		});
+		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
+		await warmupSettled;
+		await new Promise((r) => setTimeout(r, 0));
+		isOnline = false;
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+		try {
+			await failed;
+		} finally {
+			pool.dispose();
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		const scheduledOfflineWaits = worker.scheduledDelays.filter((ms) => ms >= 5000);
+		assert.deepEqual(errors, [{ code: "wasm", phase: "engine-load" }]);
+		assert.equal(worker.fetches, 4, "flickered-online warmup must still carry spent attempts into adopted init");
+		assert.equal(scheduledOfflineWaits.length, 1, `expected exactly 1 offline wait across flicker, got ${scheduledOfflineWaits.length}`);
+	}
+
+	// 4. Adopted offline warmup failure still opens when connectivity returns before init (one bounded fetch, zero extra offline waits).
+	{
+		const ch = new MessageChannel();
+		const pool = new RasterPool([ch.port2]);
+		let openedPages = 0;
+		const opened = new Promise<void>((resolve, reject) => {
+			pool.onError = (message, code, phase) => reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+			pool.onOpened = (pageCount) => {
+				openedPages = pageCount;
+				resolve();
+			};
+		});
+		let isOnline = false;
+		let warmupFourthFetch!: () => void;
+		const warmupSettled = new Promise<void>((resolve) => {
+			warmupFourthFetch = resolve;
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => isOnline,
+			fastTimers: true,
+			onFetch: async (_url, _init, attempt) => {
+				if (attempt === 3) warmupFourthFetch();
+				if (!isOnline) throw new TypeError("Failed to fetch");
+				return {
+					ok: true,
+					status: 200,
+					headers: new Headers({ "Content-Type": "application/wasm" }),
+					arrayBuffer: async () => wasmBytes.slice().buffer,
+				};
+			},
+			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+		});
+		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
+		await warmupSettled;
+		await new Promise((r) => setTimeout(r, 0));
+		isOnline = true;
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+		try {
+			await opened;
+		} finally {
+			pool.dispose();
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		const scheduledOfflineWaits = worker.scheduledDelays.filter((ms) => ms >= 5000);
+		assert.equal(openedPages, 1);
+		assert.equal(worker.fetches, 5, "reconnected init should allow one bounded fetch after exhausted offline warmup");
+		assert.equal(scheduledOfflineWaits.length, 1, `expected exactly 1 offline wait total, got ${scheduledOfflineWaits.length}`);
+	}
+
+	// 5. Adopted offline warmup failure still uses a compiled WebAssembly.Module supplied by init with zero extra fetches.
+	{
+		const compiled = await WebAssembly.compile(wasmBytes);
+		const ch = new MessageChannel();
+		const pool = new RasterPool([ch.port2]);
+		let openedPages = 0;
+		let usedCompiled = 0;
+		const opened = new Promise<void>((resolve, reject) => {
+			pool.onError = (message, code, phase) => reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+			pool.onOpened = (pageCount) => {
+				openedPages = pageCount;
+				resolve();
+			};
+		});
+		let warmupFourthFetch!: () => void;
+		const warmupSettled = new Promise<void>((resolve) => {
+			warmupFourthFetch = resolve;
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => false,
+			fastTimers: true,
+			onFetch: async (_url, _init, attempt) => {
+				if (attempt === 3) warmupFourthFetch();
+				throw new TypeError("Failed to fetch");
+			},
+			onInstantiate: async (src, imports, real) => {
+				if (src instanceof WebAssembly.Module) usedCompiled++;
+				return real(src as BufferSource, imports);
+			},
+		});
+		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
+		await warmupSettled;
+		await new Promise((r) => setTimeout(r, 0));
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			module: compiled,
+			sizes: { all: true },
+		});
+		try {
+			await opened;
+		} finally {
+			pool.dispose();
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		assert.equal(openedPages, 1);
+		assert.equal(usedCompiled, 1, "adopted init must still instantiate its supplied compiled module");
+		assert.equal(worker.fetches, 4, "init with compiled module must not issue any extra fetches");
+	}
+
+	// 6. Offline cold/lowMemory fetch runs the first attempt immediately so HTTP cache / service worker hits do not stall for 15s.
+	{
+		const ch = new MessageChannel();
+		const pool = new RasterPool([ch.port2]);
+		let openedPages = 0;
+		const opened = new Promise<void>((resolve, reject) => {
+			pool.onError = (message, code, phase) => reject(new Error(`unexpected error: ${code}/${phase}: ${message}`));
+			pool.onOpened = (pageCount) => {
+				openedPages = pageCount;
+				resolve();
+			};
+		});
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			online: () => false,
+			onFetch: async () => ({
+				ok: true,
+				status: 200,
+				headers: new Headers({ "Content-Type": "application/wasm" }),
+				arrayBuffer: async () => wasmBytes.slice().buffer,
+			}),
+			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+		});
+		const t0 = performance.now();
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdfBytes) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+			lowMemory: true,
+		});
+		let guard: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				opened,
+				new Promise<never>((_, reject) => {
+					guard = setTimeout(() => reject(new Error("offline cached pdfium.wasm stalled behind 15s offline wait")), 2000);
+				}),
+			]);
+		} finally {
+			if (guard) clearTimeout(guard);
+			pool.dispose();
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+		const elapsed = performance.now() - t0;
+		const offlineDelays = worker.scheduledDelays.filter((ms) => ms >= 1000);
+		assert.equal(openedPages, 1);
+		assert.equal(worker.fetches, 1);
+		assert.equal(worker.fetchCalls[0]!.init?.cache, undefined, "first attempt must allow HTTP cache / SW hit");
+		assert.equal(offlineDelays.length, 0, `expected zero offline waits for cached wasm, got ${offlineDelays.length}`);
+		assert.ok(elapsed < 2000, `expected immediate open from cached wasm while offline, took ${elapsed.toFixed(1)}ms`);
+	}
+
+	// 7. Reset sent while the final lowMemory cap is instantiating must not fall back to pdfiumFallbackJsUrl after abort.
+	{
+		const ch = new MessageChannel();
+		let resolveReset!: () => void;
+		const resetDone = new Promise<void>((resolve) => {
+			resolveReset = resolve;
+		});
+		const markerKey = `__lectorResetAsmFallback_${Date.now()}`;
+		(globalThis as Record<string, unknown>)[markerKey] = 0;
+		const sentinelFallbackUrl = `data:text/javascript,globalThis[${JSON.stringify(markerKey)}]++;export function asmFunc(){return {};}`;
+		let capCount = 0;
+		const worker = spawnBuiltRasterWorker({
+			wasmBytes,
+			onInstantiate: async () => {
+				capCount++;
+				if (capCount === LOW_MEMORY_CAPS.length) {
+					worker.send({ t: "reset", token: 99 });
+				}
+				throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
+			},
+			onPostMessage: (m) => {
+				if (m && typeof m === "object" && (m as { t?: string; token?: number }).t === "reset-done" && (m as { token?: number }).token === 99) {
+					resolveReset();
+				}
+			},
+		});
+		let guard: ReturnType<typeof setTimeout> | undefined;
+		try {
+			worker.send({
+				t: "init",
+				source: { kind: "blob", blob: worker.blob(pdfBytes) },
+				port: ch.port1,
+				wasmUrl: "https://example.test/pdfium.wasm",
+				pdfiumFallbackJsUrl: sentinelFallbackUrl,
+				sizes: { all: true },
+				lowMemory: true,
+			});
+			await Promise.race([
+				resetDone,
+				new Promise<never>((_, reject) => {
+					guard = setTimeout(() => reject(new Error("reset-done stalled during final-cap OOM")), 2000);
+				}),
+			]);
+			assert.equal((globalThis as Record<string, unknown>)[markerKey], 0, "aborted reset must skip pdfiumFallbackJsUrl OOM fallback");
+		} finally {
+			delete (globalThis as Record<string, unknown>)[markerKey];
+			if (guard) clearTimeout(guard);
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
+	}
 });
