@@ -2159,7 +2159,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 		};
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
-		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false) => {
+		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false, lastLane = false) => {
 			if (lowMemory) markWorker(worker, { lowMemory: true });
 			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => {
 				if (destroyed) return;
@@ -2203,7 +2203,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					port,
 					wasmUrl,
 					...(pdfiumJsUrl && { pdfiumJsUrl }),
-					...(pdfiumFallbackJsUrl && { pdfiumFallbackJsUrl }),
+					...(lowMemory && lastLane && pdfiumFallbackJsUrl && { pdfiumFallbackJsUrl }),
 					password: latestPassword,
 					sizes,
 					cacheMaxBytes: urlCacheCap,
@@ -2263,7 +2263,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}, 300);
 		}
 		/** A fresh worker for lane `i`; returns the port the core's end of that lane switches to. */
-		const restartRaster = (i: number, lowMemory: boolean) => {
+		const restartRaster = (i: number, lowMemory: boolean, lastLane = false) => {
 			const channel = new MessageChannel();
 			const { current, booted, detach } = spawn("raster", `lector-raster-${i}`, relay, (ev) => {
 				try {
@@ -2279,7 +2279,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			void booted.then((worker) => {
 				if (destroyed) return;
 				workerDetach.set(worker, detach);
-				initLane(worker, i, channel.port1, true, lowMemory);
+				initLane(worker, i, channel.port1, true, lowMemory, lastLane);
 			});
 			return channel.port2;
 		};
@@ -2427,7 +2427,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					spawnRemaining();
 					return;
 				}
-				const port = restartRaster(e.index, e.lowMemory);
+				const port = restartRaster(e.index, e.lowMemory, !!e.lastLane);
 				if (core) core.replaceRaster(e.index, port);
 				else postToCore({ t: "raster-port", index: e.index, port }, [port]);
 				return;

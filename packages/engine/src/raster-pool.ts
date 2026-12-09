@@ -108,6 +108,8 @@ interface Lane {
 	restarts: number;
 	/** started with a smaller PDFium memory ceiling */
 	lowMemory: boolean;
+	/** already restarted as the last live lowMemory lane (permitted to fall back to asm.js if all WASM caps OOM) */
+	fallbackTried: boolean;
 	/** eager base tile currently rendering on this worker right after `opened` */
 	eager: EagerTileInfo | null;
 	/** detached voluntarily for memory recycling (not a crash restart) */
@@ -131,6 +133,7 @@ const newLane = (port: MessagePort, from?: Lane): Lane => ({
 	retired: false,
 	restarts: from?.restarts ?? 0,
 	lowMemory: from?.lowMemory ?? false,
+	fallbackTried: from?.fallbackTried ?? false,
 	eager: null,
 	recycling: false,
 	restarting: from?.recycling ?? false,
@@ -220,10 +223,11 @@ export class RasterPool {
 	onPageFailed: (page: number, failure: PageFailure) => void = () => {};
 	/**
 	 * Terminate worker `index` and start a fresh one in its place (`lowMemory`:
-	 * with a smaller PDFium memory ceiling), then hand its port to `replace`.
+	 * with a smaller PDFium memory ceiling; `lastLane`: true when no other
+	 * unretired lane remains), then hand its port to `replace`.
 	 * Without it, a worker whose PDFium cannot restart retires.
 	 */
-	onRestart: ((index: number, lowMemory: boolean) => void) | null = null;
+	onRestart: ((index: number, lowMemory: boolean, lastLane: boolean) => void) | null = null;
 	/** worker `index` is no longer used: terminate it to free its memory */
 	onRetire: (index: number) => void = () => {};
 	/** failed attempts per `render:<page>` / `text:<page>` since its last success */
@@ -484,9 +488,11 @@ export class RasterPool {
 		}
 		if (target < 0) return false;
 		const lane = this.lanes[target]!;
+		const lastLane = this.isLastLane(target);
 		this.detach(lane);
 		lane.recycling = true;
-		this.onRestart(target, lane.lowMemory);
+		if (lane.lowMemory && lastLane) lane.fallbackTried = true;
+		this.onRestart(target, lane.lowMemory, lastLane);
 		return true;
 	}
 
@@ -713,16 +719,22 @@ export class RasterPool {
 			}
 	}
 
+	private isLastLane(index: number) {
+		return !this.lanes.some((l, i) => i !== index && !l.retired);
+	}
+
 	private restart(index: number, lowMemory: boolean) {
 		const lane = this.lanes[index]!;
 		if (!this.onRestart) {
 			this.retire(index);
 			return;
 		}
+		const lastLane = this.isLastLane(index);
 		this.detach(lane);
 		lane.restarts++;
 		lane.lowMemory ||= lowMemory;
-		this.onRestart(index, lane.lowMemory);
+		if (lane.lowMemory && lastLane) lane.fallbackTried = true;
+		this.onRestart(index, lane.lowMemory, lastLane);
 	}
 
 	private retire(index: number) {
@@ -769,8 +781,11 @@ export class RasterPool {
 			if (index === this.primary()) this.onError(msg.message, msg.code, msg.phase, msg.detail);
 			return;
 		}
-		if (this.lanes.some((l, i) => i !== index && !l.retired)) this.retire(index);
-		else if (memory && !lane.lowMemory && this.onRestart) this.restart(index, true);
+		const canRetryOom =
+			memory &&
+			(!lane.lowMemory || !lane.fallbackTried || (msg.phase === "document-load" && msg.code === "wasm-trap" && lane.restarts < WORKER_RESTARTS));
+		if (!this.isLastLane(index)) this.retire(index);
+		else if (canRetryOom && this.onRestart) this.restart(index, true);
 		else this.giveUp(msg, msg.code);
 		this.pump();
 		if (this.pending === 0) this.onIdle();

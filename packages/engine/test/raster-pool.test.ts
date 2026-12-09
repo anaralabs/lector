@@ -495,6 +495,102 @@ test("the last worker out of memory at boot retries with a smaller heap once, th
 	assert.deepEqual(other.errors, ["wasm"], "the original code, as before");
 });
 
+test("onRestart only sets lastLane when no sibling lane remains live", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const restarts: { index: number; lowMemory: boolean; lastLane: boolean }[] = [];
+	const retired: number[] = [];
+	const errors: string[] = [];
+	pool.onRestart = (index, lowMemory, lastLane) => restarts.push({ index, lowMemory, lastLane });
+	pool.onRetire = (index) => retired.push(index);
+	pool.onError = (_m, code) => errors.push(code);
+
+	for (const p of ports) p.reply({ t: "opened", pageCount: 4, sizes: [], info: { pageCount: 4, encrypted: false, hasForm: false } });
+
+	// Lane 1 hits an unrecoverable OOM trap while lane 0 is still live: replacement must NOT get lastLane=true.
+	ports[1]!.reply({ t: "error", message: "oom", code: "wasm-trap", phase: "render", page: 0, recovered: false, trap: "oom" });
+	assert.deepEqual(restarts, [{ index: 1, lowMemory: true, lastLane: false }]);
+	assert.deepEqual(retired, []);
+
+	// If replacement lane 1 then OOMs on load while lane 0 is still live, lane 1 retires (healthy WASM lane 0 keeps going).
+	const repl1 = new FakePort();
+	pool.replace(1, repl1 as unknown as MessagePort);
+	repl1.reply({ t: "error", message: "oom", code: "wasm", phase: "engine-load", trap: "oom" });
+	assert.deepEqual(retired, [1]);
+	assert.deepEqual(errors, []);
+
+	// Now lane 0 is the last live lane: an OOM trap on lane 0 restarts with lastLane=true.
+	ports[0]!.reply({ t: "error", message: "oom", code: "wasm-trap", phase: "render", page: 0, recovered: false, trap: "oom" });
+	assert.deepEqual(restarts, [
+		{ index: 1, lowMemory: true, lastLane: false },
+		{ index: 0, lowMemory: true, lastLane: true },
+	]);
+});
+
+test("a lowMemory replacement whose sibling retires before its load OOMs gets one lastLane fallback restart", () => {
+	const ports = [new FakePort(), new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const restarts: { index: number; lowMemory: boolean; lastLane: boolean }[] = [];
+	const retired: number[] = [];
+	const errors: string[] = [];
+	pool.onRestart = (index, lowMemory, lastLane) => restarts.push({ index, lowMemory, lastLane });
+	pool.onRetire = (index) => retired.push(index);
+	pool.onError = (_m, code) => errors.push(code);
+
+	for (const p of ports) p.reply({ t: "opened", pageCount: 4, sizes: [], info: { pageCount: 4, encrypted: false, hasForm: false } });
+
+	// Lane 1 restarts lowMemory while lane 0 is still live (lastLane=false, fallbackTried=false).
+	ports[1]!.reply({ t: "error", message: "oom", code: "wasm-trap", phase: "render", page: 0, recovered: false, trap: "oom" });
+	const repl1 = new FakePort();
+	pool.replace(1, repl1 as unknown as MessagePort);
+
+	// Sibling lane 0 retires before lane 1's load OOM arrives.
+	ports[0]!.reply({ t: "error", message: "oom", code: "wasm", phase: "engine-load", trap: "oom" });
+	assert.deepEqual(retired, [0]);
+
+	// Lane 1 is now the last live lane and has not yet tried lastLane fallback -> gets one restart with lastLane=true.
+	repl1.reply({ t: "error", message: "oom", code: "wasm", phase: "engine-load", trap: "oom" });
+	assert.deepEqual(restarts, [
+		{ index: 1, lowMemory: true, lastLane: false },
+		{ index: 1, lowMemory: true, lastLane: true },
+	]);
+	assert.deepEqual(errors, []);
+
+	// If that lastLane fallback attempt also OOMs, the pool gives up (no infinite loop).
+	const repl1Fallback = new FakePort();
+	pool.replace(1, repl1Fallback as unknown as MessagePort);
+	repl1Fallback.reply({ t: "error", message: "oom", code: "wasm", phase: "engine-load", trap: "oom" });
+	assert.deepEqual(errors, ["wasm"]);
+});
+
+test("last-lane startOver() wasm-trap OOM gets a bounded fresh-worker retry and then gives up", () => {
+	const ports = [new FakePort()];
+	const pool = new RasterPool(ports as unknown as MessagePort[]);
+	const restarts: { index: number; lowMemory: boolean; lastLane: boolean }[] = [];
+	const errors: string[] = [];
+	pool.onRestart = (index, lowMemory, lastLane) => restarts.push({ index, lowMemory, lastLane });
+	pool.onError = (_m, code) => errors.push(code);
+
+	// Boot OOM -> lowMemory restart #1 (fallbackTried=true, restarts=1).
+	ports[0]!.reply({ t: "error", message: "oom", code: "wasm", phase: "engine-load", trap: "oom" });
+	const r1 = new FakePort();
+	pool.replace(0, r1 as unknown as MessagePort);
+
+	// Capped WASM boots, tryOpen traps, startOver() OOMs -> bounded fresh-worker restart #2 (restarts=2).
+	r1.reply({ t: "error", message: "oom", code: "wasm-trap", phase: "document-load", trap: "oom" });
+	assert.deepEqual(restarts, [
+		{ index: 0, lowMemory: true, lastLane: true },
+		{ index: 0, lowMemory: true, lastLane: true },
+	]);
+	assert.deepEqual(errors, []);
+
+	// If restart #2 also fails document-load wasm-trap OOM, pool gives up (restarts === WORKER_RESTARTS).
+	const r2 = new FakePort();
+	pool.replace(0, r2 as unknown as MessagePort);
+	r2.reply({ t: "error", message: "oom", code: "wasm-trap", phase: "document-load", trap: "oom" });
+	assert.deepEqual(errors, ["wasm-trap"]);
+});
+
 test("a document that cannot be opened is still reported once, by the first worker", () => {
 	const { ports, errors, retired } = bootSetup(2);
 	const fail = (port: FakePort) => port.reply({ t: "error", message: "PDFium could not open the document (format)", code: "parse", phase: "document-load" });

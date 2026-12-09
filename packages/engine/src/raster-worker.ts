@@ -1315,8 +1315,6 @@ let sharedModuleUsed = false;
 
 /** set where WebAssembly is off (or after a lowMemory worker falls back on OOM): PDFium runs from this plain-JS build */
 let pdfiumJsUrl: string | undefined;
-/** optional plain-JS fallback URL used only when a lowMemory worker exhausts every WASM cap with OOM */
-let pdfiumFallbackJsUrl: string | undefined;
 /** PDFium pre-instantiated during standby warmup before any document arrived */
 let warmed: { wasmUrl: string; pdfiumJsUrl: string | undefined; ready: Promise<Pdfium> } | null = null;
 
@@ -1332,7 +1330,7 @@ function loadPdfium(
 	wasmUrl: string,
 	compiled?: WebAssembly.Module,
 	jsUrl: string | undefined = pdfiumJsUrl,
-	fallbackJsUrl: string | undefined = pdfiumFallbackJsUrl,
+	fallbackJsUrl?: string,
 ): Promise<Pdfium> {
 	return new Promise<Pdfium>((resolve, reject) => {
 		init({
@@ -1464,7 +1462,6 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	};
 	wasmUrl = msg.wasmUrl;
 	pdfiumJsUrl = msg.pdfiumJsUrl;
-	pdfiumFallbackJsUrl = msg.pdfiumFallbackJsUrl;
 	try {
 		const t0 = performance.now();
 		if (msg.lowMemory) memoryCap = LOW_MEMORY_PAGES;
@@ -1476,13 +1473,13 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 			} catch {
 				pause = fileAccess = sizeBuf = destBuf = 0;
 				reportedBloat = false;
-				P = await loadPdfium(msg.wasmUrl, msg.module, msg.pdfiumJsUrl, msg.pdfiumFallbackJsUrl);
+				P = await loadPdfium(msg.wasmUrl, msg.module, msg.pdfiumJsUrl);
 				P.PDFiumExt_Init();
 			}
 		} else {
 			pause = fileAccess = sizeBuf = destBuf = 0;
 			reportedBloat = false;
-			P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module, msg.pdfiumJsUrl, msg.pdfiumFallbackJsUrl);
+			P = await loadPdfium(msg.wasmUrl, memoryCap ? undefined : msg.module, msg.pdfiumJsUrl, memoryCap ? msg.pdfiumFallbackJsUrl : undefined);
 			P.PDFiumExt_Init();
 		}
 		if (epoch !== activeEpoch) return;
@@ -1580,7 +1577,7 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			noteIcons.clear();
 			imageBoxes.clear();
 			rangeRead = cancelled = false;
-			pendingPassword = openedPassword = sizeHint = eagerConfig = pdfiumFallbackJsUrl = undefined;
+			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
 			if (P && !memoryCap) warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P) };
 			resetDepth--;
 			self.postMessage({ t: "reset-done", token });
