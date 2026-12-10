@@ -1488,3 +1488,101 @@ test("openUrl and prefetchPageFromXref fetch the /SMask and /Mask streams of ima
 		},
 	);
 });
+
+test("prefetchPageFromXref includes a mask in a bridged <=32 KiB gap without extra network fetches", async () => {
+	// Place a trailing sibling page dict (missingDicts) at 16 KiB-aligned G, Page 2's /SMask at
+	// G + 16 KiB, and Page 2's Image XObject (missingRes) at G + 32 KiB. `store.ensure(toFetch)`
+	// bridges the 16 KiB gap in one Range request without touching G + 16 KiB, so imageMasks must
+	// check known/touched rather than store.hasSpan() or jump.runs will omit the already-fetched mask.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const parts: Uint8Array[] = [];
+	const offsets = new Map<number, number>();
+	let cur = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cur += b.length;
+	};
+	const padTo = (target: number) => {
+		if (target > cur) push(new Uint8Array(target - cur).fill(0x20));
+	};
+	const addObj = (num: number, body: Uint8Array | string) => {
+		offsets.set(num, cur);
+		push(enc(`${num} 0 obj\n`));
+		push(typeof body === "string" ? enc(body) : body);
+		push(enc("\nendobj\n"));
+	};
+	const stream = (dict: string, size: number) =>
+		new Uint8Array([...enc(`<< ${dict} /Length ${size} >>\nstream\n`), ...new Uint8Array(size), ...enc("\nendstream")]);
+
+	push(enc("%PDF-1.7\n"));
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	addObj(2, "<< /Type /Pages /Count 4 /Kids [3 0 R 8 0 R 30 0 R 31 0 R] >>");
+	addObj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+	addObj(4, stream("", 64));
+	addObj(30, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+	// Put a 2 MiB spacer so Page 2's objects live strictly outside the initial head/tail seeds.
+	addObj(50, stream("", 2 * 1024 * 1024));
+	addObj(8, "<< /Type /Page /Parent 2 0 R /Contents 9 0 R /Resources << /XObject << /Im1 10 0 R >> >> >>");
+	addObj(9, "<< /Length 8 >>\nstream\n/Im1 Do\n\nendstream");
+	// Wrap 10 images (> MAX_FORM_PROBES_NESTED = 8) so Mask 200 is discovered by imageMasks(), not pagePathResources().
+	const xrefs = Array.from({ length: 10 }, (_, i) => `/I${i} ${100 + i} 0 R`).join(" ");
+	addObj(10, `<< /Type /XObject /Subtype /Form /Resources << /XObject << ${xrefs} >> >> /Length 4 >>\nstream\nabcd\nendstream`);
+	// Separate obj 10 from G with a real xref object (>64 KiB) so sortedBounds bounds obj 10 tightly and path.spans does not bridge into G.
+	addObj(51, stream("", 128 * 1024));
+	const G = Math.ceil(cur / 16384) * 16384;
+	padTo(G);
+	// G + 0 KiB: Page 4 dict (index 3 = target+2 on jump to page 1; in missingDicts, not seeded on page 0 open).
+	addObj(31, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+	// G + 16 KiB: Mask 200 sitting strictly in the 16 KiB gap between missingDicts (G) and missingRes (G + 32 KiB).
+	padTo(G + 16384);
+	addObj(200, stream("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray", 4 * 1024));
+	// G + 32 KiB: Page 2's 10 Image XObjects (in missingRes); put /SMask 200 0 R on image 109 (index 9 >= MAX_FORM_PROBES_NESTED)
+	// so Mask 200 is discovered by imageMasks() after store.ensure(toFetch), not by pagePathResources().
+	padTo(G + 32768);
+	for (let i = 0; i < 9; i++) addObj(100 + i, stream("/Type /XObject /Subtype /Image /Width 8 /Height 8", 4 * 1024));
+	addObj(109, stream("/Type /XObject /Subtype /Image /Width 8 /Height 8 /SMask 200 0 R", 20 * 1024));
+	// Large spacer so total size > RACE_FILE_MAX (32 MiB).
+	addObj(52, stream("", RACE_FILE_MAX));
+	const xrefAt = cur;
+	const maxObj = Math.max(...offsets.keys());
+	let xrefStr = `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) xrefStr += `${String(offsets.get(i) ?? 0).padStart(10, "0")} 00000 ${offsets.has(i) ? "n" : "f"} \n`;
+	xrefStr += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	push(enc(xrefStr));
+	const pdfBytes = new Uint8Array(cur);
+	let off = 0;
+	for (const p of parts) {
+		pdfBytes.set(p, off);
+		off += p.length;
+	}
+	const maskGranule = Math.floor(offsets.get(200)! / 16384) * 16384;
+	assert.equal(maskGranule, G + 16384);
+
+	const requests: [number, number][] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const [start, last] = parseRange(new Headers(init?.headers).get("Range"))!;
+			const end = Math.min(last, pdfBytes.length - 1);
+			requests.push([start, end]);
+			return new Response(pdfBytes.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${pdfBytes.length}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const opened = await openUrl("https://example.test/bridged-mask.pdf", true, true, 0, new AbortController().signal, { requests: 0, firstByteAt: 0, bytes: 0 }, pdfBytes.length);
+			assert.ok("seeds" in opened && opened.rangeXref);
+			const xr = opened.rangeXref!;
+			for (const [s, b] of opened.seeds) markKnownGranules(xr.known, s, b.length, xr.length, xr.pages);
+			assert.equal(xr.known.has(maskGranule), false, "mask granule must not be known before jumping to page 2");
+
+			const reqsBeforeJump = requests.length;
+			const jump = await prefetchPageFromXref(xr, "https://example.test/bridged-mask.pdf", 1, { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+			assert.equal(jump.complete, true);
+			const coversMask = jump.runs.some(([s, b]) => s <= maskGranule && s + b.length >= maskGranule + 16384);
+			assert.equal(coversMask, true, "mask granule bridged by store.ensure(toFetch) must still be returned in jump.runs");
+			const maskReqs = requests.slice(reqsBeforeJump).filter(([s, e]) => s <= maskGranule && e >= maskGranule);
+			assert.equal(maskReqs.length, 1, `bridged mask granule must be fetched once with its neighbors, not re-fetched: ${JSON.stringify(maskReqs)}`);
+		},
+	);
+});

@@ -903,7 +903,7 @@ export async function prefetchPageFromXref(
 		for (const [s, e] of missingDicts) touchSpan(s, e, false);
 		for (const [s, e] of missingRes) touchSpan(s, e, false);
 		if (!signal.aborted) {
-			const masks = filterMissingSpans(imageMasks(store, rangeXref, path, rangeXref.known), rangeXref.known, rangeXref.length);
+			const masks = filterMissingSpans(imageMasks(store, rangeXref, path, rangeXref.known, touched), rangeXref.known, rangeXref.length);
 			if (masks.length && !signal.aborted) {
 				await store.ensure(masks);
 				for (const [s, e] of masks) touchSpan(s, e, false);
@@ -1214,8 +1214,11 @@ function knownHasSpan(known: Set<number>, start: number, end: number, length: nu
 }
 
 /** Soft masks of the page's images whose dictionaries `store` holds: one more parallel round instead of PDFium's one synchronous request per mask while drawing. */
-function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResources, known?: Set<number>): [number, number][] {
+function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResources, known?: Set<number>, touched?: Set<number>): [number, number][] {
 	if (!rangeXref.sortedBounds || !path.xobjects?.length || !(path.bytesLeft && path.bytesLeft > 0)) return [];
+	const has = known
+		? (s: number, e: number) => knownHasSpan(known, s, e, store.length) || (touched !== undefined && knownHasSpan(touched, s, e, store.length))
+		: (s: number, e: number) => store.hasSpan(s, e);
 	return imageMaskSpans(
 		rangeXref.xref,
 		path.xobjects,
@@ -1224,7 +1227,7 @@ function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResou
 		(s, e) => store.bytes(s, e),
 		path.bytesLeft,
 		undefined,
-		(s, e) => store.hasSpan(s, e) || (known !== undefined && knownHasSpan(known, s, e, store.length)),
+		has,
 	);
 }
 
