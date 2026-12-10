@@ -88,6 +88,8 @@ export class Canvas2DCompositor implements Compositor {
 	}
 
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, gamma = 1, baked = false): Bitmap | null {
+		// A short buffer would throw a RangeError below and take the compositor down with it.
+		if (pixels instanceof Uint8Array && pixels.byteLength < w * h * 4) return null;
 		this.textureBytes += w * h * 4;
 		if (baked && !(pixels instanceof Uint8Array)) return { w, h, src: pixels, raw: false, toned: null, toneKey: "" };
 		const plain = surface(w, h);

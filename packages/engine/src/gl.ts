@@ -303,6 +303,8 @@ export class GLCompositor implements Compositor {
 
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, _gamma?: number): WebGLTexture | null {
 		const gl = this.gl;
+		// texSubImage2D rejects a short buffer and would leave an uninitialised texture.
+		if (pixels instanceof Uint8Array && pixels.byteLength < w * h * 4) return null;
 		const canPool = w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && !this.lost && !gl.isContextLost();
 		const pooled = canPool ? this.tilePool.pop() : undefined;
 		const bytes = w * h * 4;

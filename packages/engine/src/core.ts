@@ -543,6 +543,9 @@ const RIPPLE_MS = 1000;
 const FLASH_MS = 1200;
 
 const easeOutCubic = (t: number) => 1 - (1 - t) ** 3;
+/** Pixels that fill a w x h tile exactly: a shorter buffer throws in the 2D upload (RangeError), and any other size smears. */
+const fitsTile = (pixels: Uint8Array | ImageBitmap, w: number, h: number) =>
+	pixels instanceof Uint8Array ? pixels.byteLength === w * h * 4 : pixels.width === w && pixels.height === h;
 const PAGE_EDGE: Color = [0, 0, 0, 0.12];
 const WHITE: Color = [1, 1, 1, 1];
 
@@ -1038,6 +1041,7 @@ export class ViewerCore {
 			this.disposed ||
 			res.failed ||
 			!pixels ||
+			!fitsTile(pixels, res.w, res.h) ||
 			res.page < 0 ||
 			res.page >= this.pages.length ||
 			this.estimated[res.page] ||
@@ -1067,8 +1071,13 @@ export class ViewerCore {
 		}
 		tile.loading = false;
 		this.placeholders.delete(tile);
-		if (tile.tex || tile.arrived) {
+		if (tile.tex || tile.arrived || tile.w !== res.w || tile.h !== res.h) {
 			this.release(pixels, true);
+			// A tile of another size under this key renders on its own.
+			if (!tile.tex && !tile.arrived && !tile.failed) {
+				this.placeholders.add(tile);
+				this.requestFrame();
+			}
 			return;
 		}
 		this.tileMs.push(res.ms);
@@ -3619,8 +3628,19 @@ export class ViewerCore {
 			}
 			if (this.tileLog.length < 5000) this.tileLog.push({ page, base: scale <= this.baseScale(page), ms: r.ms, waitMs: performance.now() - asked });
 			const pixels = r.bitmap ?? new Uint8Array(r.buf!);
+			if (!fitsTile(pixels, w, h)) {
+				// The worker answered with the wrong size: blank rather than crash the compositor.
+				this.release(pixels, true);
+				if (this.tiles.get(key) === tile && !tile.tex && !tile.arrived) {
+					tile.failed = true;
+					this.placeholders.delete(tile);
+				}
+				this.requestFrame();
+				return;
+			}
+			// The pool answers the first request for a key: the tile there now may have been made again at another size.
 			const live = this.tiles.get(key);
-			const target = live && !live.tex && !live.arrived && !live.failed && tag === this.bakeTag() ? live : null;
+			const target = live && !live.tex && !live.arrived && !live.failed && live.w === w && live.h === h && tag === this.bakeTag() ? live : null;
 			if (!target) {
 				this.release(pixels, true);
 				if (live === tile && tag !== this.bakeTag() && !tile.tex) this.dropTile(tile);
@@ -3841,6 +3861,11 @@ export class ViewerCore {
 			tile.arrived = false;
 			if (this.tiles.get(tile.key) !== tile || tile.tex) {
 				this.release(pixels, true);
+				continue;
+			}
+			if (!fitsTile(pixels, tile.w, tile.h)) {
+				this.release(pixels, true);
+				if (!tile.failed && !tile.loading) this.placeholders.add(tile);
 				continue;
 			}
 			tile.tex = this.gl.upload(pixels, tile.w, tile.h, this.opts.gamma, baked);

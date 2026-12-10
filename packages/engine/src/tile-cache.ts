@@ -170,7 +170,8 @@ export class TileCache {
 	put(page: number, scale: number, pixels: Uint8Array | ImageBitmap, w: number, h: number, variant = "", ownBitmap = false) {
 		const key = `${page}|${scale}|${w}|${h}${variant}`;
 		// queued while the database opens too; `disable` drops the queue if it never does
-		if (this.off || this.keys.has(key) || this.writing.has(key)) {
+		// (pixels that do not fill w x h would throw in `encode` and switch the cache off)
+		if (this.off || this.keys.has(key) || this.writing.has(key) || (pixels instanceof Uint8Array && pixels.byteLength !== w * h * 4)) {
 			if (ownBitmap && typeof ImageBitmap !== "undefined" && pixels instanceof ImageBitmap) pixels.close();
 			return;
 		}

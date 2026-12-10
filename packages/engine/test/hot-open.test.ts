@@ -126,6 +126,8 @@ function spawnBuiltRasterWorker(
 	hooks?: {
 		createImageBitmap?: (src: unknown) => Promise<unknown>;
 		ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
+		/** pass `undefined` for a worker without FileReaderSync (Safari Lockdown Mode) */
+		FileReaderSync?: unknown;
 	},
 ) {
 	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
@@ -215,7 +217,7 @@ function spawnBuiltRasterWorker(
 		fakeFetch,
 		fakeWebAssembly,
 		TrackedMessageChannel,
-		FakeFileReaderSync,
+		hooks && "FileReaderSync" in hooks ? hooks.FileReaderSync : FakeFileReaderSync,
 		{ ...console, error: () => {} },
 		fakeSelf.location,
 		((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
@@ -625,6 +627,51 @@ test("built raster-worker closes orphaned ImageBitmap and avoids closed-port wri
 		assert.equal(worker.instantiations, 1, "mid-bake reset must preserve warm PDFium instance");
 	} finally {
 		for (const p of portsToClose) p.close();
+		worker.dispose();
+	}
+});
+
+test("built raster-worker opens a Blob, renders and extracts text where workers have no FileReaderSync", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdf = await makePdf(3, "NoSyncReader");
+	const worker = spawnBuiltRasterWorker(wasmBytes, { FileReaderSync: undefined });
+	const ch = new MessageChannel();
+	try {
+		const seen: Record<string, unknown>[] = [];
+		const done = new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("timed out")), 10_000);
+			ch.port2.onmessage = (ev) => {
+				const d = ev.data as Record<string, unknown>;
+				seen.push(d);
+				if (d.t === "error") {
+					clearTimeout(timer);
+					reject(new Error(String(d.message)));
+				}
+				if (d.t === "eager-tile") ch.port2.postMessage({ t: "text", id: 7, page: 2, images: false });
+				if (d.t === "text" && d.id === 7) {
+					clearTimeout(timer);
+					resolve(String.fromCodePoint(...(d.codes as Uint32Array)));
+				}
+			};
+		});
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdf) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+			eagerTile: { page: 0, bakeTag: "" },
+		});
+		const text = await done;
+		const opened = seen.find((d) => d.t === "opened")!;
+		assert.equal(opened.pageCount, 3);
+		const eager = seen.find((d) => d.t === "eager-tile")!;
+		assert.equal(eager.failed, undefined);
+		assert.equal((eager.buf as ArrayBuffer).byteLength, (eager.w as number) * (eager.h as number) * 4);
+		assert.match(text, /NoSyncReader page 3/);
+	} finally {
+		ch.port1.close();
+		ch.port2.close();
 		worker.dispose();
 	}
 });
