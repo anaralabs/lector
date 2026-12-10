@@ -1461,6 +1461,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	const queue: (ToRaster | EagerJob)[] = [];
 	activeQueue = queue;
 	let running = false;
+	let opening = true;
 	const runLoop = async () => {
 		for (let m = queue.shift(); m && epoch === activeEpoch; m = queue.shift()) {
 			op = m.t;
@@ -1541,8 +1542,8 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 			}
 			return;
 		}
-		// Before pdfium is ready the password waits for the first open.
-		if (m.t === "unlock" && !P) {
+		// Before the first open attempt starts (WASM load or async blob read), the password waits for loadDocument.
+		if (m.t === "unlock" && (!P || opening)) {
 			pendingPassword = m.password;
 			return;
 		}
@@ -1625,6 +1626,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	}
 	await readBlobWhole();
 	if (epoch !== activeEpoch) return;
+	opening = false;
 	await loadDocument(pendingPassword ?? msg.password);
 }
 
