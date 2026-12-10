@@ -595,6 +595,10 @@ export interface PagePathResources {
 	offsets: number[];
 	/** coalesced `[start, end]` byte spans for the target page's `/Contents` and `/XObject` streams */
 	spans: [number, number][];
+	/** the page's XObjects: once `spans` arrived, `imageMaskSpans` reads their dictionaries for the masks no header probe found */
+	xobjects?: number[];
+	/** what `spans` left of `maxBytes` */
+	bytesLeft?: number;
 }
 
 const DEFAULT_MAX_RESOURCE_BYTES = 12 * 1024 * 1024;
@@ -1589,5 +1593,58 @@ export async function pagePathResources(
 		}
 	}
 	await precedingDone;
-	return { offsets: walked.offsets, spans };
+	return { offsets: walked.offsets, spans, xobjects: [...visitedXObj], bytesLeft: Math.max(0, maxBytes - total) };
+}
+
+/** bytes read at an image's offset for its dictionary */
+const IMAGE_DICT_BYTES = 4096;
+const MASK_KEYS = new Set(["SMask", "Mask"]);
+
+/**
+ * The `/SMask` and `/Mask` streams of the images among `ids` whose
+ * dictionaries `cached` already holds, minus masks it holds too. The page walk
+ * reads image headers only for the first few XObjects of a resource dict (and
+ * none in a nested Form with many), so PDFium would otherwise read each mask
+ * with its own synchronous request while drawing the page.
+ */
+export function imageMaskSpans(
+	xref: ParsedXref,
+	ids: Iterable<number>,
+	sortedBounds: number[],
+	fileLength: number,
+	cached: (start: number, end: number) => Uint8Array | null,
+	maxBytes: number,
+	maxSingleBytes = DEFAULT_MAX_SINGLE_RESOURCE_BYTES,
+	hasCached?: (start: number, end: number) => boolean,
+): [number, number][] {
+	if (!(maxBytes > 0)) return [];
+	const spans: [number, number][] = [];
+	const seen = new Set<number>();
+	const spanOf = (num: number): [number, number] | null => {
+		const off = xref.offsets.get(num);
+		const end = off === undefined ? null : nextBoundAfter(sortedBounds, off, fileLength);
+		return end === null ? null : [off!, end];
+	};
+	const read = new Set<number>();
+	for (const id of ids) {
+		if (read.has(id)) continue;
+		// as many dictionaries as the page walk keeps XObjects, and their masks
+		if (read.add(id).size > MAX_XOBJECT_REFS * 2) break;
+		const span = spanOf(id);
+		const raw = span && cached(span[0], Math.min(span[1], span[0] + IMAGE_DICT_BYTES));
+		const text = raw ? objectText(raw, id) : null;
+		const head = text ? extractDict(text) : null;
+		if (!head || !/\/Subtype\s*\/Image\b/.test(stripStrings(head.dict))) continue;
+		const fields = scanTopLevelDict(head.dict, MASK_KEYS);
+		for (const key of MASK_KEYS) {
+			const ref = fields.get(key)?.ref;
+			if (ref === undefined || seen.has(ref)) continue;
+			seen.add(ref);
+			const mask = spanOf(ref);
+			if (!mask || mask[1] - mask[0] > maxSingleBytes) continue;
+			const isCached = hasCached ? hasCached(mask[0], mask[1]) : Boolean(cached(mask[0], mask[1]));
+			if (!isCached) spans.push(mask);
+		}
+	}
+	return coalesceSpans(spans, DEFAULT_COALESCE_GAP, maxBytes);
 }
