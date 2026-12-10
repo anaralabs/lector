@@ -1615,7 +1615,9 @@ export function imageMaskSpans(
 	cached: (start: number, end: number) => Uint8Array | null,
 	maxBytes: number,
 	maxSingleBytes = DEFAULT_MAX_SINGLE_RESOURCE_BYTES,
+	hasCached?: (start: number, end: number) => boolean,
 ): [number, number][] {
+	if (!(maxBytes > 0)) return [];
 	const spans: [number, number][] = [];
 	const seen = new Set<number>();
 	const spanOf = (num: number): [number, number] | null => {
@@ -1639,7 +1641,9 @@ export function imageMaskSpans(
 			if (ref === undefined || seen.has(ref)) continue;
 			seen.add(ref);
 			const mask = spanOf(ref);
-			if (mask && mask[1] - mask[0] <= maxSingleBytes && !cached(mask[0], mask[1])) spans.push(mask);
+			if (!mask || mask[1] - mask[0] > maxSingleBytes) continue;
+			const isCached = hasCached ? hasCached(mask[0], mask[1]) : Boolean(cached(mask[0], mask[1]));
+			if (!isCached) spans.push(mask);
 		}
 	}
 	return coalesceSpans(spans, DEFAULT_COALESCE_GAP, maxBytes);

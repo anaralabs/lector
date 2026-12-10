@@ -1535,3 +1535,34 @@ test("imageMaskSpans stays fast on 30k ids and oversized or 16k-token image dict
 	assert.ok(spans.length <= 1);
 	assert.ok(ms < 250, `imageMaskSpans took ${ms.toFixed(1)}ms`);
 });
+
+test("imageMaskSpans short-circuits when maxBytes <= 0 and uses hasCached without reading full mask bytes", () => {
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 0 /Kids [] >>"],
+		[10, `<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /SMask 20 0 R /Mask 999 0 R /Length 4 >>\nstream\nabcd\nendstream`],
+		[20, `<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /Length 4000 >>\nstream\n${"m".repeat(4000)}\nendstream`],
+	];
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const bounds = buildSortedBounds(xref, bytes.length, startxref);
+	const maskOff = offsets.get(20)!;
+	let readCalls = 0;
+	let maskBytesRead = false;
+	const cached = (s: number, e: number) => {
+		readCalls++;
+		if (s === maskOff) maskBytesRead = true;
+		return bytes.subarray(s, e);
+	};
+	// Zero budget must return immediately without touching cached().
+	assert.deepEqual(imageMaskSpans(xref, [10], bounds, bytes.length, cached, 0), []);
+	assert.equal(readCalls, 0);
+	// With hasCached provided, full mask bytes must never be read via cached(), and dangling /Mask 999 0 R must not throw.
+	const uncachedRes = imageMaskSpans(xref, [10], bounds, bytes.length, cached, 1 << 20, undefined, () => false);
+	assert.equal(uncachedRes.length, 1);
+	assert.equal(maskBytesRead, false);
+	const cachedRes = imageMaskSpans(xref, [10], bounds, bytes.length, cached, 1 << 20, undefined, () => true);
+	assert.deepEqual(cachedRes, []);
+	assert.equal(maskBytesRead, false);
+});

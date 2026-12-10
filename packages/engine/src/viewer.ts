@@ -630,14 +630,27 @@ class SeedBlocks {
 		await Promise.all([head, rest]);
 	}
 
-	bytes(start: number, end: number): Uint8Array | null {
-		if (start < 0 || start >= this.length) return null;
+	get aborted(): boolean {
+		return !!this.signal?.aborted;
+	}
+
+	hasSpan(start: number, end: number): boolean {
+		if (start < 0 || start >= this.length) return false;
 		end = Math.min(end, this.length);
-		if (end <= start) return null;
-		const out = new Uint8Array(end - start);
+		if (end <= start) return false;
 		for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
 			const b = this.blocks.get(s);
-			if (!b) return null;
+			if (!b || s + b.length < Math.min(end, s + RANGE_GRANULE)) return false;
+		}
+		return true;
+	}
+
+	bytes(start: number, end: number): Uint8Array | null {
+		if (!this.hasSpan(start, end)) return null;
+		end = Math.min(end, this.length);
+		const out = new Uint8Array(end - start);
+		for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
+			const b = this.blocks.get(s)!;
 			const from = Math.max(start, s);
 			const to = Math.min(end, s + b.length);
 			out.set(b.subarray(from - s, to - s), from - start);
@@ -889,11 +902,13 @@ export async function prefetchPageFromXref(
 		await store.ensure(toFetch);
 		for (const [s, e] of missingDicts) touchSpan(s, e, false);
 		for (const [s, e] of missingRes) touchSpan(s, e, false);
-		const masks = filterMissingSpans(imageMasks(store, rangeXref, path), rangeXref.known, rangeXref.length);
-		if (masks.length && !signal.aborted) {
-			await store.ensure(masks);
-			for (const [s, e] of masks) touchSpan(s, e, false);
-			toFetch.push(...masks);
+		if (!signal.aborted) {
+			const masks = filterMissingSpans(imageMasks(store, rangeXref, path, rangeXref.known), rangeXref.known, rangeXref.length);
+			if (masks.length && !signal.aborted) {
+				await store.ensure(masks);
+				for (const [s, e] of masks) touchSpan(s, e, false);
+				toFetch.push(...masks);
+			}
 		}
 	}
 	// Re-record page-path granules in reverse order so the root /Pages and path ancestors stay MRU
@@ -1180,16 +1195,37 @@ async function prefetchPagePath(
 		}
 	}
 	await store.ensure(fetchSpans);
-	const masks = imageMasks(store, rangeXref, path);
-	if (masks.length) await store.ensure(masks);
+	if (!store.aborted) {
+		const masks = imageMasks(store, rangeXref, path);
+		if (masks.length && !store.aborted) await store.ensure(masks);
+	}
 	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
 	return { whole: null, rangeXref };
 }
 
+function knownHasSpan(known: Set<number>, start: number, end: number, length: number): boolean {
+	if (start < 0 || start >= length) return false;
+	end = Math.min(end, length);
+	if (end <= start) return false;
+	for (let s = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
+		if (!known.has(s)) return false;
+	}
+	return true;
+}
+
 /** Soft masks of the page's images whose dictionaries `store` holds: one more parallel round instead of PDFium's one synchronous request per mask while drawing. */
-function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResources): [number, number][] {
-	if (!rangeXref.sortedBounds || !path.xobjects?.length) return [];
-	return imageMaskSpans(rangeXref.xref, path.xobjects, rangeXref.sortedBounds, store.length, (s, e) => store.bytes(s, e), path.bytesLeft ?? 0);
+function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResources, known?: Set<number>): [number, number][] {
+	if (!rangeXref.sortedBounds || !path.xobjects?.length || !(path.bytesLeft && path.bytesLeft > 0)) return [];
+	return imageMaskSpans(
+		rangeXref.xref,
+		path.xobjects,
+		rangeXref.sortedBounds,
+		store.length,
+		(s, e) => store.bytes(s, e),
+		path.bytesLeft,
+		undefined,
+		(s, e) => store.hasSpan(s, e) || (known !== undefined && knownHasSpan(known, s, e, store.length)),
+	);
 }
 
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
