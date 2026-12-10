@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { coalesceSpans, findStartxref, mergeXref, pagePathObjects, pagePathResources, parseXref, parseXrefAsync } from "../src/xref.ts";
+import { buildSortedBounds, coalesceSpans, findStartxref, imageMaskSpans, mergeXref, nextBoundAfter, pagePathObjects, pagePathResources, parseXref, parseXrefAsync } from "../src/xref.ts";
 
 /** A minimal PDF: objects as [num, body], written in order, with a classic xref table. */
 function pdf(objects: [number, string][], root: number) {
@@ -1465,4 +1465,73 @@ test("pagePathObjects expands 3-level balanced preceding /Pages subtrees and bou
 	assert.ok(truncPath && truncPath.includes(truncDoc.offsets.get(targetPid)!));
 	// 2 initial reads (Catalog + Root /Pages) + 128 capped frontier full reads = 130 (would be 132 uncapped).
 	assert.equal(fullReads, 130, `truncated 130-sibling frontier must cap full reads at 128 (+2 root reads = 130, got ${fullReads})`);
+});
+
+test("imageMaskSpans finds /SMask and /Mask streams of cached image dictionaries, skipping cached masks, non-images and the budget overflow", () => {
+	const img = (extra: string) => `<< /Type /XObject /Subtype /Image /Width 4 /Height 4 ${extra} /Length 16 >>\nstream\n${"i".repeat(16)}\nendstream`;
+	const mask = `<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray /Length 4000 >>\nstream\n${"m".repeat(4000)}\nendstream`;
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 0 /Kids [] >>"],
+		[10, img("/SMask 20 0 R")],
+		[11, img("/Mask 21 0 R")],
+		// a color-key /Mask array and a /SMask name inside a string are not masks
+		[12, img("/Mask [0 0 0 0] /Name (/SMask 22 0 R)")],
+		// a Form XObject's /SMask-like key is not read
+		[13, `<< /Type /XObject /Subtype /Form /SMask 23 0 R /Length 4 >>\nstream\nabcd\nendstream`],
+		// shares image 10's soft mask
+		[14, img("/SMask 20 0 R")],
+		// its dictionary is not cached: skipped
+		[15, img("/SMask 24 0 R")],
+		// its mask is already cached
+		[16, img("/SMask 25 0 R")],
+		[20, mask],
+		[21, mask],
+		[22, mask],
+		[23, mask],
+		[24, mask],
+		[25, mask],
+	];
+	const { bytes, offsets } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const bounds = buildSortedBounds(xref, bytes.length, startxref);
+	// image 15's dictionary and masks 20-24 are not cached; mask 25 is
+	const missing = new Set([15, 20, 21, 22, 23, 24].map((n) => offsets.get(n)!));
+	const cached = (s: number, e: number) => (missing.has(s) ? null : bytes.subarray(s, e));
+	const spanOf = (n: number): [number, number] => [offsets.get(n)!, nextBoundAfter(bounds, offsets.get(n)!, bytes.length)!];
+	const spans = imageMaskSpans(xref, [10, 11, 12, 13, 14, 15, 16, 99], bounds, bytes.length, cached, 1 << 20);
+	assert.deepEqual(spans, [[spanOf(20)[0], spanOf(21)[1]]]);
+	// The budget keeps whole runs of masks only: past it PDFium reads them as before.
+	const run = spanOf(21)[1] - spanOf(20)[0];
+	assert.deepEqual(imageMaskSpans(xref, [10, 11], bounds, bytes.length, cached, run), [[spanOf(20)[0], spanOf(21)[1]]]);
+	assert.deepEqual(imageMaskSpans(xref, [10, 11], bounds, bytes.length, cached, run - 1), []);
+	assert.deepEqual(imageMaskSpans(xref, [10], bounds, bytes.length, cached, 0), []);
+	// A mask larger than maxSingleBytes is left to PDFium.
+	assert.deepEqual(imageMaskSpans(xref, [10], bounds, bytes.length, cached, 1 << 20, 1000), []);
+});
+
+test("imageMaskSpans stays fast on 30k ids and oversized or 16k-token image dictionaries", () => {
+	const noisy = (repeat: number) => `<< /Type /XObject /Subtype /Image ${"/SMask ".repeat(repeat)}/SMask 3 0 R /Length 4 >>\nstream\nabcd\nendstream`;
+	const objects: [number, string][] = [
+		[1, "<< /Type /Catalog /Pages 2 0 R >>"],
+		[2, "<< /Type /Pages /Count 0 /Kids [] >>"],
+		[3, `<< /Length 4 >>\nstream\nabcd\nendstream`],
+	];
+	// 300 dictionaries that fit the 4 KiB read, 300 with 16k tokens that do not (left to PDFium)
+	for (let i = 0; i < 300; i++) objects.push([10 + i, noisy(500)]);
+	for (let i = 0; i < 300; i++) objects.push([400 + i, noisy(16_000)]);
+	const { bytes } = pdf(objects, 1);
+	const startxref = findStartxref(bytes)!;
+	const xref = parseXref(bytes, 0, startxref)!;
+	const bounds = buildSortedBounds(xref, bytes.length, startxref);
+	const cached = (s: number, e: number) => (s === xref.offsets.get(3) ? null : bytes.subarray(s, e));
+	const ids = Array.from({ length: 30_000 }, (_, i) => (i % 2 ? 10 : 400) + ((i >> 1) % 300));
+	const t0 = performance.now();
+	assert.deepEqual(imageMaskSpans(xref, ids, bounds, bytes.length, () => null, 1 << 20), []);
+	assert.deepEqual(imageMaskSpans(xref, ids.filter((id) => id >= 400), bounds, bytes.length, cached, 1 << 20), []);
+	const spans = imageMaskSpans(xref, ids, bounds, bytes.length, cached, 1 << 20);
+	const ms = performance.now() - t0;
+	assert.ok(spans.length <= 1);
+	assert.ok(ms < 250, `imageMaskSpans took ${ms.toFixed(1)}ms`);
 });

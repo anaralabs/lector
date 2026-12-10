@@ -1399,3 +1399,92 @@ test("openUrl and loadRangeXref shift xref and page-path offsets when leading by
 		},
 	);
 });
+
+test("openUrl and prefetchPageFromXref fetch the /SMask and /Mask streams of images inside a many-XObject Form before PDFium draws the page", async () => {
+	// Page 1 and page 2 each draw a Form XObject wrapping 12 images (more than the nested header-probe limit),
+	// like an arXiv-stamped page. Every image has a soft mask stored far from the images, as pdfTeX writes them.
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const parts: Uint8Array[] = [];
+	const offsets = new Map<number, number>();
+	let cur = 0;
+	const push = (b: Uint8Array) => {
+		parts.push(b);
+		cur += b.length;
+	};
+	const addObj = (num: number, body: Uint8Array | string) => {
+		offsets.set(num, cur);
+		push(enc(`${num} 0 obj\n`));
+		push(typeof body === "string" ? enc(body) : body);
+		push(enc("\nendobj\n"));
+	};
+	const stream = (dict: string, size: number) => new Uint8Array([...enc(`<< ${dict} /Length ${size} >>\nstream\n`), ...new Uint8Array(size), ...enc("\nendstream")]);
+	const images = (first: number, masks: number, n: number, mask = (i: number) => `/SMask ${masks + i} 0 R`) => {
+		for (let i = 0; i < n; i++) addObj(first + i, stream(`/Type /XObject /Subtype /Image /Width 8 /Height 8 ${mask(i)}`, 40 * 1024));
+	};
+	const refs = (first: number, n: number) => Array.from({ length: n }, (_, i) => `/I${i} ${first + i} 0 R`).join(" ");
+	push(enc("%PDF-1.7\n"));
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+	addObj(2, "<< /Type /Pages /Count 2 /Kids [3 0 R 8 0 R] >>");
+	addObj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im1 6 0 R >> >> >>");
+	addObj(4, "<< /Length 8 >>\nstream\n/Im1 Do\n\nendstream");
+	addObj(6, `<< /Type /XObject /Subtype /Form /Resources << /XObject << ${refs(100, 12)} >> >> /Length 4 >>\nstream\nabcd\nendstream`);
+	addObj(8, "<< /Type /Page /Parent 2 0 R /Contents 9 0 R /Resources << /XObject << /Im1 10 0 R >> >> >>");
+	addObj(9, "<< /Length 8 >>\nstream\n/Im1 Do\n\nendstream");
+	addObj(10, `<< /Type /XObject /Subtype /Form /Resources << /XObject << ${refs(300, 12)} >> >> /Length 4 >>\nstream\nabcd\nendstream`);
+	addObj(50, stream("", 2 * 1024 * 1024));
+	// Image 11 of page 1 uses a stencil /Mask; image 10 shares image 9's soft mask.
+	images(100, 200, 12, (i) => (i === 11 ? "/Mask 211 0 R" : `/SMask ${200 + Math.min(i, 9)} 0 R`));
+	addObj(51, stream("", 3 * 1024 * 1024));
+	images(300, 400, 12);
+	addObj(52, stream("", RACE_FILE_MAX));
+	for (let i = 0; i < 12; i++) addObj(200 + i, stream("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray", 8 * 1024));
+	addObj(54, stream("", 1024 * 1024));
+	for (let i = 0; i < 12; i++) addObj(400 + i, stream("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray", 8 * 1024));
+	addObj(53, stream("", 2 * 1024 * 1024));
+	const xrefAt = cur;
+	const maxObj = Math.max(...offsets.keys());
+	let xrefStr = `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) xrefStr += `${String(offsets.get(i) ?? 0).padStart(10, "0")} 00000 ${offsets.has(i) ? "n" : "f"} \n`;
+	xrefStr += `trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	push(enc(xrefStr));
+	const pdfBytes = new Uint8Array(cur);
+	let off = 0;
+	for (const p of parts) {
+		pdfBytes.set(p, off);
+		off += p.length;
+	}
+	assert.ok(pdfBytes.length > RACE_FILE_MAX);
+	const covered = (blocks: [number, Uint8Array][], num: number) => {
+		const start = offsets.get(num)!;
+		for (let g = Math.floor(start / 16384) * 16384; g < start + 8 * 1024; g += 16384) if (!blocks.some(([s, b]) => s <= g && s + b.length >= Math.min(pdfBytes.length, g + 16384))) return false;
+		return true;
+	};
+	const requests: [number, number][] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const [start, last] = parseRange(new Headers(init?.headers).get("Range"))!;
+			const end = Math.min(last, pdfBytes.length - 1);
+			requests.push([start, end]);
+			return new Response(pdfBytes.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${pdfBytes.length}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const opened = await openUrl("https://example.test/masks.pdf", true, true, 0, new AbortController().signal, { requests: 0, firstByteAt: 0, bytes: 0 }, pdfBytes.length);
+			assert.ok("seeds" in opened && opened.rangeXref);
+			for (const num of [100, 111]) assert.ok(covered(opened.seeds, num), `image ${num} seeded`);
+			for (let i = 0; i < 12; i++) assert.ok(covered(opened.seeds, 200 + i), `mask ${200 + i} seeded before the workers open`);
+			const maskStart = offsets.get(200)!;
+			assert.equal(requests.filter(([s, e]) => e >= maskStart && s < offsets.get(212 - 1)! + 8192).length, 1, `the 12 contiguous masks arrive in one request: ${JSON.stringify(requests)}`);
+			for (let i = 0; i < 12; i++) assert.ok(!covered(opened.seeds, 400 + i), "page 2's masks are not fetched for page 1");
+
+			// A jump to page 2 fetches its images' masks too.
+			const xr = opened.rangeXref!;
+			for (const [s, b] of opened.seeds) markKnownGranules(xr.known, s, b.length, xr.length, xr.pages);
+			const jump = await prefetchPageFromXref(xr, "https://example.test/masks.pdf", 1, { requests: 0, firstByteAt: 0, bytes: 0 }, new AbortController().signal);
+			assert.equal(jump.complete, true);
+			for (let i = 0; i < 12; i++) assert.ok(covered(jump.runs, 400 + i), `page 2 mask ${400 + i} returned by the jump prefetch`);
+		},
+	);
+});

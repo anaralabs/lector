@@ -31,7 +31,7 @@ import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHi
 import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
-import { buildSortedBounds, findStartxref, mergeXref, nextBoundAfter, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
+import { buildSortedBounds, findStartxref, imageMaskSpans, mergeXref, nextBoundAfter, type PagePathResources, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
 import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
@@ -889,6 +889,12 @@ export async function prefetchPageFromXref(
 		await store.ensure(toFetch);
 		for (const [s, e] of missingDicts) touchSpan(s, e, false);
 		for (const [s, e] of missingRes) touchSpan(s, e, false);
+		const masks = filterMissingSpans(imageMasks(store, rangeXref, path), rangeXref.known, rangeXref.length);
+		if (masks.length && !signal.aborted) {
+			await store.ensure(masks);
+			for (const [s, e] of masks) touchSpan(s, e, false);
+			toFetch.push(...masks);
+		}
 	}
 	// Re-record page-path granules in reverse order so the root /Pages and path ancestors stay MRU
 	// in the 128-granule dictCache instead of being evicted by preceding-subtree leaf pages.
@@ -1174,8 +1180,16 @@ async function prefetchPagePath(
 		}
 	}
 	await store.ensure(fetchSpans);
+	const masks = imageMasks(store, rangeXref, path);
+	if (masks.length) await store.ensure(masks);
 	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);
 	return { whole: null, rangeXref };
+}
+
+/** Soft masks of the page's images whose dictionaries `store` holds: one more parallel round instead of PDFium's one synchronous request per mask while drawing. */
+function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResources): [number, number][] {
+	if (!rangeXref.sortedBounds || !path.xobjects?.length) return [];
+	return imageMaskSpans(rangeXref.xref, path.xobjects, rangeXref.sortedBounds, store.length, (s, e) => store.bytes(s, e), path.bytesLeft ?? 0);
 }
 
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
