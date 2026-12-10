@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire, register } from "node:module";
 import { test } from "node:test";
@@ -126,6 +127,8 @@ function spawnBuiltRasterWorker(
 	hooks?: {
 		createImageBitmap?: (src: unknown) => Promise<unknown>;
 		ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
+		/** pass `undefined` for a worker without FileReaderSync (Safari Lockdown Mode) */
+		FileReaderSync?: unknown;
 	},
 ) {
 	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
@@ -215,7 +218,7 @@ function spawnBuiltRasterWorker(
 		fakeFetch,
 		fakeWebAssembly,
 		TrackedMessageChannel,
-		FakeFileReaderSync,
+		hooks && "FileReaderSync" in hooks ? hooks.FileReaderSync : FakeFileReaderSync,
 		{ ...console, error: () => {} },
 		fakeSelf.location,
 		((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
@@ -623,6 +626,184 @@ test("built raster-worker closes orphaned ImageBitmap and avoids closed-port wri
 		assert.equal(eagerB.page, 0);
 		assert.equal(eagerB.baked, undefined);
 		assert.equal(worker.instantiations, 1, "mid-bake reset must preserve warm PDFium instance");
+	} finally {
+		for (const p of portsToClose) p.close();
+		worker.dispose();
+	}
+});
+
+test("built raster-worker opens a Blob, renders and extracts text where workers have no FileReaderSync", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdf = await makePdf(3, "NoSyncReader");
+	const worker = spawnBuiltRasterWorker(wasmBytes, { FileReaderSync: undefined });
+	const ch = new MessageChannel();
+	try {
+		const seen: Record<string, unknown>[] = [];
+		const done = new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("timed out")), 10_000);
+			ch.port2.onmessage = (ev) => {
+				const d = ev.data as Record<string, unknown>;
+				seen.push(d);
+				if (d.t === "error") {
+					clearTimeout(timer);
+					reject(new Error(String(d.message)));
+				}
+				if (d.t === "eager-tile") ch.port2.postMessage({ t: "text", id: 7, page: 2, images: false });
+				if (d.t === "text" && d.id === 7) {
+					clearTimeout(timer);
+					resolve(String.fromCodePoint(...(d.codes as Uint32Array)));
+				}
+			};
+		});
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: worker.blob(pdf) },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+			eagerTile: { page: 0, bakeTag: "" },
+		});
+		const text = await done;
+		const opened = seen.find((d) => d.t === "opened")!;
+		assert.equal(opened.pageCount, 3);
+		const eager = seen.find((d) => d.t === "eager-tile")!;
+		assert.equal(eager.failed, undefined);
+		assert.equal((eager.buf as ArrayBuffer).byteLength, (eager.w as number) * (eager.h as number) * 4);
+		assert.match(text, /NoSyncReader page 3/);
+	} finally {
+		ch.port1.close();
+		ch.port2.close();
+		worker.dispose();
+	}
+});
+
+/** Minimal valid 1-page PDF encrypted with Standard Security Handler (V=1, R=2, 40-bit RC4). */
+function makeEncryptedPdf(userPassword: string): Uint8Array<ArrayBuffer> {
+	const pad = Uint8Array.from([
+		0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+		0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+	]);
+	const padPwd = (s: string) => {
+		const raw = new TextEncoder().encode(s);
+		const out = new Uint8Array(32);
+		const n = Math.min(32, raw.length);
+		out.set(raw.subarray(0, n));
+		if (n < 32) out.set(pad.subarray(0, 32 - n), n);
+		return out;
+	};
+	const rc4 = (key: Uint8Array, data: Uint8Array) => {
+		const s = Uint8Array.from({ length: 256 }, (_, i) => i);
+		for (let i = 0, j = 0; i < 256; i++) {
+			j = (j + s[i]! + key[i % key.length]!) & 0xff;
+			[s[i], s[j]] = [s[j]!, s[i]!];
+		}
+		const out = new Uint8Array(data.length);
+		for (let k = 0, i = 0, j = 0; k < data.length; k++) {
+			i = (i + 1) & 0xff;
+			j = (j + s[i]!) & 0xff;
+			[s[i], s[j]] = [s[j]!, s[i]!];
+			out[k] = data[k]! ^ s[(s[i]! + s[j]!) & 0xff]!;
+		}
+		return out;
+	};
+	const id = Uint8Array.from([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+	const perm = -4;
+	const permBytes = new Uint8Array(4);
+	new DataView(permBytes.buffer).setInt32(0, perm, true);
+	const oKey = createHash("md5").update(padPwd("owner-key")).digest().subarray(0, 5);
+	const oVal = rc4(oKey, padPwd(userPassword));
+	const fileKey = createHash("md5").update(padPwd(userPassword)).update(oVal).update(permBytes).update(id).digest().subarray(0, 5);
+	const uVal = rc4(fileKey, pad);
+	const hex = (b: Uint8Array) => Array.from(b, (v) => v.toString(16).padStart(2, "0")).join("");
+
+	const objs = [
+		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+		`4 0 obj\n<< /Filter /Standard /V 1 /R 2 /O <${hex(oVal)}> /U <${hex(uVal)}> /P ${perm} >>\nendobj\n`,
+	];
+	let body = "%PDF-1.4\n";
+	const offsets = [0];
+	for (const obj of objs) {
+		offsets.push(body.length);
+		body += obj;
+	}
+	const xrefAt = body.length;
+	body += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i < offsets.length; i++) body += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+	body += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Encrypt 4 0 R /ID [<${hex(id)}> <${hex(id)}>] >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+	return new Uint8Array(new TextEncoder().encode(body));
+}
+
+test("built raster-worker buffers unlock arriving during async blob read on fresh and reset-reused workers", async () => {
+	const wasmBytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const password = "open-sesame";
+	const pdf = makeEncryptedPdf(password);
+	const worker = spawnBuiltRasterWorker(wasmBytes, { FileReaderSync: undefined });
+	const portsToClose: MessagePort[] = [];
+
+	const openWithDelayedUnlock = async () => {
+		const ch = new MessageChannel();
+		portsToClose.push(ch.port1, ch.port2);
+		let releaseRead!: () => void;
+		let readStarted!: () => void;
+		const readStartedPromise = new Promise<void>((r) => {
+			readStarted = r;
+		});
+		const delayedBlob = {
+			size: pdf.byteLength,
+			arrayBuffer: () => {
+				readStarted();
+				return new Promise<ArrayBuffer>((resolve) => {
+					releaseRead = () => resolve(pdf.slice().buffer);
+				});
+			},
+		};
+		const opened = new Promise<Record<string, unknown>>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("timed out waiting for opened")), 10_000);
+			ch.port2.onmessage = (ev) => {
+				const d = ev.data as Record<string, unknown>;
+				if (d.t === "error") {
+					clearTimeout(timer);
+					reject(new Error(`unexpected error (${String(d.code)}): ${String(d.message)}`));
+				}
+				if (d.t === "opened") {
+					clearTimeout(timer);
+					resolve(d);
+				}
+			};
+		});
+		worker.send({
+			t: "init",
+			source: { kind: "blob", blob: delayedBlob },
+			port: ch.port1,
+			wasmUrl: "https://example.test/pdfium.wasm",
+			sizes: { all: true },
+		});
+		// Wait until PDFium is loaded and readBlobWhole() is awaiting blob.arrayBuffer().
+		await readStartedPromise;
+		ch.port2.postMessage({ t: "unlock", password });
+		// Give MessagePort delivery a macrotask turn to execute port.onmessage before releasing the read.
+		await new Promise((r) => setTimeout(r, 20));
+		releaseRead();
+		return opened;
+	};
+
+	try {
+		// 1. Fresh worker (P set, fileAccess === 0): unlock must be saved to pendingPassword, not silently dropped.
+		const first = await openWithDelayedUnlock();
+		assert.equal(first.pageCount, 1);
+
+		// 2. Reused worker after reset (P and fileAccess both preserved, blobCopy === null):
+		//    unlock must wait for readBlobWhole instead of running loadDocument before blobCopy exists.
+		worker.send({ t: "reset", token: 99 });
+		const deadline = Date.now() + 5_000;
+		while (!worker.posted.some((m) => (m as { t?: string; token?: number }).t === "reset-done" && (m as { token?: number }).token === 99)) {
+			if (Date.now() > deadline) throw new Error("timed out waiting for reset-done");
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		const second = await openWithDelayedUnlock();
+		assert.equal(second.pageCount, 1);
 	} finally {
 		for (const p of portsToClose) p.close();
 		worker.dispose();

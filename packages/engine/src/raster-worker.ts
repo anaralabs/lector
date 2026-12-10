@@ -789,7 +789,8 @@ function save(id: number) {
 // PDFium pulls bytes through FPDF_LoadCustomDocument's synchronous GetBlock
 // callback. Blocks come from a Blob shared by all workers (FileReaderSync) or
 // from HTTP range requests (sync XHR, allowed in workers), through a small LRU
-// cache. No worker holds a copy of the whole file.
+// cache. No worker holds a copy of the whole file, except where workers cannot
+// read a Blob synchronously (no FileReaderSync, e.g. Safari Lockdown Mode).
 const BLOB_BLOCK = 256 * 1024;
 // Misses next to each other coalesce into one request, and sequential reads grow their read-ahead.
 const URL_BLOCK = RANGE_BLOCK;
@@ -807,6 +808,9 @@ const formLog: FormOp[] = [];
 /** blocks other workers shared before this one had a cache */
 const early: [number, Uint8Array][] = [];
 let reader: FileReaderSync | null = null;
+const SYNC_READ = typeof FileReaderSync === "function";
+/** without FileReaderSync: the blob source, read whole before PDFium asks for blocks */
+let blobCopy: { blob: Blob; bytes: Uint8Array | null; error?: string } | null = null;
 /** the last block read that failed, cleared before each open */
 let readFailure: string | null = null;
 /** bytes in front of `%PDF-` that PDFium does not see (it looks for the header in the first KB only) */
@@ -845,6 +849,10 @@ const heapStats = () => {
 function fetchBlock(start: number, end: number): Uint8Array {
 	const src = source!;
 	if (src.kind === "blob") {
+		if (!SYNC_READ) {
+			if (blobCopy?.blob !== src.blob || !blobCopy.bytes) throw new Error(`cannot read the file in this worker${blobCopy?.error ? `: ${blobCopy.error}` : ""}`);
+			return blobCopy.bytes.slice(start, end);
+		}
 		reader ??= new FileReaderSync();
 		return new Uint8Array(reader.readAsArrayBuffer(src.blob.slice(start, end)));
 	}
@@ -855,6 +863,7 @@ function fetchBlock(start: number, end: number): Uint8Array {
 	if (verdict === "full" && buf) {
 		// The server ignored the range and sent everything: read from that from now on.
 		source = { kind: "blob", blob: new Blob([buf]) };
+		if (!SYNC_READ) blobCopy = { blob: source.blob, bytes: new Uint8Array(buf) };
 		blockSize = BLOB_BLOCK;
 		early.length = 0;
 		newCache();
@@ -913,6 +922,17 @@ function newCache() {
 	const granule = isBlob ? BLOB_BLOCK : RANGE_GRANULE;
 	const maxRun = Math.max(1, RANGE_MAX_RUN / (isBlob ? BLOB_BLOCK : URL_BLOCK));
 	cache = new BlockCache(fileLen, { size: () => blockSize, fetch: fetchBlock }, { max, onFetched: isBlob ? undefined : share, granule, maxRun });
+}
+
+/** Reads a blob source whole where GetBlock cannot read it synchronously; a failed read surfaces as the open's fetch error. */
+async function readBlobWhole() {
+	if (SYNC_READ || source?.kind !== "blob" || blobCopy?.blob === source.blob) return;
+	const { blob } = source;
+	try {
+		blobCopy = { blob, bytes: new Uint8Array(await blob.arrayBuffer()) };
+	} catch (err) {
+		blobCopy = { blob, bytes: null, error: String((err as Error)?.message ?? err) };
+	}
 }
 
 /** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
@@ -1030,6 +1050,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 			if (!shared) self.postMessage({ t: "whole", blob });
 		}
 	}
+	if (fresh) await readBlobWhole();
 	fileOffset = 0;
 	if (failure.code === "trap") {
 		fileAccess = 0;
@@ -1440,6 +1461,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	const queue: (ToRaster | EagerJob)[] = [];
 	activeQueue = queue;
 	let running = false;
+	let opening = true;
 	const runLoop = async () => {
 		for (let m = queue.shift(); m && epoch === activeEpoch; m = queue.shift()) {
 			op = m.t;
@@ -1520,8 +1542,8 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 			}
 			return;
 		}
-		// Before pdfium is ready the password waits for the first open.
-		if (m.t === "unlock" && !P) {
+		// Before the first open attempt starts (WASM load or async blob read), the password waits for loadDocument.
+		if (m.t === "unlock" && (!P || opening)) {
 			pendingPassword = m.password;
 			return;
 		}
@@ -1602,6 +1624,9 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 		}
 		for (const [start, data] of hot) cache!.seed(start, data);
 	}
+	await readBlobWhole();
+	if (epoch !== activeEpoch) return;
+	opening = false;
 	await loadDocument(pendingPassword ?? msg.password);
 }
 
@@ -1658,7 +1683,7 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			urlCacheBaseMax = URL_CACHE_MAX;
 			pageSizes.length = formLog.length = 0;
 			cache?.clear();
-			formCtx = cache = source = readFailure = enqueueEager = null;
+			formCtx = cache = source = readFailure = enqueueEager = blobCopy = null;
 			transforms.clear();
 			inverses.clear();
 			noteIcons.clear();
@@ -1700,9 +1725,9 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			}
 			return;
 		}
-		// The full file arrived: no more network round-trips. Switch cache to local-blob granules and cap.
+		// The full file arrived: no more network round-trips. Switch cache to local-blob granules and cap (range reads go on where a Blob cannot be read synchronously).
 		if (source?.kind !== "url") return;
-		if (m.blob.size === fileLen) {
+		if (m.blob.size === fileLen && SYNC_READ) {
 			source = { kind: "blob", blob: m.blob };
 			blockSize = BLOB_BLOCK;
 			early.length = 0;
