@@ -1607,3 +1607,38 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 		globalThis.clearTimeout = origClearTimeout;
 	}
 });
+
+test("a tile touching the viewport edge cannot replace the preview or signal sharp", () => {
+	const { core } = makeCore(1, { adaptive: false });
+	try {
+		core.handle({ type: "resize", w: 128, h: 128, dpr: 1 });
+		const c = core as unknown as {
+			layout: { x: number; y: number }[];
+			cam: { x: number; y: number; zoom: number };
+			targetScale: number;
+			tilesByPage: Map<number, Set<unknown>>;
+			gl: { drawTexture(texture: string): void; free(): void };
+			draw(visible: number[], now: number): { sharp: boolean; settled: boolean };
+		};
+		// The viewport coincides with the second tile in each direction.
+		c.cam = { x: c.layout[0]!.x + 128, y: c.layout[0]!.y + 128, zoom: 4 };
+		c.targetScale = 4;
+		const draws: string[] = [];
+		c.gl.drawTexture = (tex) => draws.push(tex);
+		c.gl.free = () => {};
+		const base = { page: 0, scale: 1, x: 0, y: 0, w: 612, h: 792, tex: "base" };
+		const tile = { ...base, scale: 4, w: 512, h: 512, x: 512, y: 512, tex: "target" };
+		for (const [x, y] of [[0, 512], [1024, 512], [512, 0], [512, 1024]]) {
+			draws.length = 0;
+			c.tilesByPage.set(0, new Set([base, { ...tile, x, y, tex: "neighbor" }]));
+			assert.deepEqual(c.draw([0], performance.now()), { sharp: false, settled: false });
+			assert.deepEqual(draws, ["base"]);
+		}
+		draws.length = 0;
+		c.tilesByPage.set(0, new Set([base, tile]));
+		assert.equal(c.draw([0], performance.now()).sharp, true);
+		assert.deepEqual(draws, ["target"]);
+	} finally {
+		core.dispose();
+	}
+});

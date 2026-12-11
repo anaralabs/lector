@@ -4167,7 +4167,7 @@ export class ViewerCore {
 			for (const t of this.tilesByPage.get(p) ?? []) {
 				if (!t.tex && !t.failed) continue;
 				if (!this.tileMatchesBakeTag(t, bakeTag)) continue;
-				if (t.x / t.scale > vx1 || (t.x + t.w) / t.scale < vx0 || t.y / t.scale > vy1 || (t.y + t.h) / t.scale < vy0) continue;
+				if (t.x / t.scale >= vx1 || (t.x + t.w) / t.scale <= vx0 || t.y / t.scale >= vy1 || (t.y + t.h) / t.scale <= vy0) continue;
 				if (t.failed) {
 					settledTiles.push(t);
 					continue;
@@ -4475,12 +4475,17 @@ export class ViewerCore {
 		const lx1 = Math.min(pw, (view.x1 - r.x) * target);
 		const ly1 = Math.min(ph, (view.y1 - r.y) * target);
 		if (lx1 <= lx0 || ly1 <= ly0) return true;
-		let need = 0;
-		for (let ty = Math.floor(ly0 / TILE); ty * TILE < ly1; ty++) for (let tx = Math.floor(lx0 / TILE); tx * TILE < lx1; tx++) need++;
-		// a pre-edit tile and its replacement cover the same spot once
+		// A base bitmap spans the whole page. Above it, only the required grid cells count:
+		// a neighboring tile or two versions of an edited tile cannot fill a missing cell.
+		if (target === this.baseScale(page)) return ready.some((t) => t.scale === target);
 		const have = new Set<string>();
 		for (const t of ready) if (t.scale === target) have.add(`${t.x}:${t.y}`);
-		return have.size >= need;
+		for (let y = Math.floor(ly0 / TILE) * TILE; y < ly1; y += TILE) {
+			for (let x = Math.floor(lx0 / TILE) * TILE; x < lx1; x += TILE) {
+				if (!have.has(`${x}:${y}`)) return false;
+			}
+		}
+		return true;
 	}
 
 	private lastCam: Camera = { x: 0, y: 0, zoom: 0 };
