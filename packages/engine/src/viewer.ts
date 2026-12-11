@@ -28,7 +28,7 @@ import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
-import { budgetedWorkerCount, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
+import { budgetedWorkerCount, defaultTextureBudgetMB, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { buildSortedBounds, findStartxref, imageMaskSpans, mergeXref, nextBoundAfter, type PagePathResources, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
@@ -2023,9 +2023,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		// Camera flights jump instantly for people who asked for less motion.
 		const motionQuery = coreOptions.reducedMotion === undefined && typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
 		if (motionQuery) coreOptions.reducedMotion = motionQuery.matches;
-		if (touchDevice) coreOptions.textureBudgetMB ??= 128;
+		const memoryGB = (navigator as { deviceMemory?: number }).deviceMemory;
+		coreOptions.textureBudgetMB ??= defaultTextureBudgetMB({ touch: touchDevice, memoryGB });
 		const software = compositor === "canvas2d" && (support.softwareGL || !support.webgl2);
-		const n = pdfiumJsUrl ? 1 : workerCount ?? budgetedWorkerCount(rasterWorkerCount({ cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, touch: touchDevice, software }), livePdfiumWorkers);
+		const n = pdfiumJsUrl ? 1 : workerCount ?? budgetedWorkerCount(rasterWorkerCount({ cores: navigator.hardwareConcurrency, memoryGB, touch: touchDevice, software }), livePdfiumWorkers);
 		const urlCacheCap = rangeCacheLimit(0, n);
 		livePdfiumWorkers += n;
 		cleanups.push(() => {

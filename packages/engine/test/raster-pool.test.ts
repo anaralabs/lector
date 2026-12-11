@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FromRaster, ToRaster } from "../src/protocol.ts";
-import { budgetedWorkerCount, HEAVY_PAGE_WASM_DELTA, OOM_REDUCE, PAGE_CACHE, PAGE_PDFIUM_BUDGET, pageCacheLimit, RasterPool, rasterWorkerCount, WASM_CACHE_HARD_BYTES, WASM_CACHE_LOW_BYTES, WASM_CACHE_SOFT_BYTES, WORKER_RESTARTS } from "../src/raster-pool.ts";
+import { budgetedWorkerCount, defaultTextureBudgetMB, defaultTilePoolMax, HEAVY_PAGE_WASM_DELTA, OOM_REDUCE, PAGE_CACHE, PAGE_PDFIUM_BUDGET, pageCacheLimit, RasterPool, rasterWorkerCount, WASM_CACHE_HARD_BYTES, WASM_CACHE_LOW_BYTES, WASM_CACHE_SOFT_BYTES, WORKER_RESTARTS } from "../src/raster-pool.ts";
 
 class FakePort {
 	sent: ToRaster[] = [];
@@ -54,6 +54,24 @@ test("without a GPU the workers leave cores for drawing", () => {
 	assert.equal(rasterWorkerCount({ cores: 8, touch: false, software: true }), 2);
 	assert.equal(rasterWorkerCount({ cores: 32, memoryGB: 16, touch: false, software: true }), 2);
 	assert.equal(rasterWorkerCount({ touch: false, software: true }), 1);
+});
+
+test("defaultTextureBudgetMB and defaultTilePoolMax tighten VRAM budgets on mobile and low-memory devices", () => {
+	assert.equal(defaultTextureBudgetMB({ touch: true, memoryGB: 1 }), 64);
+	assert.equal(defaultTextureBudgetMB({ touch: true, memoryGB: 2 }), 64);
+	assert.equal(defaultTextureBudgetMB({ touch: true, memoryGB: 4 }), 64);
+	assert.equal(defaultTextureBudgetMB({ touch: true, memoryGB: 8 }), 96);
+	assert.equal(defaultTextureBudgetMB({ touch: true }), 96);
+	assert.equal(defaultTextureBudgetMB({ touch: false, memoryGB: 2 }), 96);
+	assert.equal(defaultTextureBudgetMB({ touch: false, memoryGB: 4 }), 128);
+	assert.equal(defaultTextureBudgetMB({ touch: false, memoryGB: 8 }), 384);
+	assert.equal(defaultTextureBudgetMB({ touch: false }), 384);
+	// Invalid or non-positive deviceMemory values fall back cleanly.
+	assert.equal(defaultTextureBudgetMB({ touch: true, memoryGB: Number.NaN }), 96);
+	assert.equal(defaultTextureBudgetMB({ touch: false, memoryGB: 0 }), 384);
+	assert.equal(defaultTilePoolMax(64), 8);
+	assert.equal(defaultTilePoolMax(128), 8);
+	assert.equal(defaultTilePoolMax(384), 32);
 });
 
 test("unknown pages spread across idle workers", () => {

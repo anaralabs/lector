@@ -15,7 +15,7 @@ import { anchoredY, buildLayout, estimateSizes } from "./layout";
 import { UploadPacer } from "./upload-pacer";
 import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
-import { type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
+import { defaultTilePoolMax, type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
 import { boundedDistance, extendMatchPage, foldCodes, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
 import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
@@ -771,7 +771,7 @@ export class ViewerCore {
 		this.opts = { ...defaultOptions, ...options };
 		this.motion = new MotionPolicy(this.opts.adaptive, software);
 		this.uploadPacer = new UploadPacer({ mainThread: typeof document !== "undefined" });
-		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback);
+		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback, defaultTilePoolMax(this.opts.textureBudgetMB));
 		this.syncTone();
 		this.pool = new RasterPool(ports);
 		this.pool.onOpened = (pageCount, sizes, info, timing, eager) => this.opened(pageCount, sizes, info, timing, eager);
@@ -3695,7 +3695,18 @@ export class ViewerCore {
 		const keep = new Set<string>();
 		this.pinned.clear();
 		// Near the texture budget, keep what is cached ahead but stop fetching more.
-		const roomAhead = this.gl.textureBytes < this.budgetBytes() * 0.8;
+		// Off-screen base tiles check planned (wanted/drawn) bytes rather than total textureBytes so
+		// old evictable LRU tiles never block look-ahead during scrolling while an over-budget zoomed-out
+		// view still stops requesting off-screen base tiles instead of thrashing.
+		const budgetBytes = this.budgetBytes();
+		const roomAhead = this.gl.textureBytes < budgetBytes * 0.8;
+		let plannedBytes = 0;
+		for (const t of this.tiles.values()) {
+			if (t.tex && (t.lastWanted >= this.frameId - 1 || t.lastUsed >= this.frameId - 1)) {
+				plannedBytes += t.w * t.h * 4;
+			}
+		}
+		const baseRoomAhead = plannedBytes < budgetBytes * 0.8;
 		const remote = this.pool.affinity;
 		// While remote pages are still opening, flying, or waiting to paint sharp — or during a
 		// programmatic jump flight / post-jump sharp wait — dedicate all workers to the landing target
@@ -3724,9 +3735,11 @@ export class ViewerCore {
 			const size = this.pages[p]!;
 			const w = Math.round(size.w * s);
 			const h = Math.round(size.h * s);
-			if (keep.has(this.tileKey(p, s, 0, 0))) return;
+			const key = this.tileKey(p, s, 0, 0);
+			if (keep.has(key)) return;
 			// A heavy page about to be blank shows a coarse pass while its base renders; scans gain nothing (decode-bound).
-			const base = this.tiles.get(this.tileKey(p, s, 0, 0));
+			const base = this.tiles.get(key);
+			if (!pin && !shown.has(p) && !baseRoomAhead && !base) return;
 			if ((pin || shown.has(p)) && !base?.tex && !base?.arrived && !base?.loading) {
 				const cost = this.pool.predict(p);
 				const ps = s / PREVIEW_DIV;
