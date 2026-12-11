@@ -2,7 +2,7 @@
 // jumps, reopen), blank frames while scrolling, frame p95 and memory peaks.
 // Needs the demo on :5199 (or BASE=http://host:port) and the fixtures from bench/fixtures/make-heavy.mjs.
 // Usage: node bench/tiles.mjs [file=/heavy-scan.pdf] [extra query]
-//   TOUCH=1 emulates a phone (coarse pointer: 2 workers, 128MB textures); CPU=4 throttles the page.
+//   TOUCH=1 emulates a phone (coarse pointer: 2 workers, 96/64MB textures by RAM); CPU=4 throttles the page.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

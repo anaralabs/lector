@@ -120,6 +120,7 @@ export class GLCompositor implements Compositor {
 	private tilePool: WebGLTexture[] = [];
 	private static readonly TILE_POOL_MAX = 32;
 	private static readonly TILE_SIZE = 512;
+	private readonly tilePoolMax: number;
 	private activeBytes = 0;
 	private pooledBytes = 0;
 	get textureBytes() {
@@ -136,8 +137,9 @@ export class GLCompositor implements Compositor {
 
 	readonly canvas: Canvas;
 
-	constructor(canvas: Canvas) {
+	constructor(canvas: Canvas, tilePoolMax = GLCompositor.TILE_POOL_MAX) {
 		this.canvas = canvas;
+		this.tilePoolMax = Math.max(0, Math.floor(tilePoolMax));
 		const gl = canvas.getContext("webgl2", {
 			alpha: false,
 			antialias: false,
@@ -329,7 +331,7 @@ export class GLCompositor implements Compositor {
 		if (this.tilePool.includes(tex as WebGLTexture)) return;
 		const bytes = w * h * 4;
 		this.activeBytes = Math.max(0, this.activeBytes - bytes);
-		if (w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && this.tilePool.length < GLCompositor.TILE_POOL_MAX && !this.lost && !this.gl.isContextLost()) {
+		if (w === GLCompositor.TILE_SIZE && h === GLCompositor.TILE_SIZE && this.tilePool.length < this.tilePoolMax && !this.lost && !this.gl.isContextLost()) {
 			this.tilePool.push(tex as WebGLTexture);
 			this.pooledBytes += bytes;
 		} else {

@@ -232,3 +232,386 @@ test("ViewerCore.swapCanvas still switches to Canvas 2D and emits compositor whe
 		ch.port2.close();
 	}
 });
+
+test("GLCompositor respects custom tilePoolMax (8 MiB on low-memory budgets instead of 32 MiB)", () => {
+	let deletedTex = 0;
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {
+				deletedTex++;
+			},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 0,
+		height: 0,
+		getContext: () => gl,
+	}) as unknown as OffscreenCanvas;
+	const comp = new GLCompositor(canvas, 8);
+	const tile = new Uint8Array(512 * 512 * 4);
+	const textures: unknown[] = [];
+	for (let i = 0; i < 12; i++) textures.push(comp.upload(tile, 512, 512));
+	assert.equal(comp.textureBytes, 12 * 1024 * 1024);
+	for (const tex of textures) comp.free(tex, 512, 512);
+	// Only 8 textures stay pooled (8 MiB); the other 4 are deleted immediately.
+	assert.equal(comp.textureBytes, 8 * 1024 * 1024);
+	assert.equal(deletedTex, 4);
+	comp.dispose();
+});
+
+test("ViewerCore wires low-memory textureBudgetMB (<= 128) to GLCompositor tilePoolMax=8 and stops offscreen baseTile thrash when zoomed out", () => {
+	let deletedTex = 0;
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {
+				deletedTex++;
+			},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 800,
+		height: 1200,
+		getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "webgl2", textureBudgetMB: 12, initialZoom: 0.1, initialPage: 30 },
+	);
+	try {
+		// 1. Verify ViewerCore wired tilePoolMax = 8 into GLCompositor for textureBudgetMB <= 128.
+		const comp = (core as unknown as { gl: GLCompositor }).gl;
+		const tileBuf = new Uint8Array(512 * 512 * 4);
+		const poolTestTex: unknown[] = [];
+		for (let i = 0; i < 10; i++) poolTestTex.push(comp.upload(tileBuf, 512, 512));
+		for (const tex of poolTestTex) comp.free(tex, 512, 512);
+		assert.equal(comp.textureBytes, 8 * 1024 * 1024, "ViewerCore must cap GLCompositor tile pool to 8 MiB when textureBudgetMB <= 128");
+		assert.equal(deletedTex, 2);
+		comp.trim();
+
+		// 2. Open a 60-page 960x540 deck zoomed out to minZoom (0.1) under a 12 MiB budget (~2.07 MB per base tile).
+		// Visible pages fit, while near+pad offscreen base tiles (~40 pages = ~83 MB) exceed the 12 MiB budget.
+		core.handle({ type: "resize", w: 400, h: 780, dpr: 1 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 60,
+				sizes: Array.from({ length: 60 }, (_, i) => [i, 960, 540] as [number, number, number]),
+				info: { pageCount: 60, encrypted: false, hasForm: false },
+			},
+		});
+
+		// Pump frames & complete every worker job; without the baseRoomAhead guard on offscreen baseTile,
+		// evicted offscreen pages get re-requested endlessly every frame while idle.
+		const replyJob = (job: Record<string, unknown>) => {
+			if (job.t === "tile") {
+				const w = job.w as number;
+				const h = job.h as number;
+				port.onmessage?.({ data: { t: "tile", id: job.id, buf: new ArrayBuffer(w * h * 4), w, h, ms: 2, heap: 0 } });
+			} else if (job.t === "text") {
+				port.onmessage?.({ data: { t: "text", id: job.id, codes: new Uint32Array(0), boxes: new Float32Array(0), size: { w: 960, h: 540 }, links: [], images: [], ms: 1, heap: 0 } });
+			} else if (job.t === "outline") {
+				port.onmessage?.({ data: { t: "outline", id: job.id, items: [], heap: 0 } });
+			} else if (job.t === "annots") {
+				port.onmessage?.({ data: { t: "annots", id: job.id, annots: [], heap: 0 } });
+			} else if (job.t === "images") {
+				port.onmessage?.({ data: { t: "images", id: job.id, images: [], heap: 0 } });
+			} else if (job.t === "figures") {
+				port.onmessage?.({ data: { t: "figures", id: job.id, figures: [], heap: 0 } });
+			}
+		};
+		let t = 16;
+		let totalTileJobs = 0;
+		for (let iter = 0; iter < 80; iter++) {
+			while (rafs.length > 0) rafs.shift()!(t);
+			t += 16;
+			const pending = sent.splice(0);
+			if (pending.length === 0 && rafs.length === 0) break;
+			for (const job of pending) {
+				if (job.t === "tile") totalTileJobs++;
+				replyJob(job);
+			}
+		}
+		// Must actually render visible base tiles and settle cleanly (0 pending rAFs, bounded finite requests).
+		assert.ok(totalTileJobs > 0, "must render visible base tiles");
+		assert.ok(comp.textureBytes > 0, "must upload rendered textures");
+		assert.equal(rafs.length, 0, "idle zoomed-out viewer must stop scheduling frames once visible base tiles finish");
+		assert.ok(totalTileJobs < 60, `expected bounded finite base tile requests, got ${totalTileJobs}`);
+	} finally {
+		core.dispose();
+	}
+});
+
+test("ViewerCore keeps requesting offscreen base look-ahead tiles while scrolling after cache fills with old evictable tiles", () => {
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 800,
+		height: 1000,
+		getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	// 48 MiB explicit low-memory budget (~1.85 MiB per Letter base tile): scrolling past 26 pages
+	// triggers eviction down to <= 85% (40.8 MiB -> 22 tiles = 40.66 MiB), landing in the sticky 80%..85%
+	// band where total textureBytes exceeds 80% (38.4 MiB) even though most tiles are old and evictable.
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "webgl2", textureBudgetMB: 48, initialZoom: 1, initialPage: 0 },
+	);
+	try {
+		const comp = (core as unknown as { gl: GLCompositor }).gl;
+		core.handle({ type: "resize", w: 650, h: 800, dpr: 1 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 50,
+				sizes: Array.from({ length: 50 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 50, encrypted: false, hasForm: false },
+			},
+		});
+
+		const replyJob = (job: Record<string, unknown>) => {
+			if (job.t === "tile") {
+				const w = job.w as number;
+				const h = job.h as number;
+				port.onmessage?.({ data: { t: "tile", id: job.id, buf: new ArrayBuffer(w * h * 4), w, h, ms: 2, heap: 0 } });
+			} else if (job.t === "text") {
+				port.onmessage?.({ data: { t: "text", id: job.id, codes: new Uint32Array(0), boxes: new Float32Array(0), size: { w: 612, h: 792 }, links: [], images: [], ms: 1, heap: 0 } });
+			} else if (job.t === "outline") {
+				port.onmessage?.({ data: { t: "outline", id: job.id, items: [], heap: 0 } });
+			} else if (job.t === "annots") {
+				port.onmessage?.({ data: { t: "annots", id: job.id, annots: [], heap: 0 } });
+			} else if (job.t === "images") {
+				port.onmessage?.({ data: { t: "images", id: job.id, images: [], heap: 0 } });
+			} else if (job.t === "figures") {
+				port.onmessage?.({ data: { t: "figures", id: job.id, figures: [], heap: 0 } });
+			}
+		};
+		let t = 16;
+		const pump = (steps = 25) => {
+			const requestedPages = new Set<number>();
+			for (let iter = 0; iter < steps; iter++) {
+				while (rafs.length > 0) rafs.shift()!(t);
+				t += 16;
+				const pending = sent.splice(0);
+				if (pending.length === 0 && rafs.length === 0) break;
+				for (const job of pending) {
+					if (job.t === "tile") requestedPages.add(job.page as number);
+					replyJob(job);
+				}
+			}
+			return requestedPages;
+		};
+
+		// Scroll down page-by-page across pages 0..28 so the 48 MiB cache fills and evicts into the 80%..85% band.
+		pump(25);
+		for (let p = 1; p <= 28; p++) {
+			core.command({ type: "scroll-by", dx: 0, dy: 804 });
+			pump(25);
+		}
+		assert.ok(
+			comp.textureBytes >= 48 * 1024 * 1024 * 0.8,
+			`expected cache >= 80% full before testing scroll look-ahead, got ${(comp.textureBytes / (1024 * 1024)).toFixed(2)} MiB`,
+		);
+
+		// Continue scrolling onto unseen pages (only ~1-2 pages visible in 800px viewport at zoom=1).
+		// Off-screen look-ahead pages ahead of the viewport must still be pre-rendered rather than
+		// blocked by old evictable tiles sitting in the cache from pages 0..27.
+		sent.length = 0;
+		core.command({ type: "scroll-by", dx: 0, dy: 804 * 10 });
+		const seen = pump(30);
+		assert.ok(seen.has(38), `visible landing page 38 must be rendered (requested: ${[...seen].join(",")})`);
+		assert.ok(seen.has(40), `offscreen look-ahead page 40 must still be pre-rendered when cache is full of old tiles (requested: ${[...seen].join(",")})`);
+	} finally {
+		core.dispose();
+	}
+});
+
+test("ViewerCore keeps requesting offscreen base look-ahead tiles when sharp tiles fill >80% of a 64 MiB budget", () => {
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 820,
+		height: 1180,
+		getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "webgl2", textureBudgetMB: 64, initialZoom: 1.8, initialPage: 5 },
+	);
+	try {
+		const comp = (core as unknown as { gl: GLCompositor }).gl;
+		core.handle({ type: "resize", w: 820, h: 1180, dpr: 2 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 60,
+				sizes: Array.from({ length: 60 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 60, encrypted: false, hasForm: false },
+			},
+		});
+
+		const replyJob = (job: Record<string, unknown>) => {
+			if (job.t === "tile") {
+				const w = job.w as number;
+				const h = job.h as number;
+				port.onmessage?.({ data: { t: "tile", id: job.id, buf: new ArrayBuffer(w * h * 4), w, h, ms: 2, heap: 0 } });
+			} else if (job.t === "text") {
+				port.onmessage?.({ data: { t: "text", id: job.id, codes: new Uint32Array(0), boxes: new Float32Array(0), size: { w: 612, h: 792 }, links: [], images: [], ms: 1, heap: 0 } });
+			} else if (job.t === "outline") {
+				port.onmessage?.({ data: { t: "outline", id: job.id, items: [], heap: 0 } });
+			} else if (job.t === "annots") {
+				port.onmessage?.({ data: { t: "annots", id: job.id, annots: [], heap: 0 } });
+			} else if (job.t === "images") {
+				port.onmessage?.({ data: { t: "images", id: job.id, images: [], heap: 0 } });
+			} else if (job.t === "figures") {
+				port.onmessage?.({ data: { t: "figures", id: job.id, figures: [], heap: 0 } });
+			}
+		};
+		let t = 16;
+		const pump = (steps = 90) => {
+			const requestedBasePages = new Set<number>();
+			for (let iter = 0; iter < steps; iter++) {
+				while (rafs.length > 0) rafs.shift()!(t);
+				t += 16;
+				const pending = sent.splice(0);
+				if (pending.length === 0 && rafs.length === 0) break;
+				for (const job of pending) {
+					if (job.t === "tile" && (job.x as number) === 0 && (job.y as number) === 0 && (job.scale as number) <= 1.2) {
+						requestedBasePages.add(job.page as number);
+					}
+					replyJob(job);
+				}
+			}
+			return requestedBasePages;
+		};
+
+		// Settle on page 5 at 1.8x @ 2x DPR so visible + surrounding sharp look-ahead tiles fill >= 80% of 64 MiB.
+		pump(160);
+		assert.ok(
+			comp.textureBytes >= 64 * 1024 * 1024 * 0.8,
+			`expected sharp + base tiles to fill >= 80% of 64 MiB budget, got ${(comp.textureBytes / (1024 * 1024)).toFixed(2)} MiB`,
+		);
+
+		// Scroll down while keeping pages 5..6's sharp tiles planned (>= 51.2 MiB); on the very next frame,
+		// the newly entering off-screen look-ahead page (page 10) must be requested immediately rather than
+		// blocked by sharp tiles.
+		sent.length = 0;
+		core.command({ type: "scroll-by", dx: 0, dy: 1450 });
+		while (rafs.length > 0) rafs.shift()!(t);
+		t += 16;
+		const queuedKeys = (core as unknown as { tiles: Map<string, { page: number; scale: number; x: number; y: number }> }).tiles;
+		const hasPage10Base = [...queuedKeys.values()].some((tile) => tile.page === 10 && tile.x === 0 && tile.y === 0 && tile.scale <= 1.2);
+		assert.ok(hasPage10Base, "offscreen look-ahead page 10 base tile must be planned immediately even when sharp tiles fill >= 80% of 64 MiB");
+
+		// Also verify zooming out from 1.8x to 0.15x while sharp tiles remain drawn on visible pages
+		// still settles cleanly with 0 pending rAFs instead of thrashing offscreen base tiles.
+		core.command({ type: "zoom", zoom: 0.15 });
+		let zoomOutJobs = 0;
+		for (let iter = 0; iter < 120; iter++) {
+			while (rafs.length > 0) rafs.shift()!(t);
+			t += 16;
+			const pending = sent.splice(0);
+			if (pending.length === 0 && rafs.length === 0) break;
+			for (const job of pending) {
+				if (job.t === "tile") zoomOutJobs++;
+				replyJob(job);
+			}
+		}
+		assert.equal(rafs.length, 0, "zooming out from 1.8x to 0.15x with cached sharp tiles must settle idle");
+		assert.ok(zoomOutJobs < 80, `expected bounded base tile renders after zoom-out, got ${zoomOutJobs}`);
+	} finally {
+		core.dispose();
+	}
+});

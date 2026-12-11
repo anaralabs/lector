@@ -130,7 +130,7 @@ Pages are **0-based** everywhere. Page-space geometry is in PDF points with a to
 | `selectionColor` / `selectionColorDark` | blue / deep blue | selection fill in light / dark mode (rgba 0–1); both live-updatable, so a host tint works in both modes |
 | `highlightColor` | yellow | default highlight colour |
 | `gamma` | `1.25` | glyph darkening |
-| `textureBudgetMB` | `384` (128 on touch) | GPU tile budget |
+| `textureBudgetMB` | `384` (`128`/`96` on `<= 4 GB` desktop; `96`/`64` on touch) | GPU tile budget |
 | `initialZoom` | `"fit-width"` | `"fit-width"`, `"fit-page"` or a zoom factor |
 | `initialPage`, `initialTop` | `0`, `0` | first page (0-based) and points below its top, applied before the first paint |
 | `initialOffset` | `null` | css px from the document top at the initial zoom (lector's `initialOffset`; pair with `scrollState().top`) |

@@ -184,6 +184,23 @@ export function rasterWorkerCount({ cores, memoryGB, touch, software = false }: 
 	return memoryGB !== undefined && memoryGB <= 4 ? 2 : n;
 }
 
+/** Default GPU texture budget (MB) scaled by device class and reported RAM to curb WebGL context losses on mobile and low-RAM laptops. */
+export function defaultTextureBudgetMB({ memoryGB, touch }: { memoryGB?: number; touch: boolean }): number {
+	const mem = memoryGB !== undefined && Number.isFinite(memoryGB) && memoryGB > 0 ? memoryGB : undefined;
+	if (touch) {
+		if (mem !== undefined && mem <= 4) return 64;
+		return 96;
+	}
+	if (mem !== undefined && mem <= 2) return 96;
+	if (mem !== undefined && mem <= 4) return 128;
+	return 384;
+}
+
+/** Max recycled 512x512 GPU textures kept pooled in GLCompositor: tighter on low-memory budgets to avoid holding 32 MiB of idle VRAM. */
+export function defaultTilePoolMax(textureBudgetMB: number): number {
+	return textureBudgetMB <= 128 ? 8 : 32;
+}
+
 /** PDFium heaps a page keeps alive across its viewers: Chrome reserves the same address space for each, whatever its size, and refuses the 125th. */
 export const PAGE_PDFIUM_BUDGET = 16;
 
