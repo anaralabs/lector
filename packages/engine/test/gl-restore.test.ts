@@ -489,3 +489,129 @@ test("ViewerCore keeps requesting offscreen base look-ahead tiles while scrollin
 		core.dispose();
 	}
 });
+
+test("ViewerCore keeps requesting offscreen base look-ahead tiles when sharp tiles fill >80% of a 64 MiB budget", () => {
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 820,
+		height: 1180,
+		getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "webgl2", textureBudgetMB: 64, initialZoom: 1.8, initialPage: 5 },
+	);
+	try {
+		const comp = (core as unknown as { gl: GLCompositor }).gl;
+		core.handle({ type: "resize", w: 820, h: 1180, dpr: 2 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 60,
+				sizes: Array.from({ length: 60 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 60, encrypted: false, hasForm: false },
+			},
+		});
+
+		const replyJob = (job: Record<string, unknown>) => {
+			if (job.t === "tile") {
+				const w = job.w as number;
+				const h = job.h as number;
+				port.onmessage?.({ data: { t: "tile", id: job.id, buf: new ArrayBuffer(w * h * 4), w, h, ms: 2, heap: 0 } });
+			} else if (job.t === "text") {
+				port.onmessage?.({ data: { t: "text", id: job.id, codes: new Uint32Array(0), boxes: new Float32Array(0), size: { w: 612, h: 792 }, links: [], images: [], ms: 1, heap: 0 } });
+			} else if (job.t === "outline") {
+				port.onmessage?.({ data: { t: "outline", id: job.id, items: [], heap: 0 } });
+			} else if (job.t === "annots") {
+				port.onmessage?.({ data: { t: "annots", id: job.id, annots: [], heap: 0 } });
+			} else if (job.t === "images") {
+				port.onmessage?.({ data: { t: "images", id: job.id, images: [], heap: 0 } });
+			} else if (job.t === "figures") {
+				port.onmessage?.({ data: { t: "figures", id: job.id, figures: [], heap: 0 } });
+			}
+		};
+		let t = 16;
+		const pump = (steps = 90) => {
+			const requestedBasePages = new Set<number>();
+			for (let iter = 0; iter < steps; iter++) {
+				while (rafs.length > 0) rafs.shift()!(t);
+				t += 16;
+				const pending = sent.splice(0);
+				if (pending.length === 0 && rafs.length === 0) break;
+				for (const job of pending) {
+					if (job.t === "tile" && (job.x as number) === 0 && (job.y as number) === 0 && (job.scale as number) <= 1.2) {
+						requestedBasePages.add(job.page as number);
+					}
+					replyJob(job);
+				}
+			}
+			return requestedBasePages;
+		};
+
+		// Settle on page 5 at 1.8x @ 2x DPR so visible + surrounding sharp look-ahead tiles fill >= 80% of 64 MiB.
+		pump(160);
+		assert.ok(
+			comp.textureBytes >= 64 * 1024 * 1024 * 0.8,
+			`expected sharp + base tiles to fill >= 80% of 64 MiB budget, got ${(comp.textureBytes / (1024 * 1024)).toFixed(2)} MiB`,
+		);
+
+		// Scroll down while keeping pages 5..6's sharp tiles planned (>= 51.2 MiB); on the very next frame,
+		// the newly entering off-screen look-ahead page (page 10) must be requested immediately rather than
+		// blocked by sharp tiles.
+		sent.length = 0;
+		core.command({ type: "scroll-by", dx: 0, dy: 1450 });
+		while (rafs.length > 0) rafs.shift()!(t);
+		t += 16;
+		const queuedKeys = (core as unknown as { tiles: Map<string, { page: number; scale: number; x: number; y: number }> }).tiles;
+		const hasPage10Base = [...queuedKeys.values()].some((tile) => tile.page === 10 && tile.x === 0 && tile.y === 0 && tile.scale <= 1.2);
+		assert.ok(hasPage10Base, "offscreen look-ahead page 10 base tile must be planned immediately even when sharp tiles fill >= 80% of 64 MiB");
+
+		// Also verify zooming out from 1.8x to 0.15x while sharp tiles remain drawn on visible pages
+		// still settles cleanly with 0 pending rAFs instead of thrashing offscreen base tiles.
+		core.command({ type: "zoom", zoom: 0.15 });
+		let zoomOutJobs = 0;
+		for (let iter = 0; iter < 120; iter++) {
+			while (rafs.length > 0) rafs.shift()!(t);
+			t += 16;
+			const pending = sent.splice(0);
+			if (pending.length === 0 && rafs.length === 0) break;
+			for (const job of pending) {
+				if (job.t === "tile") zoomOutJobs++;
+				replyJob(job);
+			}
+		}
+		assert.equal(rafs.length, 0, "zooming out from 1.8x to 0.15x with cached sharp tiles must settle idle");
+		assert.ok(zoomOutJobs < 80, `expected bounded base tile renders after zoom-out, got ${zoomOutJobs}`);
+	} finally {
+		core.dispose();
+	}
+});

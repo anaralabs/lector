@@ -3695,18 +3695,19 @@ export class ViewerCore {
 		const keep = new Set<string>();
 		this.pinned.clear();
 		// Near the texture budget, keep what is cached ahead but stop fetching more.
-		// Off-screen base tiles check planned (wanted/drawn) bytes rather than total textureBytes so
-		// old evictable LRU tiles never block look-ahead during scrolling while an over-budget zoomed-out
-		// view still stops requesting off-screen base tiles instead of thrashing.
+		// Off-screen base tiles check non-evictable drawn bytes plus planned whole-page (base/preview)
+		// bytes rather than total textureBytes: old LRU tiles and off-screen sharp look-ahead tiles
+		// never block the next page's base bitmap, while drawn + planned base tiles (including sharp
+		// tiles still drawn on visible pages after zooming out) still stop zoomed-out thrashing.
 		const budgetBytes = this.budgetBytes();
 		const roomAhead = this.gl.textureBytes < budgetBytes * 0.8;
-		let plannedBytes = 0;
+		let plannedBaseBytes = 0;
 		for (const t of this.tiles.values()) {
-			if (t.tex && (t.lastWanted >= this.frameId - 1 || t.lastUsed >= this.frameId - 1)) {
-				plannedBytes += t.w * t.h * 4;
+			if (t.tex && (t.lastUsed >= this.frameId - 1 || (t.scale <= this.baseScale(t.page) && t.lastWanted >= this.frameId - 1))) {
+				plannedBaseBytes += t.w * t.h * 4;
 			}
 		}
-		const baseRoomAhead = plannedBytes < budgetBytes * 0.8;
+		const baseRoomAhead = plannedBaseBytes < budgetBytes * 0.8;
 		const remote = this.pool.affinity;
 		// While remote pages are still opening, flying, or waiting to paint sharp — or during a
 		// programmatic jump flight / post-jump sharp wait — dedicate all workers to the landing target
