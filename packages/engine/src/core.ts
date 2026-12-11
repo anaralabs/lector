@@ -629,6 +629,7 @@ export class ViewerCore {
 	private cache: TileCache | null = null;
 	private targetScale = 1;
 	private lastZoomChange = -1e9;
+	private discreteZoom = false;
 	private lastMoveAt = -1e9;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1514,12 +1515,12 @@ export class ViewerCore {
 	}
 
 	/** A zoom the user asked for: leaves fit-width mode. */
-	private userZoom(zoom: number, sx: number, sy: number) {
+	private userZoom(zoom: number, sx: number, sy: number, discrete = false) {
 		this.fitMode = false;
-		this.zoomAt(zoom, sx, sy);
+		this.zoomAt(zoom, sx, sy, discrete);
 	}
 
-	private zoomAt(zoom: number, sx: number, sy: number) {
+	private zoomAt(zoom: number, sx: number, sy: number, discrete = false) {
 		const z = this.clampZoom(zoom);
 		if (z === this.cam.zoom) return;
 		const px = this.cam.x + sx / this.cam.zoom;
@@ -1528,14 +1529,26 @@ export class ViewerCore {
 		this.cam.x = px - sx / z;
 		this.cam.y = py - sy / z;
 		this.clampCamera();
-		this.zoomChanged();
+		this.zoomChanged(discrete);
 	}
 
-	private zoomChanged() {
+	private zooming(now: number) {
+		return !this.discreteZoom && now - this.lastZoomChange < ZOOM_SETTLE_MS;
+	}
+
+	private zoomChanged(discrete = false) {
+		this.discreteZoom = discrete;
 		this.lastZoomChange = performance.now();
 		this.sharpWait = { cause: "zoom", since: this.lastZoomChange };
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		if (this.disposed) return;
+		// A button or keyboard step already names the final scale. Only continuous
+		// gestures and resizes need a delayed pass after the zoom pyramid.
+		if (discrete) {
+			this.settleTimer = null;
+			this.requestFrame();
+			return;
+		}
 		this.settleTimer = setTimeout(() => {
 			this.settleTimer = null;
 			this.requestFrame();
@@ -1991,8 +2004,8 @@ export class ViewerCore {
 		const page = this.vh * 0.9;
 		const cx = this.vw / 2;
 		const cy = this.vh / 2;
-		if (msg.mod && (msg.key === "=" || msg.key === "+")) this.userZoom(this.cam.zoom * 1.25, cx, cy);
-		else if (msg.mod && msg.key === "-") this.userZoom(this.cam.zoom / 1.25, cx, cy);
+		if (msg.mod && (msg.key === "=" || msg.key === "+")) this.userZoom(this.cam.zoom * 1.25, cx, cy, true);
+		else if (msg.mod && msg.key === "-") this.userZoom(this.cam.zoom / 1.25, cx, cy, true);
 		else if (msg.mod && msg.key === "0") this.command({ type: this.fitMode === "page" ? "fit-page" : "fit-width" });
 		else if (msg.key === "ArrowDown") this.panBy(0, line);
 		else if (msg.key === "ArrowUp") this.panBy(0, -line);
@@ -2053,13 +2066,13 @@ export class ViewerCore {
 			case "zoom": {
 				if (!Number.isFinite(cmd.zoom)) return;
 				const hadFlight = this.cancelFlight("command", false);
-				this.userZoom(cmd.zoom, cmd.x ?? this.vw / 2, cmd.y ?? this.vh / 2);
+				this.userZoom(cmd.zoom, cmd.x ?? this.vw / 2, cmd.y ?? this.vh / 2, true);
 				if (hadFlight) this.replanNow();
 				return;
 			}
 			case "fit-width": {
 				const hadFlight = this.cancelFlight("command", false);
-				this.zoomAt(this.fitZoom("width"), this.vw / 2, 0);
+				this.zoomAt(this.fitZoom("width"), this.vw / 2, 0, true);
 				this.fitMode = "width";
 				if (hadFlight) this.replanNow();
 				this.requestFrame();
@@ -2072,7 +2085,7 @@ export class ViewerCore {
 				const zoomed = zoom !== this.cam.zoom;
 				this.cam = this.clampCam(this.fitPageCam(page, zoom));
 				this.fitMode = "page";
-				if (zoomed) this.zoomChanged();
+				if (zoomed) this.zoomChanged(true);
 				if (hadFlight) this.replanNow();
 				this.requestFrame();
 				return;
@@ -3681,7 +3694,7 @@ export class ViewerCore {
 		const flight = this.flight;
 		const cam = flight ? flight.to : this.cam;
 		const S = cam.zoom * this.motionDpr(now);
-		const zooming = !flight && now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		const zooming = !flight && this.zooming(now);
 		// If settleTimer already fired but rAF `now` lagged performance.now() behind ZOOM_SETTLE_MS,
 		// request one follow-up frame so zoom settles to exact S instead of stalling on the pyramid scale.
 		if (zooming && !this.settleTimer) this.requestFrame();
@@ -4020,7 +4033,7 @@ export class ViewerCore {
 
 		this.trackMotion(now);
 		const visible = this.plan(now);
-		const activeMotion = moving || this.moving(now) || now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		const activeMotion = moving || this.moving(now) || this.zooming(now);
 		this.uploadArrived(visible, activeMotion);
 		const { sharp, settled } = this.draw(visible, now);
 		if (this.marksAnimating(now)) moving = true;
@@ -4080,7 +4093,7 @@ export class ViewerCore {
 		if (t - wait.since > 15000) {
 			this.sharpWait = null;
 			if (this.pool.affinity || wait.cause === "jump") this.requestFrame();
-		} else if (now - this.lastZoomChange >= ZOOM_SETTLE_MS) {
+		} else if (!this.zooming(now)) {
 			if (sharp) {
 				this.sharpWait = null;
 				this.emit({ type: "sharp", cause: wait.cause, ms: t - wait.since });
@@ -4117,7 +4130,7 @@ export class ViewerCore {
 		let sharp = true;
 		let settled = true;
 		const gl = this.gl;
-		const zooming = !!this.flight || now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		const zooming = !!this.flight || this.zooming(now);
 		// 2D mid-zoom: a CPU's bilinear blits cost per pixel, so draw at most 1x and let the browser stretch it until the zoom settles.
 		const dpr = gl.kind === "canvas2d" && zooming && this.opts.motionResolution ? Math.min(this.dpr, 1) : this.motionDpr(now);
 		if (gl.kind === "canvas2d" && dpr !== this.drawnDpr) {

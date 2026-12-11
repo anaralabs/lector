@@ -1243,6 +1243,41 @@ test("offscreen search skips links/widgets (meta: false), visible visit loads me
 	}
 });
 
+test("discrete zoom and fit commands plan the final scale on the first frame, even after a wheel gesture", () => {
+	const { core, events, rafs } = makeCore(1, { initialZoom: 1, adaptive: false });
+	try {
+		core.handle({ type: "resize", w: 800, h: 600, dpr: 2 });
+		core.command({ type: "fit-page" });
+		const c = core as unknown as {
+			cam: { zoom: number };
+			targetScale: number;
+			reportSharp(sharp: boolean, settled: boolean, now: number): void;
+		};
+		const wheel = () => core.handle({ type: "wheel", x: 100, y: 80, dx: 0, dy: -10, ctrl: true, mode: 0 });
+		const nextFrame = () => rafs.shift()!(performance.now());
+		const exact = () => Math.round(c.cam.zoom * 2 * 4096) / 4096;
+		for (const action of [
+			() => core.command({ type: "zoom", zoom: 1.15 }),
+			() => core.command({ type: "fit-width" }),
+			() => core.command({ type: "fit-page" }),
+			() => core.handle({ type: "key", key: "+", mod: true, shift: true }),
+		]) {
+			wheel();
+			nextFrame();
+			assert.notEqual(c.targetScale, exact(), "wheel motion still uses the zoom pyramid");
+			const before = events.filter((e) => e.type === "sharp").length;
+			action();
+			nextFrame();
+			assert.equal(c.targetScale, exact());
+			assert.equal(events.filter((e) => e.type === "sharp").length, before, "tiles are still pending");
+			c.reportSharp(true, true, performance.now());
+			assert.equal(events.filter((e) => e.type === "sharp").length, before + 1);
+		}
+	} finally {
+		core.dispose();
+	}
+});
+
 test("zooming quantizes down to half-octave pyramid without oversampling, skips offscreen sharp look-ahead, and visible sharp tiles outrank offscreen base tiles", () => {
 	const { core, events } = makeCore(10, { initialZoom: 1.0, adaptive: false });
 	try {
