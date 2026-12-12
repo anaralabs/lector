@@ -1609,13 +1609,18 @@ test("active scroll WASM pressure respects pre-paint, flight, remote sharpWait, 
 });
 
 test("a tile touching the viewport edge cannot replace the preview or signal sharp", () => {
-	const { core } = makeCore(1, { adaptive: false });
+	const { core, events } = makeCore(1, { adaptive: false });
 	try {
 		core.handle({ type: "resize", w: 128, h: 128, dpr: 1 });
 		const c = core as unknown as {
 			layout: { x: number; y: number }[];
 			cam: { x: number; y: number; zoom: number };
 			targetScale: number;
+			tiles: Map<string, { tex: string | null; scale: number }>;
+			plan(now: number): number[];
+			reportSharp(sharp: boolean, settled: boolean, now: number): void;
+			sharpWait: { cause: string; since: number };
+			coveredByTarget(page: number, ready: unknown[], target: number): boolean;
 			tilesByPage: Map<number, Set<unknown>>;
 			gl: { drawTexture(texture: string): void; free(): void };
 			draw(visible: number[], now: number): { sharp: boolean; settled: boolean };
@@ -1629,6 +1634,7 @@ test("a tile touching the viewport edge cannot replace the preview or signal sha
 		const base = { page: 0, scale: 1, x: 0, y: 0, w: 612, h: 792, tex: "base" };
 		const tile = { ...base, scale: 4, w: 512, h: 512, x: 512, y: 512, tex: "target" };
 		for (const [x, y] of [[0, 512], [1024, 512], [512, 0], [512, 1024]]) {
+			assert.equal(c.coveredByTarget(0, [{ ...tile, x, y }], tile.scale), false);
 			draws.length = 0;
 			c.tilesByPage.set(0, new Set([base, { ...tile, x, y, tex: "neighbor" }]));
 			assert.deepEqual(c.draw([0], performance.now()), { sharp: false, settled: false });
@@ -1638,6 +1644,24 @@ test("a tile touching the viewport edge cannot replace the preview or signal sha
 		c.tilesByPage.set(0, new Set([base, tile]));
 		assert.equal(c.draw([0], performance.now()).sharp, true);
 		assert.deepEqual(draws, ["target"]);
+
+		// At a fractional zoom the bottom can be just past a tile boundary in
+		// raster pixels, even though division rounds the tile origin onto the edge.
+		core.handle({ type: "resize", w: 800, h: 1024, dpr: 1.5 });
+		c.cam = { x: c.layout[0]!.x, y: c.layout[0]!.y, zoom: 1.25 ** 5 };
+		c.tilesByPage.clear();
+		c.tiles.clear();
+		const now = performance.now() + 250;
+		c.sharpWait = { cause: "load", since: now };
+		const visible = c.plan(now);
+		for (const tile of c.tiles.values()) tile.tex = tile.scale === c.targetScale ? "target" : "base";
+		draws.length = 0;
+		const frame = c.draw(visible, now);
+		c.reportSharp(frame.sharp, frame.settled, now);
+		assert.deepEqual(frame, { sharp: true, settled: true });
+		assert.ok(events.some((e) => e.type === "sharp"));
+		assert.ok(draws.includes("target") && !draws.includes("base"));
+		assert.equal(c.coveredByTarget(0, [base], base.scale), true);
 	} finally {
 		core.dispose();
 	}

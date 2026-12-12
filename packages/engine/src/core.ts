@@ -4167,7 +4167,8 @@ export class ViewerCore {
 			for (const t of this.tilesByPage.get(p) ?? []) {
 				if (!t.tex && !t.failed) continue;
 				if (!this.tileMatchesBakeTag(t, bakeTag)) continue;
-				if (t.x / t.scale >= vx1 || (t.x + t.w) / t.scale <= vx0 || t.y / t.scale >= vy1 || (t.y + t.h) / t.scale <= vy0) continue;
+				// Match the planner's pixel-space bounds even when division would round onto an edge.
+				if (t.x >= vx1 * t.scale || t.x + t.w <= vx0 * t.scale || t.y >= vy1 * t.scale || t.y + t.h <= vy0 * t.scale) continue;
 				if (t.failed) {
 					settledTiles.push(t);
 					continue;
