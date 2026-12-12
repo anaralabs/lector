@@ -630,6 +630,7 @@ export class ViewerCore {
 	private targetScale = 1;
 	private lastZoomChange = -1e9;
 	private discreteZoom = false;
+	private lastZoomStep = -1e9;
 	private lastMoveAt = -1e9;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1536,18 +1537,19 @@ export class ViewerCore {
 		return !this.discreteZoom && now - this.lastZoomChange < ZOOM_SETTLE_MS;
 	}
 
-	private zoomChanged(discrete = false) {
-		this.discreteZoom = discrete;
-		this.lastZoomChange = performance.now();
-		this.sharpWait = { cause: "zoom", since: this.lastZoomChange };
+	private zoomChanged(step = false) {
+		const now = performance.now();
+		// Repeated commands use the same pyramid and settle window as a gesture.
+		this.discreteZoom = step && now - this.lastZoomStep >= ZOOM_SETTLE_MS;
+		this.lastZoomStep = step ? now : -1e9;
+		this.lastZoomChange = now;
+		this.sharpWait = { cause: "zoom", since: now };
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		if (this.disposed) return;
-		// A button or keyboard step already names the final scale. Only continuous
-		// gestures and resizes need a delayed pass after the zoom pyramid.
-		if (discrete) {
-			this.settleTimer = null;
-			this.requestFrame();
-			return;
+		if (this.discreteZoom) {
+			// This camera is already at its destination. Avoid a 1x motion pass on adaptive 2D.
+			this.movedCam = { ...this.cam };
+			this.lastMoveAt = -1e9;
 		}
 		this.settleTimer = setTimeout(() => {
 			this.settleTimer = null;
@@ -3695,9 +3697,9 @@ export class ViewerCore {
 		const cam = flight ? flight.to : this.cam;
 		const S = cam.zoom * this.motionDpr(now);
 		const zooming = !flight && this.zooming(now);
-		// If settleTimer already fired but rAF `now` lagged performance.now() behind ZOOM_SETTLE_MS,
-		// request one follow-up frame so zoom settles to exact S instead of stalling on the pyramid scale.
-		if (zooming && !this.settleTimer) this.requestFrame();
+		// Even a single step defers offscreen work. A late rAF timestamp can precede the timer.
+		const recentZoom = now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		if (recentZoom && !flight && !this.settleTimer) this.requestFrame();
 		const adaptive = this.adaptive;
 		const moving = this.moving(now);
 		// While the zoom is moving, quantize down to a half-octave pyramid (sqrt(2) steps) so
@@ -3785,11 +3787,11 @@ export class ViewerCore {
 
 		// 2. sharp tiles: destination/visible first (by distance from centre), then look-ahead.
 		// Skip intermediate scrolled-past pages during flight, offscreen look-ahead while focused on a jump/remote target,
-		// active zoom (scale changes again at ZOOM_SETTLE_MS), when arrived uploads already back up behind the per-frame
+		// recent zoom (a repeated command may change scale again), when arrived uploads already back up behind the per-frame
 		// upload pacer, and on 2D adaptive motion where raster competes with frame blits.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
-			...(focusOnly || zooming || uploadBackpressure || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
+			...(focusOnly || recentZoom || uploadBackpressure || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {

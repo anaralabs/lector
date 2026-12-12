@@ -1278,6 +1278,44 @@ test("discrete zoom and fit commands plan the final scale on the first frame, ev
 	}
 });
 
+test("an isolated zoom uses full resolution on adaptive displays and repeated steps reuse the pyramid", () => {
+	const { core, rafs } = makeCore(2, { initialZoom: 1, adaptive: true });
+	const savedNow = performance.now;
+	let now = savedNow.call(performance);
+	performance.now = () => now;
+	try {
+		core.handle({ type: "resize", w: 800, h: 600, dpr: 2 });
+		core.command({ type: "fit-page" });
+		const c = core as unknown as {
+			drawnDpr: number;
+			targetScale: number;
+			pool: { queue: Map<string, { priority: number }> };
+		};
+		const step = (zoom: number, elapsed: number) => {
+			now += elapsed;
+			core.command({ type: "zoom", zoom });
+			rafs.shift()!(now);
+		};
+		step(1.5, 250);
+		assert.equal(c.targetScale, 3);
+		assert.equal(c.drawnDpr, 2);
+		assert.ok([...c.pool.queue.values()].every((job) => job.priority < 30));
+		step(1.6, 16);
+		assert.equal(c.targetScale, Math.round(Math.SQRT2 * 4096) / 4096);
+		step(1.7, 16);
+		assert.equal(c.targetScale, Math.round(Math.SQRT2 * 4096) / 4096);
+		now += 250;
+		core.requestFrame();
+		rafs.shift()!(now);
+		assert.equal(c.targetScale, Math.round(3.4 * 4096) / 4096);
+		assert.equal(c.drawnDpr, 2);
+		assert.ok([...c.pool.queue.values()].some((job) => job.priority >= 30));
+	} finally {
+		performance.now = savedNow;
+		core.dispose();
+	}
+});
+
 test("zooming quantizes down to half-octave pyramid without oversampling, skips offscreen sharp look-ahead, and visible sharp tiles outrank offscreen base tiles", () => {
 	const { core, events } = makeCore(10, { initialZoom: 1.0, adaptive: false });
 	try {
