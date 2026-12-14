@@ -632,6 +632,7 @@ export class ViewerCore {
 	private discreteZoom = false;
 	private lastZoomStep = -1e9;
 	private lastMoveAt = -1e9;
+	private scrollDir = 0;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
 	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1560,6 +1561,10 @@ export class ViewerCore {
 
 	private panBy(dx: number, dy: number) {
 		this.pendingFraction = null;
+		if (dy !== 0) this.scrollDir = Math.sign(dy);
+		if (this.painted && (dx !== 0 || dy !== 0) && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+			this.sharpWait = null;
+		}
 		this.cam.x += dx / this.cam.zoom;
 		this.cam.y += dy / this.cam.zoom;
 		this.clampCamera();
@@ -2115,8 +2120,13 @@ export class ViewerCore {
 				if (!Number.isFinite(cmd.fraction)) return;
 				const hadFlight = this.cancelFlight("command", false);
 				const viewH = this.vh / this.cam.zoom;
+				const prevY = this.cam.y;
 				const fraction = Math.max(0, Math.min(1, cmd.fraction));
 				this.cam.y = fraction * Math.max(0, this.docH - viewH);
+				if (this.cam.y !== prevY) this.scrollDir = Math.sign(this.cam.y - prevY);
+				if (this.painted && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+					this.sharpWait = null;
+				}
 				this.clampCamera();
 				// Exact only once every size is known: the target is re-solved as they arrive (pages around it first).
 				if (this.unknown > 0) {
@@ -3741,10 +3751,25 @@ export class ViewerCore {
 		const near = focusOnly ? targetVisible : this.pagesIn(ahead);
 		const cx = (view.x0 + view.x1) / 2;
 		const cy = (view.y0 + view.y1) / 2;
-		// Pages whose size is still an estimate get their size first, and no tiles until then.
-		this.requestSizes(near, -2);
-		if (!jumpFocus) this.backgroundSizes(visible[0] ?? 0);
 		const shown = new Set(targetVisible);
+		const remoteScroll = remote && !focusOnly && moving;
+		const padBefore = focusOnly ? 0 : !remote ? 3 : remoteScroll && this.scrollDir < 0 ? 3 : 1;
+		const padAfter = focusOnly ? 0 : !remote ? 3 : remoteScroll && this.scrollDir > 0 ? 3 : 1;
+		const first = Math.max(0, (near[0] ?? 0) - padBefore);
+		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + padAfter);
+		// Pages whose size is still an estimate get their size first, and no tiles until then.
+		this.requestSizes(targetVisible, -2);
+		if (!focusOnly && this.unknown > 0) {
+			const lookAheadSizes: number[] = [];
+			for (let p = first; p <= last; p++) {
+				if (!shown.has(p) && this.estimated[p]) lookAheadSizes.push(p);
+			}
+			if (lookAheadSizes.length) {
+				lookAheadSizes.sort((a, b) => Math.abs(this.layout[a]!.y + this.layout[a]!.h / 2 - cy) - Math.abs(this.layout[b]!.y + this.layout[b]!.h / 2 - cy));
+				this.requestSizes(lookAheadSizes, remoteScroll ? 8 : 14);
+			}
+		}
+		if (!jumpFocus) this.backgroundSizes(visible[0] ?? 0);
 		const baseTile = (p: number, priority: number, pin = false) => {
 			if (this.estimated[p]) return;
 			const s = this.baseScale(p);
@@ -3775,23 +3800,23 @@ export class ViewerCore {
 		}
 
 		// 1. a whole-page base bitmap for everything near the viewport: never blank.
-		// Visible base tiles run first (0); offscreen look-ahead base tiles run after visible sharp tiles (10).
-		const pad = focusOnly ? 0 : remote ? 1 : 3;
-		const first = Math.max(0, (near[0] ?? 0) - pad);
-		const last = Math.min(this.layout.length - 1, (near[near.length - 1] ?? 0) + pad);
+		// Visible base tiles run first (0); while actively scrolling a remote PDF, upcoming base tiles run ahead of visible sharp tiles (10).
 		const nearSet = new Set(near);
+		const firstShown = targetVisible[0] ?? 0;
+		const lastShown = targetVisible[targetVisible.length - 1] ?? -1;
 		for (let p = first; p <= last; p++) {
-			const basePrio = shown.has(p) ? 0 : nearSet.has(p) ? 15 : 25;
+			const aheadInDir = remoteScroll && (this.scrollDir > 0 ? p > lastShown : this.scrollDir < 0 ? p < firstShown : false);
+			const basePrio = shown.has(p) ? 0 : aheadInDir ? 9 : nearSet.has(p) ? 15 : 25;
 			baseTile(p, basePrio + Math.abs(this.layout[p]!.y + this.layout[p]!.h / 2 - cy) / 1e6);
 		}
 
 		// 2. sharp tiles: destination/visible first (by distance from centre), then look-ahead.
 		// Skip intermediate scrolled-past pages during flight, offscreen look-ahead while focused on a jump/remote target,
 		// recent zoom (a repeated command may change scale again), when arrived uploads already back up behind the per-frame
-		// upload pacer, and on 2D adaptive motion where raster competes with frame blits.
+		// upload pacer, during active remote scrolling, and on 2D adaptive motion where raster competes with frame blits.
 		const sharpPasses = [
 			...(adaptive && zooming ? [] : [[targetVisible, view, 10] as const]),
-			...(focusOnly || recentZoom || uploadBackpressure || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
+			...(focusOnly || recentZoom || uploadBackpressure || remoteScroll || (adaptive && moving) ? [] : [[near, ahead, 30] as const]),
 		];
 		for (const [pages, region, base] of sharpPasses) {
 			for (const p of pages) {
@@ -3994,9 +4019,12 @@ export class ViewerCore {
 		this.movedCam = { ...c };
 		this.lastMoveAt = now;
 		// A frame once the camera rests brings back full resolution and look-ahead.
-		if (!this.adaptive || this.disposed) return;
+		if ((!this.adaptive && !this.pool.affinity) || this.disposed) return;
 		if (this.moveTimer) clearTimeout(this.moveTimer);
-		this.moveTimer = setTimeout(() => this.requestFrame(), MOVE_SETTLE_MS + 10);
+		this.moveTimer = setTimeout(() => {
+			this.moveTimer = null;
+			this.requestFrame();
+		}, MOVE_SETTLE_MS + 10);
 	}
 
 	private frame(now: number) {
