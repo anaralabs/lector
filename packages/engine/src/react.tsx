@@ -20,7 +20,7 @@ export interface LectorViewProps extends Omit<ViewerOptions, "onEvent" | "signal
 }
 
 export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function LectorView(
-	{ source, options, onEvent, onViewer, className, style, wasmUrl, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, tileCache },
+	{ source, options, onEvent, onViewer, className, style, wasmUrl, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, credentials, tileCache },
 	ref,
 ) {
 	const container = useRef<HTMLDivElement>(null);
@@ -51,6 +51,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			rangeLoading,
 			autoFetch,
 			fileSize: latest.current.fileSize,
+			credentials,
 			tileCache: latest.current.tileCache,
 			signal: ac.signal,
 			...latest.current.options,
@@ -73,6 +74,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 					message: String(err?.message ?? err),
 					code: err instanceof EngineError ? err.code : "unknown",
 					phase: err instanceof EngineError ? err.phase : "document-load",
+					...(err instanceof EngineError && err.status !== undefined && { status: err.status }),
 				});
 			},
 		);
@@ -83,7 +85,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			latest.current.onViewer?.(null);
 		};
 		// A new password reopens the document; `viewer.unlock` retries without remounting.
-	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, tileCacheKey]);
+	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, credentials, tileCacheKey]);
 
 	const optionsKey = JSON.stringify(options ?? {});
 	useEffect(() => {

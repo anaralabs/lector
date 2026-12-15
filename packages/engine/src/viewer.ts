@@ -79,6 +79,8 @@ export interface ViewerOptions extends Partial<CoreOptions> {
 	autoFetch?: boolean;
 	/** known byte length of a URL source: with `rangeLoading` on large files (>32 MiB), fetches head and tail in parallel at t=0 without a probe round trip */
 	fileSize?: number;
+	/** fetch credentials mode for URL sources (default `"same-origin"`); set `"include"` for authenticated cross-origin URLs (e.g. browser extensions opening paywalled PDFs) */
+	credentials?: RequestCredentials;
 	/**
 	 * Keep slow pages' base bitmaps in IndexedDB, so the document opens instantly
 	 * next time (default false). `key` identifies the document (e.g. id plus
@@ -252,6 +254,30 @@ export interface RevealOptions {
 	offset?: number;
 }
 
+export function supportsRangeProtocol(url: string): boolean {
+	try {
+		const { protocol } = new URL(url);
+		return protocol === "http:" || protocol === "https:";
+	} catch {
+		return false;
+	}
+}
+
+// Sync XHR in raster workers cannot omit same-origin cookies, so same-origin "omit" falls back to whole fetch.
+export function supportsRangeCredentials(
+	url: string,
+	credentials: RequestCredentials,
+	origin = typeof location !== "undefined" ? location.origin : undefined,
+): boolean {
+	if (credentials !== "omit") return true;
+	try {
+		const targetOrigin = new URL(url).origin;
+		return targetOrigin === "null" || targetOrigin !== origin;
+	} catch {
+		return false;
+	}
+}
+
 /** Errors mirror pdf.js wording so hosts that pattern-match load failures keep working. */
 async function fetchPdf(url: string, init: RequestInit = {}) {
 	let res: Response;
@@ -260,7 +286,7 @@ async function fetchPdf(url: string, init: RequestInit = {}) {
 	} catch (err) {
 		throw new EngineError(`Failed to fetch PDF "${url}": ${String((err as Error)?.message ?? err)}`, "fetch", "document-load", url);
 	}
-	if (!res.ok) throw new EngineError(`Unexpected server response (${res.status}) while retrieving PDF "${url}".`, "fetch", "document-load", url);
+	if (!res.ok) throw new EngineError(`Unexpected server response (${res.status}) while retrieving PDF "${url}".`, "fetch", "document-load", url, res.status);
 	return res;
 }
 
@@ -325,7 +351,7 @@ export async function downloadPdf(
 		);
 	} catch (err) {
 		if (err instanceof SearchWholeAbandoned) throw err;
-		if (err instanceof ServerResponse) throw new EngineError(`Unexpected server response (${err.status}) while retrieving PDF "${url}".`, "fetch", "document-load", url);
+		if (err instanceof ServerResponse) throw new EngineError(`Unexpected server response (${err.status}) while retrieving PDF "${url}".`, "fetch", "document-load", url, err.status);
 		throw new EngineError(`Failed to fetch PDF "${url}": ${String((err as Error)?.message ?? err)}`, "fetch", "document-load", url);
 	}
 }
@@ -371,11 +397,19 @@ export interface NetCount {
 	bytes: number;
 }
 
-async function rangeBytes(url: string, start: number, end: number, net: NetCount, signal?: AbortSignal, expectedLength?: number): Promise<Uint8Array | null> {
+async function rangeBytes(
+	url: string,
+	start: number,
+	end: number,
+	net: NetCount,
+	signal?: AbortSignal,
+	expectedLength?: number,
+	credentials: RequestCredentials = "same-origin",
+): Promise<Uint8Array | null> {
 	try {
 		net.requests++;
 		// no-store: the HTTP cache lets one request per URL through at a time, which would serialise these
-		const init: RequestInit = { credentials: "same-origin", cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` }, signal };
+		const init: RequestInit = { credentials, cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` }, signal };
 		// Fast-path probes with caller-supplied fileSize never retry (matching the standard probe) so CORS preflight rejections fall back at once.
 		const res = expectedLength !== undefined ? await fetch(url, init) : await fetchRetrying(url, init);
 		net.firstByteAt ||= epochNow();
@@ -565,6 +599,7 @@ class SeedBlocks {
 		private net: NetCount,
 		private signal?: AbortSignal,
 		private expectedLength?: number,
+		private credentials: RequestCredentials = "same-origin",
 	) {}
 
 	add(start: number, bytes: Uint8Array) {
@@ -604,7 +639,7 @@ class SeedBlocks {
 
 	private async fetchRun(s: number, e: number) {
 		const request = (from: number, to: number) => {
-			const p = rangeBytes(this.url, from, to, this.net, this.signal, this.expectedLength).then((b) => {
+			const p = rangeBytes(this.url, from, to, this.net, this.signal, this.expectedLength, this.credentials).then((b) => {
 				if (b) this.add(from, b);
 				for (let g = from; g < to; g += RANGE_GRANULE) this.pending.delete(g);
 			});
@@ -619,7 +654,7 @@ class SeedBlocks {
 			try {
 				if (await stream.until(reach)) this.add(s, stream.buf.slice(s, reach));
 				else {
-					const b = await rangeBytes(this.url, s, reach, this.net, this.signal, this.expectedLength);
+					const b = await rangeBytes(this.url, s, reach, this.net, this.signal, this.expectedLength, this.credentials);
 					if (b) this.add(s, b);
 				}
 			} finally {
@@ -836,9 +871,10 @@ export async function prefetchPageFromXref(
 	page: number,
 	net: NetCount,
 	signal: AbortSignal,
+	credentials: RequestCredentials = "same-origin",
 ): Promise<{ runs: [number, Uint8Array][]; complete: boolean }> {
 	if (signal.aborted || !Number.isInteger(page) || page < 0) return { runs: [], complete: false };
-	const store = new SeedBlocks(url, rangeXref.length, net, signal);
+	const store = new SeedBlocks(url, rangeXref.length, net, signal, undefined, credentials);
 	for (const [s, b] of rangeXref.dictCache) store.blocks.set(s, b);
 	const touched = new Set<number>();
 	const touchSpan = (start: number, end: number, cacheDict = false) => {
@@ -1098,9 +1134,10 @@ export async function loadRangeXref(
 	initialSeeds: [number, Uint8Array][],
 	net: NetCount,
 	signal: AbortSignal,
+	credentials: RequestCredentials = "same-origin",
 ): Promise<{ rangeXref: RangeXref; runs: [number, Uint8Array][] } | null> {
 	if (signal.aborted || length <= 0) return null;
-	const store = new SeedBlocks(url, length, net, signal);
+	const store = new SeedBlocks(url, length, net, signal, undefined, credentials);
 	// Keep an unbounded set of already-seeded granule offsets so coalesceGranuleRuns never re-broadcasts
 	// initial head granules even if initialSeeds exceeds KNOWN_GRANULES_MAX.
 	const had = new Set<number>();
@@ -1240,17 +1277,19 @@ export async function openUrl(
 	signal: AbortSignal,
 	net: NetCount,
 	fileSize?: number,
+	credentials: RequestCredentials = "same-origin",
+	origin?: string,
 ): Promise<Opened> {
 	const answered = (res: Response) => {
 		net.requests++;
 		net.firstByteAt ||= epochNow();
 		return res;
 	};
-	const download = async (): Promise<Opened> => ({ blob: await downloadPdf(url, { signal }, answered), mode: "download" });
-	if (!range) return download();
+	const download = async (): Promise<Opened> => ({ blob: await downloadPdf(url, { credentials, signal }, answered), mode: "download" });
+	if (!range || !supportsRangeProtocol(url) || !supportsRangeCredentials(url, credentials, origin)) return download();
 	// Known large file (>32 MiB): start head + tail in parallel at t=0, eliminating one probe RTT.
 	if (fileSize !== undefined && Number.isSafeInteger(fileSize) && fileSize > RACE_FILE_MAX) {
-		const store = new SeedBlocks(url, fileSize, net, signal, fileSize);
+		const store = new SeedBlocks(url, fileSize, net, signal, fileSize, credentials);
 		const tailStart = Math.floor(Math.max(0, fileSize - TAIL_BYTES) / RANGE_GRANULE) * RANGE_GRANULE;
 		const headSpan: [number, number] = [0, Math.min(HEAD_BYTES, fileSize)];
 		await store.ensure([headSpan, [tailStart, fileSize]]);
@@ -1280,24 +1319,24 @@ export async function openUrl(
 	}
 	const askedAt = epochNow();
 	// A server that refuses the ranged request (e.g. a CORS preflight for `Range`) still serves the plain one, so the probe is not retried.
-	const res = await fetchPdf(url, { headers: { Range: `bytes=0-${RACE_FILE_MAX - 1}` }, signal }).then(answered, () => null);
+	const res = await fetchPdf(url, { credentials, headers: { Range: `bytes=0-${RACE_FILE_MAX - 1}` }, signal }).then(answered, () => null);
 	if (!res) return download();
 	const rttMs = epochNow() - askedAt;
 	const header = (name: string) => res.headers.get(name);
 	const verdict = probeVerdict({ status: res.status, contentRange: header("Content-Range"), contentEncoding: header("Content-Encoding"), contentLength: header("Content-Length") }, RACE_FILE_MAX);
-	if (verdict.kind === "full-body") return { blob: await res.blob().catch(() => downloadPdf(url, { signal }, answered)), mode: "download" };
+	if (verdict.kind === "full-body") return { blob: await res.blob().catch(() => downloadPdf(url, { credentials, signal }, answered)), mode: "download" };
 	let length = verdict.kind === "range" || verdict.kind === "whole" ? verdict.length : 0;
 	if (verdict.kind === "need-length") {
 		net.requests++;
-		const head = await fetchRetrying(url, { method: "HEAD", credentials: "same-origin", signal }).catch(() => null);
+		const head = await fetchRetrying(url, { method: "HEAD", credentials, signal }).catch(() => null);
 		length = Number(head?.ok ? head.headers.get("Content-Length") : 0) || 0;
 	}
 	if (!length || verdict.kind === "download") {
 		void res.body?.cancel().catch(() => {});
 		return download();
 	}
-	if (length > RACE_FILE_MAX) return openRanges(url, length, res, firstPage, target, signal, net);
-	return race(url, res, length, rttMs, firstPage, target, signal, net);
+	if (length > RACE_FILE_MAX) return openRanges(url, length, res, firstPage, target, signal, net, 0, false, credentials);
+	return race(url, res, length, rttMs, firstPage, target, signal, net, credentials);
 }
 
 /**
@@ -1314,6 +1353,7 @@ async function race(
 	target: number | ((count: number) => number),
 	signal: AbortSignal,
 	net: NetCount,
+	credentials: RequestCredentials = "same-origin",
 ): Promise<Opened> {
 	const stream = new FileStream(res, length, rttMs, net);
 	const ranging = new AbortController();
@@ -1327,7 +1367,7 @@ async function race(
 	);
 	const eager = length > WHOLE_FILE_MAX;
 	let viaRanges: Promise<Opened> | null = null;
-	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, eager));
+	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, eager, credentials));
 	const slow = eager ? Promise.resolve() : new Promise<void>((resolve) => (stream.onSlow = resolve));
 	const viaWhole = stream.whole.then((blob): Opened | Promise<Opened> => (blob ? { blob, mode: "whole" } : ranges()));
 	const opened = await Promise.race([slow.then(ranges).catch(() => viaWhole), viaWhole]);
@@ -1354,8 +1394,9 @@ async function openRanges(
 	net: NetCount,
 	rttMs = 0,
 	farTail = false,
+	credentials: RequestCredentials = "same-origin",
 ): Promise<Opened> {
-	const store = new SeedBlocks(url, length, net, signal);
+	const store = new SeedBlocks(url, length, net, signal, undefined, credentials);
 	if (head instanceof FileStream) {
 		store.stream = head;
 		store.waitMs = rttMs;
@@ -1369,7 +1410,7 @@ async function openRanges(
 	if (headBytes) store.add(0, headBytes);
 	await Promise.all([tail, store.ensure([[0, Math.min(HEAD_BYTES, length)]])]);
 	const first = store.bytes(0, Math.min(HEAD_BYTES, length));
-	if (!first) return { blob: await downloadPdf(url, { signal }), mode: "download" };
+	if (!first) return { blob: await downloadPdf(url, { credentials, signal }), mode: "download" };
 	let rangeXref: RangeXref | undefined;
 	let lazyXrefTailStart: number | undefined;
 	const lin = readLinearization(first, length);
@@ -1610,6 +1651,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		rangeLoading = false,
 		autoFetch = true,
 		fileSize,
+		credentials = "same-origin",
 		textLayer: wantTextLayer = true,
 		interceptFind = false,
 		tileCache = false,
@@ -1654,7 +1696,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	const refetchUrl = () => sourceUrl ?? (sourceUrlOption ? new URL(sourceUrlOption, location.href).href : undefined);
 	const blobSource = (b: Blob): DocSource => {
 		const url = refetchUrl();
-		return url ? { kind: "blob", blob: b, url } : { kind: "blob", blob: b };
+		return url ? { kind: "blob", blob: b, url, credentials } : { kind: "blob", blob: b };
 	};
 	const open = (resolved: string | ArrayBuffer | Uint8Array): Promise<void> => {
 		if (destroyed) return Promise.resolve();
@@ -1670,7 +1712,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		sourceUrl = absolute;
 		const firstPage = targetFraction === undefined && !coreOptions.initialOffset && !coreOptions.initialCamera && !targetPage;
 		const pathTarget = targetFraction !== undefined ? (count: number) => targetFraction * count : targetPage;
-		return openUrl(absolute, rangeLoading, firstPage, pathTarget, network.signal, net, fileSize).then((opened) => {
+		return openUrl(absolute, rangeLoading, firstPage, pathTarget, network.signal, net, fileSize, credentials).then((opened) => {
 			if ("blob" in opened) blob = opened.blob;
 			else {
 				stream = opened.stream ?? null;
@@ -1683,7 +1725,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			fileBytes = blob?.size ?? (opened as { length: number }).length;
 			docSource = blob
 				? blobSource(blob)
-				: { kind: "url", url: absolute, length: (opened as { length: number }).length, credentials: new URL(absolute).origin === location.origin, seeds: (opened as { seeds: [number, Uint8Array][] }).seeds };
+				: { kind: "url", url: absolute, length: (opened as { length: number }).length, credentials, seeds: (opened as { seeds: [number, Uint8Array][] }).seeds };
 		});
 	};
 	const pending = isPending(source);
@@ -1889,7 +1931,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 			const url = (docSource as { url: string }).url;
 			// Low priority for passive background caching; normal priority when full-document search explicitly needs all pages.
-			const init = fullFetchUrgent ? { signal: network.signal } : ({ priority: "low", signal: network.signal } as RequestInit);
+			const init = fullFetchUrgent ? { credentials, signal: network.signal } : ({ credentials, priority: "low", signal: network.signal } as RequestInit);
 			fullFetch = downloadPdf(
 				url,
 				init,
@@ -2889,7 +2931,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					let activeXref = xr;
 					if (!activeXref && lazyTail !== null) {
 						const initialSeeds = docSource?.kind === "url" ? [...(docSource.seeds ?? []), ...sharedSeeds] : [];
-						const loaded = await loadRangeXref(url, docLength, lazyTail, initialSeeds, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal);
+						const loaded = await loadRangeXref(url, docLength, lazyTail, initialSeeds, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal, credentials);
 						if (cancelled || destroyed || dead || blob || ac.signal.aborted) return;
 						if (!loaded) {
 							lazyXrefTailStart = null;
@@ -2907,7 +2949,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						broadcastRuns(activeXref, loaded.runs);
 					}
 					if (!activeXref) return;
-					const { runs, complete } = await prefetchPageFromXref(activeXref, url, page, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal);
+					const { runs, complete } = await prefetchPageFromXref(activeXref, url, page, { requests: 0, firstByteAt: 0, bytes: 0 }, ac.signal, credentials);
 					if (cancelled || destroyed || dead || blob || !rangeXref) return;
 					broadcastRuns(activeXref, runs);
 					if (complete) activeXref.pages.add(page);

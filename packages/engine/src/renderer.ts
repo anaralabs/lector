@@ -19,6 +19,8 @@ export interface PageRendererOptions {
 	workerUrl?: string;
 	/** builds the worker for `workerUrl`, as for `createViewer` (cross-origin hosts) */
 	createWorker?: CreateWorker;
+	/** fetch credentials mode for URL sources (default `"same-origin"`); set `"include"` for authenticated cross-origin URLs */
+	credentials?: RequestCredentials;
 	/** documents kept open at once; each holds a worker with its own PDFium heap (default 2) */
 	maxDocuments?: number;
 	/** a document nothing has asked for in this long is closed (ms, default 30s) */
@@ -86,7 +88,7 @@ interface Doc {
 const abortError = () => new DOMException("The render was aborted.", "AbortError");
 
 export function createPageRenderer(options: PageRendererOptions): PageRenderer {
-	const { wasmUrl: wasmUrlOption, workerUrl, createWorker, maxDocuments = 2, idleMs = 30_000 } = options;
+	const { wasmUrl: wasmUrlOption, workerUrl, createWorker, credentials = "same-origin", maxDocuments = 2, idleMs = 30_000 } = options;
 	const wasmUrl = new URL(wasmUrlOption, location.href).href;
 	const docs = new Map<string, Doc>();
 	let nextId = 1;
@@ -137,7 +139,7 @@ export function createPageRenderer(options: PageRendererOptions): PageRenderer {
 		const pdfium = preloadPdfium(wasmUrl);
 		const docSource: Promise<DocSource> =
 			typeof source === "string"
-				? openUrl(new URL(source, location.href).href, true, page === 0, page, network.signal, { requests: 0, firstByteAt: 0, bytes: 0 }).then((opened) => {
+				? openUrl(new URL(source, location.href).href, true, page === 0, page, network.signal, { requests: 0, firstByteAt: 0, bytes: 0 }, undefined, credentials).then((opened) => {
 						if ("blob" in opened) return { kind: "blob", blob: opened.blob };
 						const give = (start: number, bytes: Uint8Array) => {
 							const data = bytes.slice();
@@ -154,7 +156,7 @@ export function createPageRenderer(options: PageRendererOptions): PageRenderer {
 							if (!doc.closed) for (const [start, bytes] of seeds) give(start, bytes);
 						});
 						const url = new URL(source, location.href);
-						return { kind: "url", url: url.href, length: opened.length, credentials: url.origin === location.origin, seeds: opened.seeds };
+						return { kind: "url", url: url.href, length: opened.length, credentials, seeds: opened.seeds };
 					})
 				: Promise.resolve({ kind: "blob", blob: source instanceof Blob ? source : new Blob([(source instanceof Uint8Array ? source : new Uint8Array(source)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" }) });
 		const name = `lector-render-${key.slice(-24)}`;

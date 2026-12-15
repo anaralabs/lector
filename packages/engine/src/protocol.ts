@@ -38,12 +38,12 @@ export type ErrorPhase = "engine-load" | "document-load" | "render" | "text" | "
  */
 export type DocSource =
 	/** `url`: where the bytes came from, downloaded once more if they open as a cut-off file */
-	| { kind: "blob"; blob: Blob; url?: string }
+	| { kind: "blob"; blob: Blob; url?: string; credentials?: RequestCredentials }
 	| {
 			kind: "url";
 			url: string;
 			length: number;
-			credentials: boolean;
+			credentials: RequestCredentials;
 			/** bytes the main thread already fetched (file head and tail), as [offset, bytes] */
 			seeds?: [number, Uint8Array][];
 	  };
