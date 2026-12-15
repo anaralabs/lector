@@ -394,7 +394,7 @@ export type CoreEvent =
 	/** emitted by the viewer once, right after the first `painted` */
 	| { type: "load"; timings: LoadTimings }
 	/** `code`/`phase` say what failed and when (see ErrorCode, ErrorPhase) */
-	| { type: "error"; message: string; code: ErrorCode; phase: ErrorPhase; detail?: LoadFailureDetail }
+	| { type: "error"; message: string; code: ErrorCode; phase: ErrorPhase; detail?: LoadFailureDetail; status?: number }
 	/**
 	 * PDFium could not render this page (0-based, `render`: it stays blank with a
 	 * `.lector-page-failed` placeholder and has no text) or extract its text

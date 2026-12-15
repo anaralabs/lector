@@ -8,6 +8,8 @@ export class EngineError extends Error {
 		readonly phase: ErrorPhase,
 		/** the source that failed (a URL), when there is one */
 		readonly source?: string,
+		/** HTTP status code for a failed fetch, when one was received */
+		readonly status?: number,
 	) {
 		super(message);
 		this.name = "EngineError";

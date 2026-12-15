@@ -38,7 +38,7 @@ export type ErrorPhase = "engine-load" | "document-load" | "render" | "text" | "
  */
 export type DocSource =
 	/** `url`: where the bytes came from, downloaded once more if they open as a cut-off file */
-	| { kind: "blob"; blob: Blob; url?: string }
+	| { kind: "blob"; blob: Blob; url?: string; credentials?: boolean }
 	| {
 			kind: "url";
 			url: string;

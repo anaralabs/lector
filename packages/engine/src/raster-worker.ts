@@ -936,9 +936,9 @@ async function readBlobWhole() {
 }
 
 /** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
-async function downloadWhole(src: { url: string }): Promise<Blob | null> {
+async function downloadWhole(src: { url: string; credentials?: boolean }): Promise<Blob | null> {
 	try {
-		const res = await fetch(src.url, { credentials: "same-origin", cache: "no-store" });
+		const res = await fetch(src.url, { credentials: src.credentials ? "include" : "same-origin", cache: "no-store" });
 		if (res.status !== 200) return null;
 		const blob = await res.blob();
 		return bodyComplete(blob.size, res.headers.get("Content-Length"), res.headers.get("Content-Encoding")) ? blob : null;
@@ -1025,12 +1025,12 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 	let fresh = false;
 	if (cutOff && !rangeRead && source?.kind === "blob" && source.url) {
 		// the first lane downloads; the others open from the copy it shares
-		const { url } = source;
+		const { url, credentials } = source;
 		const shared = wholeBlob;
-		const blob = shared ?? (sizeHint ? await downloadWhole({ url }) : await nextWhole(REFETCH_WAIT_MS));
+		const blob = shared ?? (sizeHint ? await downloadWhole({ url, credentials }) : await nextWhole(REFETCH_WAIT_MS));
 		// the same length again is the file as stored: reopening it would fail the same way
 		if (blob && blob.size !== fileLen) {
-			source = { kind: "blob", blob, url };
+			source = { kind: "blob", blob, url, credentials };
 			fileLen = blob.size;
 			newCache();
 			fresh = true;

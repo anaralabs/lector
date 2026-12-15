@@ -29,7 +29,8 @@ export async function load(url, c, n) {
 `;
 register(`data:text/javascript,${encodeURIComponent(loader)}`);
 
-const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, loadRangeXref, markKnownGranules, openUrl, prefetchPageFromXref, SearchWholeAbandoned } = await import("../src/viewer.ts");
+const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, loadRangeXref, markKnownGranules, openUrl, prefetchPageFromXref, resolveWorkerCredentials, SearchWholeAbandoned, supportsRangeProtocol } = await import("../src/viewer.ts");
+const { EngineError } = await import("../src/errors.ts");
 
 const BIG_SIZE = RACE_FILE_MAX + 1024 * 1024; // 33 MiB
 
@@ -1583,6 +1584,103 @@ test("prefetchPageFromXref includes a mask in a bridged <=32 KiB gap without ext
 			assert.equal(coversMask, true, "mask granule bridged by store.ensure(toFetch) must still be returned in jump.runs");
 			const maskReqs = requests.slice(reqsBeforeJump).filter(([s, e]) => s <= maskGranule && e >= maskGranule);
 			assert.equal(maskReqs.length, 1, `bridged mask granule must be fetched once with its neighbors, not re-fetched: ${JSON.stringify(maskReqs)}`);
+		},
+	);
+});
+
+test("resolveWorkerCredentials honors include, omit, and same-origin", () => {
+	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "include", "chrome-extension://abc"), true);
+	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "same-origin", "chrome-extension://abc"), false);
+	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "same-origin", "https://nature.com"), true);
+	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "omit", "https://nature.com"), false);
+	assert.equal(resolveWorkerCredentials("file:///tmp/paper.pdf", "same-origin", "chrome-extension://abc"), false);
+});
+
+test("supportsRangeProtocol enables ranges only for http and https", () => {
+	assert.equal(supportsRangeProtocol("https://arxiv.org/pdf/2401.00001.pdf"), true);
+	assert.equal(supportsRangeProtocol("http://127.0.0.1:8080/a.pdf"), true);
+	assert.equal(supportsRangeProtocol("file:///Users/test/paper.pdf"), false);
+	assert.equal(supportsRangeProtocol("blob:chrome-extension://abc/123"), false);
+	assert.equal(supportsRangeProtocol("data:application/pdf;base64,JVBERi0="), false);
+});
+
+test("openUrl forwards credentials='include' across range probe, HEAD, SeedBlocks, and full download", async () => {
+	const seen: { method: string; range: string | null; credentials: RequestCredentials | undefined }[] = [];
+	const payload = new Uint8Array(64 * 1024);
+	payload.set(new TextEncoder().encode("%PDF-1.7\n"));
+	await withMockFetch(
+		async (_url, init) => {
+			const method = init?.method ?? "GET";
+			const range = new Headers(init?.headers).get("Range");
+			seen.push({ method, range, credentials: init?.credentials });
+			if (method === "HEAD") {
+				return new Response(null, { status: 200, headers: { "Content-Length": String(payload.length) } });
+			}
+			if (range) {
+				return new Response(payload, { status: 206, headers: { "Content-Length": String(payload.length) } });
+			}
+			return new Response(payload, { status: 200, headers: { "Content-Length": String(payload.length) } });
+		},
+		async () => {
+			const opened = await openUrl(
+				"https://publisher.example/article.pdf",
+				true,
+				true,
+				0,
+				new AbortController().signal,
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				undefined,
+				"include",
+			);
+			assert.ok("blob" in opened || "seeds" in opened);
+			assert.ok(seen.length > 0);
+			for (const req of seen) {
+				assert.equal(req.credentials, "include", `expected include on ${req.method} (range=${req.range})`);
+			}
+		},
+	);
+});
+
+test("openUrl skips range probing for file:// URLs even when range=true", async () => {
+	const rangesSeen: (string | null)[] = [];
+	const payload = new TextEncoder().encode("%PDF-1.4\n%%EOF\n");
+	await withMockFetch(
+		async (_url, init) => {
+			rangesSeen.push(new Headers(init?.headers).get("Range"));
+			return new Response(payload, { status: 200 });
+		},
+		async () => {
+			const opened = await openUrl(
+				"file:///Users/test/local.pdf",
+				true,
+				true,
+				0,
+				new AbortController().signal,
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				undefined,
+				"include",
+			);
+			assert.ok("blob" in opened);
+			assert.equal(opened.mode, "download");
+			assert.deepEqual(rangesSeen, [null]);
+		},
+	);
+});
+
+test("downloadPdf attaches HTTP status code to EngineError on non-OK responses", async () => {
+	await withMockFetch(
+		async () => new Response("Forbidden", { status: 403 }),
+		async () => {
+			await assert.rejects(
+				() => downloadPdf("https://paywall.example/paper.pdf", { credentials: "include" }),
+				(err: unknown) => {
+					assert.ok(err instanceof EngineError);
+					assert.equal(err.code, "fetch");
+					assert.equal(err.phase, "document-load");
+					assert.equal(err.status, 403);
+					return true;
+				},
+			);
 		},
 	);
 });
