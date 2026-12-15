@@ -7,7 +7,7 @@ import type { DocSource, ErrorCode, ErrorPhase, FromRaster, PageSize, ToRaster }
 import { RANGE_GRANULE } from "./range";
 import { type Region, regionRaster } from "./region";
 import { getEngineSupport } from "./support";
-import { openUrl, preloadPdfium, resolveWorkerCredentials } from "./viewer";
+import { openUrl, preloadPdfium } from "./viewer";
 import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./worker-start";
 
 export type { Region } from "./region";
@@ -156,7 +156,7 @@ export function createPageRenderer(options: PageRendererOptions): PageRenderer {
 							if (!doc.closed) for (const [start, bytes] of seeds) give(start, bytes);
 						});
 						const url = new URL(source, location.href);
-						return { kind: "url", url: url.href, length: opened.length, credentials: resolveWorkerCredentials(url.href, credentials, location.origin), seeds: opened.seeds };
+						return { kind: "url", url: url.href, length: opened.length, credentials, seeds: opened.seeds };
 					})
 				: Promise.resolve({ kind: "blob", blob: source instanceof Blob ? source : new Blob([(source instanceof Uint8Array ? source : new Uint8Array(source)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" }) });
 		const name = `lector-render-${key.slice(-24)}`;

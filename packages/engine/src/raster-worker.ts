@@ -875,7 +875,7 @@ function fetchBlock(start: number, end: number): Uint8Array {
 function rangeRequest(src: Extract<DocSource, { kind: "url" }>, start: number, end: number): XMLHttpRequest {
 	const xhr = new XMLHttpRequest();
 	xhr.open("GET", src.url, false);
-	xhr.withCredentials = src.credentials;
+	xhr.withCredentials = src.credentials === "include";
 	xhr.responseType = "arraybuffer";
 	xhr.setRequestHeader("Range", `bytes=${start}-${end - 1}`);
 	try {
@@ -936,9 +936,9 @@ async function readBlobWhole() {
 }
 
 /** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
-async function downloadWhole(src: { url: string; credentials?: boolean }): Promise<Blob | null> {
+async function downloadWhole(src: { url: string; credentials?: RequestCredentials }): Promise<Blob | null> {
 	try {
-		const res = await fetch(src.url, { credentials: src.credentials ? "include" : "same-origin", cache: "no-store" });
+		const res = await fetch(src.url, { credentials: src.credentials ?? "same-origin", cache: "no-store" });
 		if (res.status !== 200) return null;
 		const blob = await res.blob();
 		return bodyComplete(blob.size, res.headers.get("Content-Length"), res.headers.get("Content-Encoding")) ? blob : null;

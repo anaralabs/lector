@@ -29,7 +29,7 @@ export async function load(url, c, n) {
 `;
 register(`data:text/javascript,${encodeURIComponent(loader)}`);
 
-const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, loadRangeXref, markKnownGranules, openUrl, prefetchPageFromXref, resolveWorkerCredentials, SearchWholeAbandoned, supportsRangeProtocol } = await import("../src/viewer.ts");
+const { coalesceGranuleRuns, downloadPdf, filterMissingSpans, loadRangeXref, markKnownGranules, openUrl, prefetchPageFromXref, SearchWholeAbandoned, supportsRangeCredentials, supportsRangeProtocol } = await import("../src/viewer.ts");
 const { EngineError } = await import("../src/errors.ts");
 
 const BIG_SIZE = RACE_FILE_MAX + 1024 * 1024; // 33 MiB
@@ -1588,12 +1588,68 @@ test("prefetchPageFromXref includes a mask in a bridged <=32 KiB gap without ext
 	);
 });
 
-test("resolveWorkerCredentials honors include, omit, and same-origin", () => {
-	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "include", "chrome-extension://abc"), true);
-	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "same-origin", "chrome-extension://abc"), false);
-	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "same-origin", "https://nature.com"), true);
-	assert.equal(resolveWorkerCredentials("https://nature.com/paper.pdf", "omit", "https://nature.com"), false);
-	assert.equal(resolveWorkerCredentials("file:///tmp/paper.pdf", "same-origin", "chrome-extension://abc"), false);
+test("supportsRangeCredentials disables range mode only for same-origin omit", () => {
+	assert.equal(supportsRangeCredentials("https://nature.com/paper.pdf", "include", "https://nature.com"), true);
+	assert.equal(supportsRangeCredentials("https://nature.com/paper.pdf", "same-origin", "https://nature.com"), true);
+	assert.equal(supportsRangeCredentials("https://nature.com/paper.pdf", "omit", "chrome-extension://abc"), true);
+	assert.equal(supportsRangeCredentials("https://nature.com/paper.pdf", "omit", "https://nature.com"), false);
+	assert.equal(supportsRangeCredentials("https://nature.com/paper.pdf", "omit", "null"), true);
+});
+
+test("openUrl falls back to whole download with credentials='omit' on same-origin URLs", async () => {
+	const seen: { range: string | null; credentials: RequestCredentials | undefined }[] = [];
+	const payload = new TextEncoder().encode("%PDF-1.4\n%%EOF\n");
+	await withMockFetch(
+		async (_url, init) => {
+			seen.push({ range: new Headers(init?.headers).get("Range"), credentials: init?.credentials });
+			return new Response(payload, { status: 200 });
+		},
+		async () => {
+			const opened = await openUrl(
+				"https://app.example/doc.pdf",
+				true,
+				true,
+				0,
+				new AbortController().signal,
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				undefined,
+				"omit",
+				"https://app.example",
+			);
+			assert.ok("blob" in opened);
+			assert.equal(opened.mode, "download");
+			assert.deepEqual(seen, [{ range: null, credentials: "omit" }]);
+		},
+	);
+});
+
+test("openUrl still allows range mode for cross-origin credentials='omit'", async () => {
+	const seen: { range: string | null; credentials: RequestCredentials | undefined }[] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const range = new Headers(init?.headers).get("Range");
+			seen.push({ range, credentials: init?.credentials });
+			const parsed = parseRange(range);
+			assert.ok(parsed);
+			return makeRangeResponse(parsed[0], parsed[1], BIG_SIZE);
+		},
+		async () => {
+			const opened = await openUrl(
+				"https://cdn.example/doc.pdf",
+				true,
+				true,
+				0,
+				new AbortController().signal,
+				{ requests: 0, firstByteAt: 0, bytes: 0 },
+				BIG_SIZE,
+				"omit",
+				"https://app.example",
+			);
+			assert.ok("length" in opened);
+			assert.equal(opened.length, BIG_SIZE);
+			assert.ok(seen.every((r) => r.credentials === "omit" && r.range !== null));
+		},
+	);
 });
 
 test("supportsRangeProtocol enables ranges only for http and https", () => {

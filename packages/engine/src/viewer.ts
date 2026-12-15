@@ -254,21 +254,25 @@ export interface RevealOptions {
 	offset?: number;
 }
 
-export function resolveWorkerCredentials(url: string, credentials: RequestCredentials, origin?: string): boolean {
-	if (credentials === "include") return true;
-	if (credentials === "omit") return false;
+export function supportsRangeProtocol(url: string): boolean {
 	try {
-		const targetOrigin = new URL(url).origin;
-		return targetOrigin !== "null" && targetOrigin === origin;
+		const { protocol } = new URL(url);
+		return protocol === "http:" || protocol === "https:";
 	} catch {
 		return false;
 	}
 }
 
-export function supportsRangeProtocol(url: string): boolean {
+// Sync XHR in raster workers cannot omit same-origin cookies, so same-origin "omit" falls back to whole fetch.
+export function supportsRangeCredentials(
+	url: string,
+	credentials: RequestCredentials,
+	origin = typeof location !== "undefined" ? location.origin : undefined,
+): boolean {
+	if (credentials !== "omit") return true;
 	try {
-		const { protocol } = new URL(url);
-		return protocol === "http:" || protocol === "https:";
+		const targetOrigin = new URL(url).origin;
+		return targetOrigin === "null" || targetOrigin !== origin;
 	} catch {
 		return false;
 	}
@@ -1274,6 +1278,7 @@ export async function openUrl(
 	net: NetCount,
 	fileSize?: number,
 	credentials: RequestCredentials = "same-origin",
+	origin?: string,
 ): Promise<Opened> {
 	const answered = (res: Response) => {
 		net.requests++;
@@ -1281,7 +1286,7 @@ export async function openUrl(
 		return res;
 	};
 	const download = async (): Promise<Opened> => ({ blob: await downloadPdf(url, { credentials, signal }, answered), mode: "download" });
-	if (!range || !supportsRangeProtocol(url)) return download();
+	if (!range || !supportsRangeProtocol(url) || !supportsRangeCredentials(url, credentials, origin)) return download();
 	// Known large file (>32 MiB): start head + tail in parallel at t=0, eliminating one probe RTT.
 	if (fileSize !== undefined && Number.isSafeInteger(fileSize) && fileSize > RACE_FILE_MAX) {
 		const store = new SeedBlocks(url, fileSize, net, signal, fileSize, credentials);
@@ -1691,7 +1696,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	const refetchUrl = () => sourceUrl ?? (sourceUrlOption ? new URL(sourceUrlOption, location.href).href : undefined);
 	const blobSource = (b: Blob): DocSource => {
 		const url = refetchUrl();
-		return url ? { kind: "blob", blob: b, url, credentials: resolveWorkerCredentials(url, credentials, location.origin) } : { kind: "blob", blob: b };
+		return url ? { kind: "blob", blob: b, url, credentials } : { kind: "blob", blob: b };
 	};
 	const open = (resolved: string | ArrayBuffer | Uint8Array): Promise<void> => {
 		if (destroyed) return Promise.resolve();
@@ -1720,7 +1725,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			fileBytes = blob?.size ?? (opened as { length: number }).length;
 			docSource = blob
 				? blobSource(blob)
-				: { kind: "url", url: absolute, length: (opened as { length: number }).length, credentials: resolveWorkerCredentials(absolute, credentials, location.origin), seeds: (opened as { seeds: [number, Uint8Array][] }).seeds };
+				: { kind: "url", url: absolute, length: (opened as { length: number }).length, credentials, seeds: (opened as { seeds: [number, Uint8Array][] }).seeds };
 		});
 	};
 	const pending = isPending(source);
