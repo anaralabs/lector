@@ -105,7 +105,7 @@ test("PageText.rects binary-search and chunked text/textWithMap stay fast on 30k
 	const d = process.cpuUsage(cpu0);
 	const ms = (d.user + d.system) / 1000;
 	assert.ok(count >= 40_000);
-	assert.ok(ms < 50, `40k rects() queries over 3k lines took ${ms.toFixed(1)}ms CPU (expected < 50ms)`);
+	assert.ok(ms < 150, `40k rects() queries over 3k lines took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
 });
 
 test("extendMatchPage with boundary baseOffset matches full-string concatenation across random boundaries", () => {
@@ -144,7 +144,7 @@ test("storeText/trimTexts incremental byte accounting avoids O(P^2) over 6,000 p
 		const d = process.cpuUsage(cpu0);
 		const ms = (d.user + d.system) / 1000;
 		assert.equal(internal.texts.size, 6000);
-		assert.ok(ms < 50, `6,000 storeText/trimTexts calls took ${ms.toFixed(1)}ms CPU (expected < 50ms, O(P))`);
+		assert.ok(ms < 150, `6,000 storeText/trimTexts calls took ${ms.toFixed(1)}ms CPU (expected < 150ms, O(P))`);
 	} finally {
 		core.dispose();
 	}

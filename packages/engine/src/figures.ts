@@ -120,7 +120,6 @@ function clusterGrid(
 	const gw = Math.ceil(w / cell) + 1;
 	const gh = Math.ceil(h / cell) + 1;
 	const halfGap = JOIN_GAP / 2;
-	const invCell = 1 / cell;
 
 	// Compute clamped grid cell bounds for every item and their active bounding box [minX..maxX] x [minY..maxY].
 	// For small item counts, connect directly on the exact same quantized grid rectangles (zero 2MB page-grid allocation).
@@ -135,10 +134,10 @@ function clusterGrid(
 	let active = 0;
 	for (let i = 0; i < n; i++) {
 		const b = items[i]!.box;
-		const x0 = Math.max(0, Math.floor((b[0] - halfGap) * invCell));
-		const y0 = Math.max(0, Math.floor((b[1] - halfGap) * invCell));
-		const x1 = Math.min(gw - 1, Math.floor((b[2] + halfGap) * invCell));
-		const y1 = Math.min(gh - 1, Math.floor((b[3] + halfGap) * invCell));
+		const x0 = Math.max(0, Math.floor((b[0] - halfGap) / cell));
+		const y0 = Math.max(0, Math.floor((b[1] - halfGap) / cell));
+		const x1 = Math.min(gw - 1, Math.floor((b[2] + halfGap) / cell));
+		const y1 = Math.min(gh - 1, Math.floor((b[3] + halfGap) / cell));
 		if (x1 < x0 || y1 < y0) {
 			ix1[i] = -1;
 			continue;

@@ -459,9 +459,7 @@ export function selectToneMappedImages(
 						}
 					}
 					if (blocked) {
-						// Once overlapped by any group member, it can never join in any later round; remove O(1) via swap-pop?
-						// Wait: iteration order matters if two candidates overlap each other (reverse index order).
-						// Mark dead instead of swapping so remaining candidates keep exact reverse order!
+						// Mark dead in place rather than swapping so remaining candidates keep exact reverse index order.
 						candIdx[idx] = -1;
 						continue;
 					}
