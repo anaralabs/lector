@@ -2285,7 +2285,6 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (initialLanesInited + initialLanesLost >= n) {
 				sharedSeeds.length = 0;
 				sharedSeedBytes = 0;
-				if (docSource?.kind === "url" && lazyXrefTailStart === null) docSource.seeds = undefined;
 			}
 		};
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
