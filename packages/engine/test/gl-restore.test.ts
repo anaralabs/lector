@@ -615,3 +615,258 @@ test("ViewerCore keeps requesting offscreen base look-ahead tiles when sharp til
 		core.dispose();
 	}
 });
+
+test("GLCompositor does not request desynchronized WebGL2 contexts", () => {
+	let receivedAttrs: Record<string, unknown> | undefined;
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 800,
+		height: 600,
+		getContext: (kind: string, attrs?: Record<string, unknown>) => {
+			if (kind === "webgl2") {
+				receivedAttrs = attrs;
+				return gl;
+			}
+			return null;
+		},
+	}) as unknown as OffscreenCanvas;
+
+	const comp = new GLCompositor(canvas);
+	try {
+		assert.ok(receivedAttrs, "expected WebGL2 context attributes");
+		assert.equal(receivedAttrs.desynchronized, undefined);
+		assert.equal(receivedAttrs.alpha, false);
+		assert.equal(receivedAttrs.preserveDrawingBuffer, false);
+	} finally {
+		comp.dispose();
+	}
+});
+
+test("ViewerCore.setHidden(false) repaints on tab return, skips redundant visible calls, and guards lost/disposed states", () => {
+	let clears = 0;
+	let drawArraysCalls = 0;
+	const gl = new Proxy(
+		{
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getShaderInfoLog: () => "",
+			isContextLost: () => false,
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createShader: () => ({}),
+			createProgram: () => ({}),
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			createTexture: () => ({}),
+			deleteTexture: () => {},
+			clear: () => {
+				clears++;
+			},
+			drawArrays: () => {
+				drawArraysCalls++;
+			},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 800,
+		height: 1000,
+		getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "webgl2", textureBudgetMB: 64, initialZoom: 1, initialPage: 0 },
+	);
+	try {
+		core.handle({ type: "resize", w: 650, h: 800, dpr: 1 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 6,
+				sizes: Array.from({ length: 6 }, (_, i) => [i, 612, 792] as [number, number, number]),
+				info: { pageCount: 6, encrypted: false, hasForm: false },
+			},
+		});
+		let t = 16;
+		const pump = () => {
+			for (let iter = 0; iter < 30; iter++) {
+				while (rafs.length > 0) rafs.shift()!(t);
+				t += 16;
+				const pending = sent.splice(0);
+				if (pending.length === 0 && rafs.length === 0) break;
+				for (const job of pending) {
+					if (job.t === "tile") {
+						const w = job.w as number;
+						const h = job.h as number;
+						port.onmessage?.({ data: { t: "tile", id: job.id, buf: new ArrayBuffer(w * h * 4), w, h, ms: 1, heap: 0 } });
+					} else if (job.t === "text") {
+						port.onmessage?.({ data: { t: "text", id: job.id, codes: new Uint32Array(0), boxes: new Float32Array(0), size: { w: 612, h: 792 }, links: [], images: [], ms: 1, heap: 0 } });
+					} else if (job.t === "outline") {
+						port.onmessage?.({ data: { t: "outline", id: job.id, items: [], heap: 0 } });
+					} else if (job.t === "annots") {
+						port.onmessage?.({ data: { t: "annots", id: job.id, annots: [], heap: 0 } });
+					} else if (job.t === "images") {
+						port.onmessage?.({ data: { t: "images", id: job.id, images: [], heap: 0 } });
+					} else if (job.t === "figures") {
+						port.onmessage?.({ data: { t: "figures", id: job.id, figures: [], heap: 0 } });
+					}
+				}
+			}
+		};
+		pump();
+		assert.equal(rafs.length, 0, "viewer must be settled before testing visibility transitions");
+
+		// Redundant setHidden(false) when already visible schedules 0 frames.
+		core.setHidden(false);
+		assert.equal(rafs.length, 0, "redundant setHidden(false) when already visible must not schedule a frame");
+
+		// Hiding then returning schedules a repaint frame and redraws the canvas.
+		clears = 0;
+		drawArraysCalls = 0;
+		core.setHidden(true);
+		assert.equal(rafs.length, 0, "hiding must not schedule a frame");
+		core.setHidden(false);
+		assert.equal(rafs.length, 1, "returning from hidden must schedule a repaint frame");
+		rafs.shift()!(t);
+		t += 16;
+		assert.equal(clears, 1, "repaint frame must clear the drawing buffer");
+		assert.ok(drawArraysCalls > 0, "repaint frame must redraw visible page quads and tiles");
+
+		// Second redundant setHidden(false) after returning schedules 0 frames.
+		core.setHidden(false);
+		assert.equal(rafs.length, 0, "second setHidden(false) while visible must not schedule another frame");
+
+		// Returning while context is lost must not schedule a frame.
+		const internal = core as unknown as { gl: GLCompositor; shedHiddenMemory: () => void; tiles: Map<string, { page: number; tex: unknown }> };
+		core.setHidden(true);
+		internal.gl.lost = true;
+		core.setHidden(false);
+		assert.equal(rafs.length, 0, "setHidden(false) while gl.lost must not schedule a frame");
+		internal.gl.lost = false;
+
+		// Returning after shedHiddenMemory() both repaints visible tiles and re-plans shed look-ahead tiles.
+		const offscreenBefore = [...internal.tiles.values()].filter((tile) => tile.page >= 1 && tile.tex).length;
+		assert.ok(offscreenBefore > 0, "expected offscreen look-ahead tiles to be warm before hiding");
+		core.setHidden(true);
+		internal.shedHiddenMemory();
+		const offscreenAfterShed = [...internal.tiles.values()].filter((tile) => tile.page >= 1 && tile.tex).length;
+		assert.equal(offscreenAfterShed, 0, "shedHiddenMemory must evict offscreen tiles");
+
+		sent.length = 0;
+		clears = 0;
+		drawArraysCalls = 0;
+		core.setHidden(false);
+		assert.equal(rafs.length, 1, "returning after shedHiddenMemory must schedule a frame");
+		rafs.shift()!(t);
+		t += 16;
+		assert.equal(clears, 1, "returning after shedHiddenMemory must immediately repaint visible page");
+		assert.ok(drawArraysCalls > 0, "returning after shedHiddenMemory must redraw visible page quads");
+		const replannedOffscreen = sent.some((job) => job.t === "tile" && (job.page as number) >= 1);
+		assert.equal(replannedOffscreen, true, "returning after shedHiddenMemory must re-plan shed look-ahead tiles");
+
+		// Returning after dispose must not schedule a frame.
+		pump();
+		core.setHidden(true);
+		core.dispose();
+		core.setHidden(false);
+		assert.equal(rafs.length, 0, "setHidden(false) after dispose must not schedule a frame");
+	} finally {
+		core.dispose();
+	}
+});
+
+test("ViewerCore with Canvas 2D compositor also repaints on tab return without desynchronized context", () => {
+	let received2dAttrs: Record<string, unknown> | undefined;
+	let fillRectCalls = 0;
+	const ctx2d = new Proxy(
+		{
+			isContextLost: () => false,
+			fillRect: () => {
+				fillRectCalls++;
+			},
+		} as Record<string, unknown>,
+		{ get: (t, k) => (k in t ? t[k as string] : () => {}) },
+	);
+	const canvas = Object.assign(new EventTarget(), {
+		width: 800,
+		height: 1000,
+		getContext: (kind: string, attrs?: Record<string, unknown>) => {
+			if (kind === "2d") {
+				received2dAttrs = attrs;
+				return ctx2d;
+			}
+			return null;
+		},
+	}) as unknown as OffscreenCanvas;
+
+	const sent: Record<string, unknown>[] = [];
+	const port = {
+		onmessage: null as ((ev: { data: unknown }) => void) | null,
+		postMessage(msg: Record<string, unknown>) {
+			sent.push(msg);
+		},
+		close() {},
+	};
+	const rafs: ((t: number) => void)[] = [];
+	const core = new ViewerCore(
+		canvas,
+		[port as unknown as MessagePort],
+		() => {},
+		(cb) => rafs.push(cb),
+		{ compositor: "canvas2d", compositorFallback: false, textureBudgetMB: 64, initialZoom: 1, initialPage: 0 },
+	);
+	try {
+		assert.deepEqual(received2dAttrs, { alpha: false });
+		core.handle({ type: "resize", w: 650, h: 800, dpr: 1 });
+		port.onmessage?.({
+			data: {
+				t: "opened",
+				pageCount: 2,
+				sizes: [
+					[0, 612, 792],
+					[1, 612, 792],
+				],
+				info: { pageCount: 2, encrypted: false, hasForm: false },
+			},
+		});
+		let t = 16;
+		while (rafs.length > 0) rafs.shift()!(t);
+		t += 16;
+
+		fillRectCalls = 0;
+		core.setHidden(true);
+		core.setHidden(false);
+		assert.equal(rafs.length, 1, "Canvas 2D core must schedule a repaint frame on tab return");
+		rafs.shift()!(t);
+		assert.ok(fillRectCalls > 0, "Canvas 2D repaint frame must redraw the canvas");
+	} finally {
+		core.dispose();
+	}
+});
