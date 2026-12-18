@@ -4,7 +4,7 @@ Use the docs app to develop against the local library. It already consumes `@ana
 
 ## Set up a checkout
 
-Use Node.js **22.13 or later in the 22.x line** and **pnpm 9.5.0**, the version pinned in the root `packageManager` field. The local PDF.js dependency declares Node `>=20.19.0 || >=22.13.0`; older Node 18 setup instructions are obsolete.
+Use Node.js **22.13 or later in the 22.x line** and **pnpm 9.5.0**, the version pinned in the root `packageManager` field. The local PDF.js dependency declares Node `>=22.13.0 || >=24`; older Node 18 setup instructions are obsolete.
 
 ```bash
 git clone https://github.com/anaralabs/lector.git
