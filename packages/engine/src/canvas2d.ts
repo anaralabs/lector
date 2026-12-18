@@ -39,6 +39,8 @@ export class Canvas2DCompositor implements Compositor {
 	private w = 1;
 	private h = 1;
 	private clipped = false;
+	private compOp: GlobalCompositeOperation | null = null;
+	private fillStyleVal: string | null = null;
 	private styles = new Map<string, string>();
 	textureBytes = 0;
 	lost = false;
@@ -85,6 +87,8 @@ export class Canvas2DCompositor implements Compositor {
 		this.w = w;
 		this.h = h;
 		this.clipped = false;
+		this.compOp = null;
+		this.fillStyleVal = null;
 	}
 
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, gamma = 1, baked = false): Bitmap | null {
@@ -154,20 +158,50 @@ export class Canvas2DCompositor implements Compositor {
 		return s;
 	}
 
+	private setOp(op: GlobalCompositeOperation) {
+		if (this.compOp !== op) {
+			this.ctx.globalCompositeOperation = op;
+			this.compOp = op;
+		}
+	}
+
+	private setFill(s: string) {
+		if (this.fillStyleVal !== s) {
+			this.ctx.fillStyle = s;
+			this.fillStyleVal = s;
+		}
+	}
+
 	begin(clear: [number, number, number]) {
 		const ctx = this.ctx;
 		if (this.clipped) {
 			ctx.restore();
 			this.clipped = false;
+			this.compOp = null;
+			this.fillStyleVal = null;
 		}
-		ctx.globalCompositeOperation = "source-over";
+		this.setOp("source-over");
 		ctx.imageSmoothingEnabled = true;
 		ctx.imageSmoothingQuality = "low";
-		ctx.fillStyle = this.style(clear, false);
+		this.setFill(this.style(clear, false));
 		ctx.fillRect(0, 0, this.w, this.h);
 	}
 
 	setTone(tone: Tone | null) {
+		const prev = this.tone;
+		if (
+			prev === tone ||
+			(prev &&
+				tone &&
+				prev.paper[0] === tone.paper[0] &&
+				prev.paper[1] === tone.paper[1] &&
+				prev.paper[2] === tone.paper[2] &&
+				prev.ink[0] === tone.ink[0] &&
+				prev.ink[1] === tone.ink[1] &&
+				prev.ink[2] === tone.ink[2])
+		) {
+			return;
+		}
 		this.tone = tone;
 		this.toneKey = tone ? `${tone.paper.join()}|${tone.ink.join()}` : "";
 	}
@@ -177,6 +211,8 @@ export class Canvas2DCompositor implements Compositor {
 		if (this.clipped) {
 			ctx.restore();
 			this.clipped = false;
+			this.compOp = null;
+			this.fillStyleVal = null;
 		}
 		if (!r) return;
 		ctx.save();
@@ -188,13 +224,18 @@ export class Canvas2DCompositor implements Compositor {
 		this.clipped = true;
 	}
 
-	resetState() {}
+	resetState() {
+		this.compOp = null;
+		this.fillStyleVal = null;
+	}
 
 	clipRects(rects: { x: number; y: number; w: number; h: number }[] | null) {
 		const ctx = this.ctx;
 		if (this.clipped) {
 			ctx.restore();
 			this.clipped = false;
+			this.compOp = null;
+			this.fillStyleVal = null;
 		}
 		if (!rects) return;
 		ctx.save();
@@ -207,7 +248,7 @@ export class Canvas2DCompositor implements Compositor {
 	drawTexture(tex: unknown, x: number, y: number, w: number, h: number, _gamma: number) {
 		const b = tex as Bitmap;
 		const ctx = this.ctx;
-		ctx.globalCompositeOperation = "source-over";
+		this.setOp("source-over");
 		const src = b.raw && this.tone ? this.toned(b, this.tone) : b.src;
 		// An unscaled blit is a row copy; any size change takes the much slower filtering path.
 		if (Math.abs(w - b.w) < 0.5 && Math.abs(h - b.h) < 0.5) {
@@ -257,16 +298,15 @@ export class Canvas2DCompositor implements Compositor {
 	}
 
 	drawRect(x: number, y: number, w: number, h: number, color: readonly [number, number, number, number], blend: Blend = "none") {
-		const ctx = this.ctx;
-		ctx.globalCompositeOperation = OP[blend];
-		ctx.fillStyle = this.style(color, blend === "alpha");
-		ctx.fillRect(x, y, w, h);
+		this.setOp(OP[blend]);
+		this.setFill(this.style(color, blend === "alpha"));
+		this.ctx.fillRect(x, y, w, h);
 	}
 
 	drawCircle(cx: number, cy: number, r: number, color: readonly [number, number, number, number]) {
 		const ctx = this.ctx;
-		ctx.globalCompositeOperation = "source-over";
-		ctx.fillStyle = this.style(color, true);
+		this.setOp("source-over");
+		this.setFill(this.style(color, true));
 		ctx.beginPath();
 		ctx.arc(cx, cy, r, 0, Math.PI * 2);
 		ctx.fill();
