@@ -120,3 +120,141 @@ test("measure repeated annotation edits with a warm page index", () => {
 	console.info(`QUALITY annotation-100-edits-ms: ${JSON.stringify(samples)}`);
 	expect(store.annotations[9999]?.comment).toBe("7:99");
 });
+
+test("closed annotation tooltips attach no scroll/resize listeners and render hover content lazily", async () => {
+	let annotations!: ReturnType<typeof useAnnotations>;
+	let pdf!: ReturnType<typeof PDFStore.useContext>;
+	const hover = vi.fn(({ annotation }: { annotation: Annotation }) => (
+		<span>{annotation.comment}</span>
+	));
+	const clickContent = vi.fn(({ annotation }: { annotation: Annotation }) => (
+		<span>click-{annotation.id}</span>
+	));
+
+	function Host({ focusedId }: { focusedId?: string }) {
+		annotations = useAnnotations();
+		pdf = PDFStore.useContext();
+		return (
+			<div
+				ref={(el) => {
+					pdf.getState().viewportRef.current = el;
+				}}
+				data-testid="vp"
+				style={{
+					width: 600,
+					height: 400,
+					overflow: "auto",
+					position: "relative",
+				}}
+			>
+				<div
+					data-page-number="1"
+					style={{ position: "relative", width: 600, height: 800 }}
+				>
+					<PDFPageNumberContext.Provider value={1}>
+						<AnnotationHighlightLayer
+							focusedAnnotationId={focusedId}
+							renderTooltipContent={clickContent}
+							renderHoverTooltipContent={hover}
+						/>
+					</PDFPageNumberContext.Provider>
+				</div>
+			</div>
+		);
+	}
+
+	const Wrapper = wrapperFor();
+	const view = render(
+		<Wrapper>
+			<AnnotationsStoreProvider>
+				<Host />
+			</AnnotationsStoreProvider>
+		</Wrapper>,
+	);
+
+	const vp = view.getByTestId("vp");
+	let scrollListeners = 0;
+	let resizeListeners = 0;
+	const origVpAdd = vp.addEventListener.bind(vp);
+	const origVpRem = vp.removeEventListener.bind(vp);
+	const origWinAdd = window.addEventListener.bind(window);
+	const origWinRem = window.removeEventListener.bind(window);
+	vp.addEventListener = ((type: string, ...args: unknown[]) => {
+		if (type === "scroll") scrollListeners++;
+		return (origVpAdd as (...a: unknown[]) => unknown)(type, ...args);
+	}) as typeof vp.addEventListener;
+	vp.removeEventListener = ((type: string, ...args: unknown[]) => {
+		if (type === "scroll") scrollListeners--;
+		return (origVpRem as (...a: unknown[]) => unknown)(type, ...args);
+	}) as typeof vp.removeEventListener;
+	window.addEventListener = ((type: string, ...args: unknown[]) => {
+		if (type === "resize") resizeListeners++;
+		return (origWinAdd as (...a: unknown[]) => unknown)(type, ...args);
+	}) as typeof window.addEventListener;
+	window.removeEventListener = ((type: string, ...args: unknown[]) => {
+		if (type === "resize") resizeListeners--;
+		return (origWinRem as (...a: unknown[]) => unknown)(type, ...args);
+	}) as typeof window.removeEventListener;
+
+	try {
+		const items = Array.from(
+			{ length: 20 },
+			(_, i): Annotation => ({
+				id: `a-${i}`,
+				pageNumber: 1,
+				comment: `note ${i}`,
+				highlights: [
+					{ pageNumber: 1, top: 20 + i * 25, left: 20, width: 100, height: 14 },
+				],
+				color: "yellow",
+				borderColor: "orange",
+				createdAt: new Date(0),
+				updatedAt: new Date(0),
+			}),
+		);
+		act(() => {
+			pdf.getState().markPageRendered(1);
+			annotations.setAnnotations(items);
+		});
+
+		// Zero listeners and zero eager hover content renders while closed
+		expect(scrollListeners).toBe(0);
+		expect(resizeListeners).toBe(0);
+		expect(hover).toHaveBeenCalledTimes(0);
+
+		// Hovering a single annotation lazily mounts its hover tooltip
+		const first = vp.querySelector('[data-highlight-id="a-0"]') as HTMLElement;
+		act(() => {
+			first.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+		});
+		await act(async () => {
+			await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+		});
+		expect(
+			vp.querySelector('[data-annotation-tooltip="hover"]'),
+		).not.toBeNull();
+		expect(hover).toHaveBeenCalled();
+
+		// Focusing an annotation opens its click tooltip
+		view.rerender(
+			<Wrapper>
+				<AnnotationsStoreProvider>
+					<Host focusedId="a-0" />
+				</AnnotationsStoreProvider>
+			</Wrapper>,
+		);
+		act(() => {
+			pdf.getState().markPageRendered(1);
+			annotations.setAnnotations(items);
+		});
+		await act(async () => {
+			await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+		});
+		expect(
+			vp.querySelector('[data-annotation-tooltip="click"]'),
+		).not.toBeNull();
+	} finally {
+		window.addEventListener = origWinAdd;
+		window.removeEventListener = origWinRem;
+	}
+});

@@ -243,10 +243,7 @@ export const AnnotationHighlightLayer = ({
 							}
 						}}
 						renderTooltipContent={renderTooltipContent}
-						hoverTooltipContent={renderHoverTooltipContent({
-							annotation,
-							onClose: () => {},
-						})}
+						renderHoverTooltipContent={renderHoverTooltipContent}
 					>
 						{rectsContent}
 					</AnnotationTooltip>

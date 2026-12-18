@@ -33,9 +33,18 @@ const mapSelectionRectsToLayers = (range: Range): MappedSelectionRect[] => {
 
 	const textLayerEntries = Array.from(
 		document.querySelectorAll<HTMLElement>(".textLayer"),
-	).map((el) => ({ el, rect: el.getBoundingClientRect() }));
+	).map((el) => ({
+		el,
+		rect: el.getBoundingClientRect(),
+		pageNumber: parseInt(el.getAttribute("data-page-number") || "1", 10),
+	}));
+	const entryByElement = new Map(
+		textLayerEntries.map((entry) => [entry.el, entry]),
+	);
 
-	const layerForRect = (rect: DOMRect): HTMLElement | null => {
+	const layerForRect = (
+		rect: DOMRect,
+	): (typeof textLayerEntries)[number] | null => {
 		const cx = rect.left + rect.width / 2;
 		const cy = rect.top + rect.height / 2;
 		const T = LAYER_ATTRIBUTION_TOLERANCE_PX;
@@ -46,7 +55,7 @@ const mapSelectionRectsToLayers = (range: Range): MappedSelectionRect[] => {
 				cy >= lr.top - T &&
 				cy <= lr.bottom + T,
 		);
-		if (geomMatch) return geomMatch.el;
+		if (geomMatch) return geomMatch;
 
 		const points: Array<[number, number]> = [
 			[rect.left + 1, cy],
@@ -58,22 +67,37 @@ const mapSelectionRectsToLayers = (range: Range): MappedSelectionRect[] => {
 		for (const [px, py] of points) {
 			const el = document.elementFromPoint(px, py);
 			const layer = el?.closest<HTMLElement>(".textLayer");
-			if (layer) return layer;
+			if (layer) {
+				let entry = entryByElement.get(layer);
+				if (!entry) {
+					entry = {
+						el: layer,
+						rect: layer.getBoundingClientRect(),
+						pageNumber: parseInt(
+							layer.getAttribute("data-page-number") || "1",
+							10,
+						),
+					};
+					entryByElement.set(layer, entry);
+				}
+				return entry;
+			}
 		}
 		return null;
 	};
 
 	const result: MappedSelectionRect[] = [];
 	for (const { rect: clientRect, element: sourceElement } of clientRects) {
-		const layer = layerForRect(clientRect);
-		if (!layer) continue;
+		const entry = layerForRect(clientRect);
+		if (!entry) continue;
 
-		const layerRect = layer.getBoundingClientRect();
-		const pageNumber = parseInt(
-			layer.getAttribute("data-page-number") || "1",
-			10,
-		);
-		result.push({ clientRect, sourceElement, layer, layerRect, pageNumber });
+		result.push({
+			clientRect,
+			sourceElement,
+			layer: entry.el,
+			layerRect: entry.rect,
+			pageNumber: entry.pageNumber,
+		});
 	}
 	return result;
 };

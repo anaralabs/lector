@@ -87,12 +87,18 @@ function correctLuminosityMask(
 	tmp.width = width;
 	tmp.height = height;
 	const tmpCtx = tmp.getContext("2d", { willReadFrequently: true });
-	if (!tmpCtx) return null;
+	if (!tmpCtx) {
+		tmp.width = 0;
+		tmp.height = 0;
+		return null;
+	}
 	tmpCtx.drawImage(source, 0, 0);
 	let image: ImageData;
 	try {
 		image = tmpCtx.getImageData(0, 0, width, height);
 	} catch {
+		tmp.width = 0;
+		tmp.height = 0;
 		return null;
 	}
 	const data = image.data;
@@ -259,7 +265,11 @@ export function applyContextRecolor(
 		rect: DestRect,
 		matrix: DOMMatrix,
 	) => {
-		self.save();
+		const setRawFill = (color: string) => {
+			if (canShadowStyles) fillDesc!.set!.call(self, color);
+			else self.fillStyle = color;
+		};
+		pristineSave.call(self);
 		self.setTransform(matrix);
 		self.globalAlpha = 1;
 		// Shadow state from the image draw must not smear the fills.
@@ -268,25 +278,25 @@ export function applyContextRecolor(
 		self.shadowOffsetX = 0;
 		self.shadowOffsetY = 0;
 		self.globalCompositeOperation = "difference";
-		self.fillStyle = grayCss(scanInvertGray ?? 0);
+		setRawFill(grayCss(scanInvertGray ?? 0));
 		pristineFillRect.call(self, rect[0], rect[1], rect[2], rect[3]);
 		if (needsInkRemap) {
 			self.globalCompositeOperation = "multiply";
-			self.fillStyle = grayCss(inkScaleGray);
+			setRawFill(grayCss(inkScaleGray));
 			pristineFillRect.call(self, rect[0], rect[1], rect[2], rect[3]);
 			if (inkOffsetGray > 0) {
 				self.globalCompositeOperation = "lighter";
-				self.fillStyle = grayCss(inkOffsetGray);
+				setRawFill(grayCss(inkOffsetGray));
 				pristineFillRect.call(self, rect[0], rect[1], rect[2], rect[3]);
 			}
 		}
 		if (scanTintCss) {
 			// Keep the inverted luma, adopt the palette's hue/chroma.
 			self.globalCompositeOperation = "color";
-			self.fillStyle = scanTintCss;
+			setRawFill(scanTintCss);
 			pristineFillRect.call(self, rect[0], rect[1], rect[2], rect[3]);
 		}
-		self.restore();
+		pristineRestore.call(self);
 	};
 
 	// Tiled scans: some raster PDFs paint a page as strips whose areas only
@@ -630,7 +640,13 @@ export function applyContextRecolor(
 				paintSerial++;
 				if (corrected) {
 					const next = [corrected, ...args.slice(1)] as never[];
-					return original.apply(this, next);
+					try {
+						return original.apply(this, next);
+					} finally {
+						// Release backing store immediately instead of retaining full-res mask until GC.
+						corrected.width = 0;
+						corrected.height = 0;
+					}
 				}
 				return original.apply(this, args);
 			}
@@ -644,25 +660,201 @@ export function applyContextRecolor(
 			return result;
 		};
 
+	const proto = Object.getPrototypeOf(
+		target,
+	) as CanvasRenderingContext2D | null;
+	const fillDesc = proto
+		? Object.getOwnPropertyDescriptor(proto, "fillStyle")
+		: undefined;
+	const strokeDesc = proto
+		? Object.getOwnPropertyDescriptor(proto, "strokeStyle")
+		: undefined;
+	const canShadowStyles = Boolean(
+		fillDesc?.get &&
+			fillDesc.set &&
+			fillDesc.configurable &&
+			strokeDesc?.get &&
+			strokeDesc.set &&
+			strokeDesc.configurable &&
+			!Object.hasOwn(target, "fillStyle") &&
+			!Object.hasOwn(target, "strokeStyle"),
+	);
+
+	// Track logical (original-document) vs actual (mapped) fillStyle/strokeStyle
+	// on a stack synchronized with save()/restore(). That keeps ctx.fillStyle
+	// readbacks in original document colors while avoiding 2x style writes per
+	// draw call (every glyph/path in pdf.js).
+	const initialFill = target.fillStyle;
+	const initialStroke = target.strokeStyle;
+	type StyleSlot = {
+		orig: string | CanvasGradient | CanvasPattern;
+		mapped: string | CanvasGradient | CanvasPattern;
+		applied: boolean;
+	};
+	type StyleState = {
+		fill: StyleSlot;
+		stroke: StyleSlot;
+	};
+	const makeSlot = (
+		value: string | CanvasGradient | CanvasPattern,
+	): StyleSlot => ({
+		orig: value,
+		mapped: typeof value === "string" ? map(value) : value,
+		applied: false,
+	});
+	const styleStack: StyleState[] = [
+		{ fill: makeSlot(initialFill), stroke: makeSlot(initialStroke) },
+	];
+	let styleTop = styleStack[0]!;
+
+	const syncUnderlyingStyle = (
+		self: CanvasRenderingContext2D,
+		isFill: boolean,
+	): string | CanvasGradient | CanvasPattern => {
+		const slot = isFill ? styleTop.fill : styleTop.stroke;
+		if (slot.mapped !== slot.orig) {
+			(self as RecolorableContext)[RECOLOR_PAINTED] = true;
+		}
+		if (!slot.applied) {
+			(isFill ? fillDesc! : strokeDesc!).set!.call(self, slot.mapped);
+			slot.applied = true;
+		}
+		return slot.orig;
+	};
+
+	const restoreUnderlyingStyles = () => {
+		if (!canShadowStyles) return;
+		if (styleTop.fill.applied && styleTop.fill.mapped !== styleTop.fill.orig) {
+			fillDesc!.set!.call(target, styleTop.fill.orig);
+		}
+		if (
+			styleTop.stroke.applied &&
+			styleTop.stroke.mapped !== styleTop.stroke.orig
+		) {
+			strokeDesc!.set!.call(target, styleTop.stroke.orig);
+		}
+	};
+
+	const installStyleShadow = (
+		prop: "fillStyle" | "strokeStyle",
+		desc: PropertyDescriptor,
+		isFill: boolean,
+	) => {
+		const nativeGet = desc.get!;
+		const nativeSet = desc.set!;
+		Object.defineProperty(target, prop, {
+			configurable: true,
+			enumerable: true,
+			get() {
+				return (isFill ? styleTop.fill : styleTop.stroke).orig;
+			},
+			set(value: string | CanvasGradient | CanvasPattern) {
+				const slot = isFill ? styleTop.fill : styleTop.stroke;
+				if (typeof value === "string") {
+					if (value === slot.orig) return;
+					// Fast path for canonical #rrggbb: skip native parser round-trip.
+					if (
+						value.length === 7 &&
+						value.charCodeAt(0) === 35 &&
+						/^#[0-9a-f]{6}$/.test(value)
+					) {
+						slot.orig = value;
+						slot.mapped = map(value);
+						slot.applied = false;
+						return;
+					}
+					// Non-canonical string: delegate once to native parser for spec normalization
+					// and invalid-color rejection, then mark applied=false so the next draw writes mapped.
+					if (slot.applied && slot.mapped !== slot.orig) {
+						nativeSet.call(this, slot.orig);
+					}
+					nativeSet.call(this, value);
+					const actual = nativeGet.call(this);
+					slot.orig = actual;
+					slot.mapped = typeof actual === "string" ? map(actual) : actual;
+					slot.applied = slot.mapped === slot.orig;
+				} else {
+					nativeSet.call(this, value);
+					const actual = nativeGet.call(this);
+					slot.orig = actual;
+					slot.mapped = actual;
+					slot.applied = true;
+				}
+			},
+		});
+	};
+
+	if (canShadowStyles) {
+		installStyleShadow("fillStyle", fillDesc!, true);
+		installStyleShadow("strokeStyle", strokeDesc!, false);
+	}
+
+	const checkPaintSerial = (
+		self: CanvasRenderingContext2D,
+		style: string | CanvasGradient | CanvasPattern,
+	) => {
+		// Only check invisible-paint guards when pending scan tiles exist or
+		// scan inversion is enabled — avoids 2 C++ DOM getters per glyph when
+		// there are no pending tiles to protect.
+		if (!scanEnabled || pendingTiles.length === 0) {
+			paintSerial++;
+			return;
+		}
+		// Paints that cannot touch pixels (invisible OCR overlays) must
+		// not invalidate pending scan strips: zero global alpha or any
+		// zero-alpha color (canvas readback normalizes to 'rgba(r, g, b,
+		// 0)', keeping the channels). Only source-over is harmless —
+		// zero-alpha ERASES under composites like destination-in.
+		const invisible =
+			self.globalCompositeOperation === "source-over" &&
+			(self.globalAlpha === 0 ||
+				style === "transparent" ||
+				(typeof style === "string" &&
+					style.startsWith("rgba(") &&
+					style.endsWith(", 0)")));
+		if (!invisible) paintSerial++;
+	};
+
 	const withMappedStyle = (
 		original: AnyFn,
 		styleProp: "fillStyle" | "strokeStyle",
-	) =>
-		function (this: CanvasRenderingContext2D, ...args: never[]): unknown {
+	) => {
+		const isFill = styleProp === "fillStyle";
+		if (canShadowStyles) {
+			return function (
+				this: CanvasRenderingContext2D,
+				a?: unknown,
+				b?: unknown,
+				c?: unknown,
+				d?: unknown,
+			): unknown {
+				const style = syncUnderlyingStyle(this, isFill);
+				checkPaintSerial(this, style);
+				// biome-ignore lint/complexity/noArguments: avoid rest-array allocation on hot draw calls
+				const argc = arguments.length;
+				if (argc === 0) return original.call(this);
+				if (argc === 1) return original.call(this, a as never);
+				if (argc === 2) return original.call(this, a as never, b as never);
+				if (argc === 3)
+					return original.call(this, a as never, b as never, c as never);
+				if (argc === 4)
+					return original.call(
+						this,
+						a as never,
+						b as never,
+						c as never,
+						d as never,
+					);
+				// biome-ignore lint/complexity/noArguments: avoid rest-array allocation on hot draw calls
+				return original.apply(this, arguments as unknown as never[]);
+			};
+		}
+		return function (
+			this: CanvasRenderingContext2D,
+			...args: never[]
+		): unknown {
 			const style = this[styleProp];
-			// Paints that cannot touch pixels (invisible OCR overlays) must
-			// not invalidate pending scan strips: zero global alpha or any
-			// zero-alpha color (canvas readback normalizes to 'rgba(r, g, b,
-			// 0)', keeping the channels). Only source-over is harmless —
-			// zero-alpha ERASES under composites like destination-in.
-			const invisible =
-				this.globalCompositeOperation === "source-over" &&
-				(this.globalAlpha === 0 ||
-					style === "transparent" ||
-					(typeof style === "string" &&
-						style.startsWith("rgba(") &&
-						style.endsWith(", 0)")));
-			if (!invisible) paintSerial++;
+			checkPaintSerial(this, style);
 			if (typeof style === "string") {
 				const mapped = map(style);
 				if (mapped !== style) {
@@ -677,6 +869,7 @@ export function applyContextRecolor(
 			}
 			return original.apply(this, args);
 		};
+	};
 
 	const withMappedStops = (original: AnyFn) =>
 		function (this: CanvasRenderingContext2D, ...args: never[]): unknown {
@@ -719,10 +912,23 @@ export function applyContextRecolor(
 	};
 	record.save = function (this: CanvasRenderingContext2D) {
 		clipFlags.push(clipFlags[clipFlags.length - 1]!);
+		if (canShadowStyles) {
+			styleTop = {
+				fill: { ...styleTop.fill },
+				stroke: { ...styleTop.stroke },
+			};
+			styleStack.push(styleTop);
+		}
 		return pristineSave.call(this);
 	};
 	record.restore = function (this: CanvasRenderingContext2D) {
 		if (clipFlags.length > 1) clipFlags.pop();
+		if (canShadowStyles && styleStack.length > 1) {
+			styleStack.pop();
+			styleTop = styleStack[styleStack.length - 1]!;
+			styleTop.fill.applied = false;
+			styleTop.stroke.applied = false;
+		}
 		return pristineRestore.call(this);
 	};
 	record.clip = function (this: CanvasRenderingContext2D, ...args: never[]) {
@@ -757,6 +963,7 @@ export function applyContextRecolor(
 		// A later applyContextRecolor call already replaced these wrappers.
 		if (target[RECOLOR_CLEANUP] !== cleanup) return;
 		if (finalizeRender) finalizeBlankScanPage();
+		restoreUnderlyingStyles();
 		for (const name of [
 			...FILL_METHODS,
 			...STROKE_METHODS,
@@ -767,6 +974,7 @@ export function applyContextRecolor(
 			"save",
 			"restore",
 			"clip",
+			...(canShadowStyles ? ["fillStyle", "strokeStyle"] : []),
 		])
 			delete record[name];
 		delete target[RECOLOR_CLEANUP];

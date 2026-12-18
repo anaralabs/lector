@@ -29,7 +29,11 @@ export const getFitWidthZoom = (
 	zoomOptions: { minZoom: number; maxZoom: number },
 ) => {
 	const { minZoom, maxZoom } = zoomOptions;
-	const maxPageWidth = Math.max(...viewports.map((viewport) => viewport.width));
+	let maxPageWidth = -Infinity;
+	for (let i = 0; i < viewports.length; i++) {
+		const width = viewports[i]!.width;
+		if (width > maxPageWidth) maxPageWidth = width;
+	}
 
 	// Calculate the zoom level needed to fit the width
 	// Subtract some padding (40px) to ensure there's a small margin
