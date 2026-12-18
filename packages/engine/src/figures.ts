@@ -2,7 +2,7 @@
 // (images, vector paths) and the page text (captions). `readFigureInput` runs in
 // the raster workers; `detectFigures` is pure so it can be tested on its own.
 
-import { loadTextPage } from "./char-boxes";
+import { getAffine, loadTextPage } from "./char-boxes";
 import type { Pdfium } from "./pdfium/pdfium.js";
 import type { Rect } from "./text";
 
@@ -110,7 +110,8 @@ function clusterGrid(
 	w: number,
 	h: number,
 ): Region[] {
-	if (!items.length) return [];
+	const n = items.length;
+	if (!n) return [];
 	const cell = Math.max(
 		CELL,
 		Math.ceil(Math.sqrt((w * h) / MAX_GRID_CELLS)),
@@ -118,102 +119,202 @@ function clusterGrid(
 	);
 	const gw = Math.ceil(w / cell) + 1;
 	const gh = Math.ceil(h / cell) + 1;
-	const diff = new Int32Array((gw + 1) * (gh + 1));
-	const cells = new Int32Array(items.length);
-	for (let i = 0; i < items.length; i++) {
-		const b = grow(items[i]!.box, JOIN_GAP / 2);
-		const x0 = Math.max(0, Math.floor(b[0] / cell));
-		const y0 = Math.max(0, Math.floor(b[1] / cell));
-		const x1 = Math.min(gw - 1, Math.floor(b[2] / cell));
-		const y1 = Math.min(gh - 1, Math.floor(b[3] / cell));
+	const halfGap = JOIN_GAP / 2;
+
+	// Compute clamped grid cell bounds for every item and their active bounding box [minX..maxX] x [minY..maxY].
+	// For small item counts, connect directly on the exact same quantized grid rectangles (zero 2MB page-grid allocation).
+	const ix0 = new Int32Array(n);
+	const iy0 = new Int32Array(n);
+	const ix1 = new Int32Array(n);
+	const iy1 = new Int32Array(n);
+	let minX = gw;
+	let minY = gh;
+	let maxX = -1;
+	let maxY = -1;
+	let active = 0;
+	for (let i = 0; i < n; i++) {
+		const b = items[i]!.box;
+		const x0 = Math.max(0, Math.floor((b[0] - halfGap) / cell));
+		const y0 = Math.max(0, Math.floor((b[1] - halfGap) / cell));
+		const x1 = Math.min(gw - 1, Math.floor((b[2] + halfGap) / cell));
+		const y1 = Math.min(gh - 1, Math.floor((b[3] + halfGap) / cell));
 		if (x1 < x0 || y1 < y0) {
-			cells[i] = -1;
+			ix1[i] = -1;
 			continue;
 		}
-		diff[y0 * (gw + 1) + x0]!++;
-		diff[y0 * (gw + 1) + x1 + 1]!--;
-		diff[(y1 + 1) * (gw + 1) + x0]!--;
-		diff[(y1 + 1) * (gw + 1) + x1 + 1]!++;
-		cells[i] = ((y0 + y1) >> 1) * gw + ((x0 + x1) >> 1);
+		ix0[i] = x0;
+		iy0[i] = y0;
+		ix1[i] = x1;
+		iy1[i] = y1;
+		if (x0 < minX) minX = x0;
+		if (y0 < minY) minY = y0;
+		if (x1 > maxX) maxX = x1;
+		if (y1 > maxY) maxY = y1;
+		active++;
 	}
-	const totalCells = gw * gh;
+	if (!active) return [];
+
+	// Fast path for sparse pages (<= 64 items): union-find on exact 4-connected grid rectangles avoids allocating
+	// and sweeping a page-sized occupancy grid (~2.25 MB per standard page) while remaining bit-identical.
+	if (n <= 64) {
+		const parent = new Int32Array(n);
+		for (let i = 0; i < n; i++) parent[i] = i;
+		const find = (x: number): number => {
+			while (parent[x]! !== x) {
+				parent[x] = parent[parent[x]!]!;
+				x = parent[x]!;
+			}
+			return x;
+		};
+		for (let i = 0; i < n; i++) {
+			const ax1 = ix1[i]!;
+			if (ax1 < 0) continue;
+			const ax0 = ix0[i]!;
+			const ay0 = iy0[i]!;
+			const ay1 = iy1[i]!;
+			for (let j = i + 1; j < n; j++) {
+				const bx1 = ix1[j]!;
+				if (bx1 < 0) continue;
+				const bx0 = ix0[j]!;
+				const by0 = iy0[j]!;
+				const by1 = iy1[j]!;
+				// Two filled integer grid rectangles touch 4-connectedly iff they overlap on one axis and are within <= 1 cell on the other.
+				const ovX = ax0 <= bx1 && bx0 <= ax1;
+				const ovY = ay0 <= by1 && by0 <= ay1;
+				if ((ovX && ay0 <= by1 + 1 && by0 <= ay1 + 1) || (ovY && ax0 <= bx1 + 1 && bx0 <= ax1 + 1)) {
+					const ra = find(i);
+					const rb = find(j);
+					if (ra !== rb) parent[rb] = ra;
+				}
+			}
+		}
+		const groupOf = new Int32Array(n).fill(-1);
+		const out: Region[] = [];
+		for (let i = 0; i < n; i++) {
+			if (ix1[i]! < 0) continue;
+			const it = items[i]!;
+			const r = find(i);
+			const gi = groupOf[r]!;
+			const addPaths = it.image ? 0 : 1;
+			const addRules = it.rule ? 1 : 0;
+			const addImg = it.image ? area(it.box) : 0;
+			if (gi < 0) {
+				groupOf[r] = out.length;
+				out.push({
+					box: [it.box[0], it.box[1], it.box[2], it.box[3]],
+					paths: addPaths,
+					rules: addRules,
+					imageArea: addImg,
+				});
+			} else {
+				const g = out[gi]!;
+				const gb = g.box;
+				const ib = it.box;
+				if (ib[0] < gb[0]) gb[0] = ib[0];
+				if (ib[1] < gb[1]) gb[1] = ib[1];
+				if (ib[2] > gb[2]) gb[2] = ib[2];
+				if (ib[3] > gb[3]) gb[3] = ib[3];
+				g.paths += addPaths;
+				g.rules += addRules;
+				g.imageArea += addImg;
+			}
+		}
+		return out;
+	}
+
+	// Dense path: tight sub-grid cropped to [minX..maxX] x [minY..maxY] with single-pass row-run union-find.
+	const sw = maxX - minX + 1;
+	const sh = maxY - minY + 1;
+	const stride = sw + 1;
+	const diff = new Int32Array(stride * (sh + 1));
+	for (let i = 0; i < n; i++) {
+		if (ix1[i]! < 0) continue;
+		const x0 = ix0[i]! - minX;
+		const y0 = iy0[i]! - minY;
+		const x1 = ix1[i]! - minX;
+		const y1 = iy1[i]! - minY;
+		diff[y0 * stride + x0]!++;
+		diff[y0 * stride + x1 + 1]!--;
+		diff[(y1 + 1) * stride + x0]!--;
+		diff[(y1 + 1) * stride + x1 + 1]!++;
+	}
+	const totalCells = sw * sh;
 	const label = new Int32Array(totalCells).fill(-1);
-	const filled = new Uint8Array(totalCells);
-	const row = new Int32Array(gw + 1);
-	for (let y = 0; y < gh; y++) {
+	const row = new Int32Array(stride);
+	const parent: number[] = [];
+	const find = (x: number): number => {
+		while (parent[x]! !== x) {
+			parent[x] = parent[parent[x]!]!;
+			x = parent[x]!;
+		}
+		return x;
+	};
+	for (let y = 0; y < sh; y++) {
 		let run = 0;
-		const dOff = y * (gw + 1);
-		const fOff = y * gw;
-		for (let x = 0; x < gw; x++) {
+		const dOff = y * stride;
+		const lOff = y * sw;
+		const upOff = lOff - sw;
+		let leftLab = -1;
+		for (let x = 0; x < sw; x++) {
 			run += diff[dOff + x]!;
 			const v = row[x]! + run;
 			row[x] = v;
-			filled[fOff + x] = v > 0 ? 1 : 0;
+			if (v > 0) {
+				const upLab = y > 0 ? label[upOff + x]! : -1;
+				if (leftLab >= 0) {
+					label[lOff + x] = leftLab;
+					if (upLab >= 0) {
+						const ra = find(leftLab);
+						const rb = find(upLab);
+						if (ra !== rb) parent[rb] = ra;
+					}
+				} else if (upLab >= 0) {
+					leftLab = upLab;
+					label[lOff + x] = upLab;
+				} else {
+					leftLab = parent.length;
+					parent.push(leftLab);
+					label[lOff + x] = leftLab;
+				}
+			} else {
+				leftLab = -1;
+			}
 		}
 	}
-	let next = 0;
-	const stack: number[] = [];
-	for (let start = 0; start < totalCells; start++) {
-		if (!filled[start] || label[start]! >= 0) continue;
-		label[start] = next;
-		stack.push(start);
-		while (stack.length) {
-			const c = stack.pop()!;
-			const x = c % gw;
-			if (x > 0) {
-				const n = c - 1;
-				if (filled[n] && label[n]! < 0) {
-					label[n] = next;
-					stack.push(n);
-				}
-			}
-			if (x < gw - 1) {
-				const n = c + 1;
-				if (filled[n] && label[n]! < 0) {
-					label[n] = next;
-					stack.push(n);
-				}
-			}
-			if (c >= gw) {
-				const n = c - gw;
-				if (filled[n] && label[n]! < 0) {
-					label[n] = next;
-					stack.push(n);
-				}
-			}
-			const down = c + gw;
-			if (down < totalCells && filled[down] && label[down]! < 0) {
-				label[down] = next;
-				stack.push(down);
-			}
-		}
-		next++;
-	}
-	const groups = new Map<number, Region>();
-	for (let i = 0; i < items.length; i++) {
-		const cellIdx = cells[i]!;
-		if (cellIdx < 0) continue;
+	const groupOf = new Int32Array(parent.length).fill(-1);
+	const out: Region[] = [];
+	for (let i = 0; i < n; i++) {
+		if (ix1[i]! < 0) continue;
 		const it = items[i]!;
-		const root = label[cellIdx]!;
-		const g = groups.get(root);
+		const cx = ((ix0[i]! + ix1[i]!) >> 1) - minX;
+		const cy = ((iy0[i]! + iy1[i]!) >> 1) - minY;
+		const root = find(label[cy * sw + cx]!);
+		const gi = groupOf[root]!;
 		const addPaths = it.image ? 0 : 1;
 		const addRules = it.rule ? 1 : 0;
 		const addImg = it.image ? area(it.box) : 0;
-		if (!g) {
-			groups.set(root, {
-				box: [...it.box],
+		if (gi < 0) {
+			groupOf[root] = out.length;
+			out.push({
+				box: [it.box[0], it.box[1], it.box[2], it.box[3]],
 				paths: addPaths,
 				rules: addRules,
 				imageArea: addImg,
 			});
 		} else {
-			g.box = union(g.box, it.box);
+			const g = out[gi]!;
+			const gb = g.box;
+			const ib = it.box;
+			if (ib[0] < gb[0]) gb[0] = ib[0];
+			if (ib[1] < gb[1]) gb[1] = ib[1];
+			if (ib[2] > gb[2]) gb[2] = ib[2];
+			if (ib[3] > gb[3]) gb[3] = ib[3];
 			g.paths += addPaths;
 			g.rules += addRules;
 			g.imageArea += addImg;
 		}
 	}
-	return [...groups.values()];
+	return out;
 }
 
 /** Booktabs-style tables are separate rules with text between: stacked rules of the same width become one region, never crossing a caption or body paragraph. */
@@ -222,84 +323,244 @@ function joinRules(
 	captions: readonly Caption[],
 	lines: readonly FigureLine[],
 ): Region[] {
-	const ruleOnly = (r: Region) => r.paths === r.rules && r.imageArea === 0;
-	const rules = regions.filter(ruleOnly).sort((a, b) => a.box[1] - b.box[1]);
-	const others = regions.filter((r) => !ruleOnly(r));
+	const rules: Region[] = [];
+	const others: Region[] = [];
+	for (let i = 0; i < regions.length; i++) {
+		const r = regions[i]!;
+		if (r.paths === r.rules && r.imageArea === 0) rules.push(r);
+		else others.push(r);
+	}
+	if (rules.length <= 1) return [...others, ...rules.map((r) => ({ ...r, box: [r.box[0], r.box[1], r.box[2], r.box[3]] as Box }))];
+	rules.sort((a, b) => a.box[1] - b.box[1]);
+
+	// Index `out` by 4pt-quantized (x0, x1) so finding the latest matching rule is O(1) instead of O(R).
 	const out: Region[] = [];
+	const outBuckets = new Map<number, Map<number, number[]>>();
+	const addOutBucket = (idx: number, b: Box) => {
+		const kx = Math.floor(b[0] * 0.25);
+		const kw = Math.floor(b[2] * 0.25);
+		let inner = outBuckets.get(kx);
+		if (!inner) {
+			inner = new Map();
+			outBuckets.set(kx, inner);
+		}
+		let list = inner.get(kw);
+		if (!list) {
+			list = [idx];
+			inner.set(kw, list);
+			return;
+		}
+		// Keep bucket lists strictly increasing by `out` index so reverse search can break early.
+		let pos = list.length;
+		while (pos > 0 && list[pos - 1]! > idx) pos--;
+		if (pos > 0 && list[pos - 1] === idx) return;
+		if (pos === list.length) list.push(idx);
+		else list.splice(pos, 0, idx);
+	};
+	const findLastPrevIdx = (b: Box): number => {
+		const kx = Math.floor(b[0] * 0.25);
+		const kw = Math.floor(b[2] * 0.25);
+		let bestIdx = -1;
+		for (let dx = -1; dx <= 1; dx++) {
+			const inner = outBuckets.get(kx + dx);
+			if (!inner) continue;
+			for (let dw = -1; dw <= 1; dw++) {
+				const list = inner.get(kw + dw);
+				if (!list) continue;
+				for (let k = list.length - 1; k >= 0; k--) {
+					const idx = list[k]!;
+					if (idx <= bestIdx) break;
+					const o = out[idx]!;
+					if (Math.abs(o.box[0] - b[0]) < 4 && Math.abs(o.box[2] - b[2]) < 4) {
+						bestIdx = idx;
+						break;
+					}
+				}
+			}
+		}
+		return bestIdx;
+	};
+
+	// Lazily index `others` by y0 with prefix max-y1 and `lines` by y0 (with cached bodyProse) for O(log N) gap queries.
+	let othersSorted: Box[] | null = null;
+	let othersMaxY1: Float64Array | null = null;
+	const hasOtherHit = (between: Box): boolean => {
+		if (!others.length) return false;
+		if (!othersSorted) {
+			othersSorted = others.map((o) => o.box).sort((a, b) => a[1] - b[1]);
+			othersMaxY1 = new Float64Array(othersSorted.length);
+			let mx = -Infinity;
+			for (let i = 0; i < othersSorted.length; i++) {
+				if (othersSorted[i]![3] > mx) mx = othersSorted[i]![3];
+				othersMaxY1[i] = mx;
+			}
+		}
+		const maxY1 = othersMaxY1!;
+		let lo = 0;
+		let hi = maxY1.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (maxY1[mid]! < between[1]) lo = mid + 1;
+			else hi = mid;
+		}
+		for (let i = lo; i < othersSorted.length; i++) {
+			const ob = othersSorted[i]!;
+			if (ob[1] > between[3]) break;
+			if (ob[3] >= between[1] && ob[0] <= between[2] && between[0] <= ob[2]) return true;
+		}
+		return false;
+	};
+
+	let sortedLines: { box: Box; text: string; prose: number }[] | null = null;
+	const hasTwoProseLinesBetween = (between: Box, bw: number): boolean => {
+		if (!lines.length) return false;
+		if (!sortedLines) {
+			sortedLines = lines
+				.map((l) => ({ box: l.box, text: l.text, prose: -1 }))
+				.sort((a, b) => a.box[1] - b.box[1]);
+		}
+		const minY = between[1] - 1;
+		const maxY = between[3] + 1;
+		let lo = 0;
+		let hi = sortedLines.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (sortedLines[mid]!.box[1] < minY) lo = mid + 1;
+			else hi = mid;
+		}
+		let count = 0;
+		const minW = 0.72 * bw;
+		for (let i = lo; i < sortedLines.length; i++) {
+			const l = sortedLines[i]!;
+			if (l.box[1] > maxY) break;
+			const lw = l.box[2] - l.box[0];
+			if (l.box[3] <= maxY && lw >= minW && overlapX(l.box, between) >= 0.5 * lw) {
+				if (l.prose < 0) l.prose = bodyProse(l.text) ? 1 : 0;
+				if (l.prose && ++count >= 2) return true;
+			}
+		}
+		return false;
+	};
+
 	for (const r of rules) {
-		const prev = out.findLast(
-			(o) =>
-				Math.abs(o.box[0] - r.box[0]) < 4 && Math.abs(o.box[2] - r.box[2]) < 4,
-		);
+		const prevIdx = findLastPrevIdx(r.box);
+		const prev = prevIdx >= 0 ? out[prevIdx] : undefined;
 		const between: Box | null = prev
 			? [r.box[0], prev.box[3], r.box[2], r.box[1]]
 			: null;
 		const bw = r.box[2] - r.box[0];
-		const blockedByCaption =
+		const canJoin =
+			prev !== undefined &&
 			between !== null &&
-			captions.some(
+			r.box[1] - prev.box[3] < 260 &&
+			!captions.some(
 				(c) =>
 					c.box[3] > between[1] + 2 &&
 					c.box[1] < between[3] - 2 &&
 					overlapX(c.box, between) >= 0.25 * Math.min(bw, c.box[2] - c.box[0]),
-			);
-		let proseBetween = 0;
-		if (between && !blockedByCaption) {
-			for (const l of lines) {
-				if (
-					l.box[1] >= between[1] - 1 &&
-					l.box[3] <= between[3] + 1 &&
-					l.box[2] - l.box[0] >= 0.72 * bw &&
-					overlapX(l.box, between) >= 0.5 * (l.box[2] - l.box[0]) &&
-					bodyProse(l.text)
-				) {
-					proseBetween++;
-					if (proseBetween >= 2) break;
-				}
-			}
-		}
-		if (
-			prev &&
-			between &&
-			r.box[1] - prev.box[3] < 260 &&
-			!blockedByCaption &&
-			proseBetween < 2 &&
-			!others.some((o) => hits(o.box, between))
-		) {
-			prev.box = union(prev.box, r.box);
+			) &&
+			!hasOtherHit(between) &&
+			!hasTwoProseLinesBetween(between, bw);
+		if (canJoin && prev) {
+			const pb = prev.box;
+			const rb = r.box;
+			const oldKx = Math.floor(pb[0] * 0.25);
+			const oldKw = Math.floor(pb[2] * 0.25);
+			if (rb[0] < pb[0]) pb[0] = rb[0];
+			if (rb[1] < pb[1]) pb[1] = rb[1];
+			if (rb[2] > pb[2]) pb[2] = rb[2];
+			if (rb[3] > pb[3]) pb[3] = rb[3];
 			prev.paths += r.paths;
 			prev.rules += r.rules;
-		} else out.push({ ...r, box: [...r.box] });
+			const newKx = Math.floor(pb[0] * 0.25);
+			const newKw = Math.floor(pb[2] * 0.25);
+			if (newKx !== oldKx || newKw !== oldKw) {
+				addOutBucket(prevIdx, pb);
+			}
+		} else {
+			const idx = out.length;
+			const copy: Region = { ...r, box: [r.box[0], r.box[1], r.box[2], r.box[3]] };
+			out.push(copy);
+			addOutBucket(idx, copy.box);
+		}
 	}
 	return [...others, ...out];
 }
 
 /** Clusters whose boxes overlap (an image on a vector frame, a legend over a plot) become one. */
 function mergeOverlapping(regions: Region[]): Region[] {
-	let changed = true;
-	while (changed) {
-		changed = false;
-		outer: for (let i = 0; i < regions.length; i++)
-			for (let j = i + 1; j < regions.length; j++) {
-				const a = regions[i]!;
-				const b = regions[j]!;
-				if (
-					overlapX(a.box, b.box) * overlapY(a.box, b.box) <=
-					0.2 * Math.min(area(a.box), area(b.box))
-				)
-					continue;
-				regions[i] = {
-					box: union(a.box, b.box),
-					paths: a.paths + b.paths,
-					rules: a.rules + b.rules,
-					imageArea: a.imageArea + b.imageArea,
-				};
-				regions.splice(j, 1);
-				changed = true;
-				break outer;
+	const n = regions.length;
+	if (n <= 1) return regions;
+	// Exact-order O(R^2) merge: maintain the invariant that no alive pair (a, b) with a < i overlaps.
+	// When (i, j) merges into i, only pairs involving the grown i can become overlapping: check a < i
+	// against i (at most O(i) per merge, <= R-1 merges total) and jump back to the earliest overlapping a
+	// if any, preserving the exact merge sequence of the restart-from-0 fixed-point loop without splices.
+	const active = regions.slice();
+	const dead = new Uint8Array(n);
+	const overlapsEnough = (a: Box, aArea: number, b: Box): boolean => {
+		if (a[0] > b[2] || b[0] > a[2] || a[1] > b[3] || b[1] > a[3]) return false;
+		const ix = (a[2] < b[2] ? a[2] : b[2]) - (a[0] > b[0] ? a[0] : b[0]);
+		const iy = (a[3] < b[3] ? a[3] : b[3]) - (a[1] > b[1] ? a[1] : b[1]);
+		if (ix <= 0 || iy <= 0) return false;
+		const bArea = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+		return ix * iy > 0.2 * (aArea < bArea ? aArea : bArea);
+	};
+	const mergePair = (a: Region, b: Region): Region => ({
+		box: [
+			a.box[0] < b.box[0] ? a.box[0] : b.box[0],
+			a.box[1] < b.box[1] ? a.box[1] : b.box[1],
+			a.box[2] > b.box[2] ? a.box[2] : b.box[2],
+			a.box[3] > b.box[3] ? a.box[3] : b.box[3],
+		],
+		paths: a.paths + b.paths,
+		rules: a.rules + b.rules,
+		imageArea: a.imageArea + b.imageArea,
+	});
+	let i = 0;
+	while (i < n) {
+		if (dead[i]) {
+			i++;
+			continue;
+		}
+		let a = active[i]!;
+		let aArea = Math.max(0, a.box[2] - a.box[0]) * Math.max(0, a.box[3] - a.box[1]);
+		let mergedAt = -1;
+		for (let j = i + 1; j < n; j++) {
+			if (dead[j]) continue;
+			if (overlapsEnough(a.box, aArea, active[j]!.box)) {
+				mergedAt = j;
+				break;
 			}
+		}
+		if (mergedAt < 0) {
+			i++;
+			continue;
+		}
+		a = mergePair(a, active[mergedAt]!);
+		active[i] = a;
+		dead[mergedAt] = 1;
+		aArea = Math.max(0, a.box[2] - a.box[0]) * Math.max(0, a.box[3] - a.box[1]);
+		// Check if the grown region `i` now overlaps any earlier alive `k < i`.
+		while (true) {
+			let earlier = -1;
+			for (let k = 0; k < i; k++) {
+				if (dead[k]) continue;
+				if (overlapsEnough(a.box, aArea, active[k]!.box)) {
+					earlier = k;
+					break;
+				}
+			}
+			if (earlier < 0) break;
+			a = mergePair(active[earlier]!, a);
+			active[earlier] = a;
+			dead[i] = 1;
+			i = earlier;
+			aArea = Math.max(0, a.box[2] - a.box[0]) * Math.max(0, a.box[3] - a.box[1]);
+		}
 	}
-	return regions;
+	const out: Region[] = [];
+	for (let k = 0; k < n; k++) if (!dead[k]) out.push(active[k]!);
+	return out;
 }
 
 interface Caption {
@@ -640,8 +901,39 @@ function borderlessTableBox(
 		: null;
 }
 
-/** a sentence of body text rather than a label */
-const prose = (text: string) => text.split(/\s+/).length >= 5;
+/** a sentence of body text rather than a label (`text.split(/\s+/).length >= 5` without allocating) */
+function isWsCode(c: number): boolean {
+	return (
+		c === 0x20 ||
+		(c >= 0x09 && c <= 0x0d) ||
+		c === 0xa0 ||
+		c === 0xfeff ||
+		(c >= 0x2000 && c <= 0x200a) ||
+		c === 0x2028 ||
+		c === 0x2029 ||
+		c === 0x202f ||
+		c === 0x205f ||
+		c === 0x3000 ||
+		c === 0x1680
+	);
+}
+
+function prose(text: string): boolean {
+	let runs = 0;
+	let inWs = false;
+	for (let i = 0; i < text.length; i++) {
+		const ws = isWsCode(text.charCodeAt(i));
+		if (ws) {
+			if (!inWs) {
+				inWs = true;
+				if (++runs >= 4) return true;
+			}
+		} else {
+			inWs = false;
+		}
+	}
+	return false;
+}
 const ALPHA_WORD = /^\p{L}[\p{L}'’.,;:()\-]*$/u;
 const LOWER_WORD = /^\p{Ll}[\p{Ll}'’.,;:()\-]*$/u;
 /** stricter narrative prose check that excludes multi-column numeric rows and TitleCase/ALLCAPS table headers */
@@ -658,6 +950,46 @@ function bodyProse(text: string): boolean {
 	return alpha / words.length >= 0.7 && lower / words.length >= 0.5;
 }
 
+interface AbsorbIndex {
+	boxes: Box[];
+	prose: Uint8Array;
+	maxY1: Float64Array;
+}
+
+function buildAbsorbIndex(lines: readonly FigureLine[], captionLines: ReadonlySet<number>): AbsorbIndex {
+	const items: { box: Box; isProse: number }[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		if (captionLines.has(i)) continue;
+		const l = lines[i]!;
+		items.push({ box: l.box, isProse: prose(l.text) ? 1 : 0 });
+	}
+	items.sort((a, b) => a.box[1] - b.box[1]);
+	const len = items.length;
+	const boxes: Box[] = new Array(len);
+	const isProse = new Uint8Array(len);
+	const maxY1 = new Float64Array(len);
+	let mx = -Infinity;
+	for (let i = 0; i < len; i++) {
+		const it = items[i]!;
+		boxes[i] = it.box;
+		isProse[i] = it.isProse;
+		if (it.box[3] > mx) mx = it.box[3];
+		maxY1[i] = mx;
+	}
+	return { boxes, prose: isProse, maxY1 };
+}
+
+function firstWithMaxY1Above(maxY1: Float64Array, y: number): number {
+	let lo = 0;
+	let hi = maxY1.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (maxY1[mid]! <= y) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
 /**
  * Text that belongs to a graphic: tick labels, legends, panel letters, box labels.
  * Lines inside the graphic always count; short non-prose lines just outside it
@@ -665,52 +997,103 @@ function bodyProse(text: string): boolean {
  */
 function absorbText(
 	box: Box,
-	lines: FigureLine[],
-	captionLines: Set<number>,
+	idx: AbsorbIndex,
 	pageH: number,
 	captionBox?: Box,
 ): Box {
+	const { boxes, prose: isProse, maxY1 } = idx;
+	const n = boxes.length;
+	if (!n) return box;
 	const width = box[2] - box[0];
+	const maxLabelW = Math.max(60, width * 0.6);
 	const topChromeY = 0.095 * pageH;
 	const botChromeY = 0.93 * pageH;
 	const capAbove = Boolean(captionBox && captionBox[3] <= box[1] + 4);
 	const capBelow = Boolean(captionBox && captionBox[1] >= box[3] - 4);
-	const isRunningChrome = (line: FigureLine) => {
-		if (line.box[3] <= box[1] - 2 && line.box[3] <= topChromeY) {
-			if (capAbove && line.box[1] >= captionBox![3] - 2) return false;
-			return true;
+	const boxY0 = box[1];
+	const boxY1 = box[3];
+	const capY0 = captionBox ? captionBox[1] : 0;
+	const capY1 = captionBox ? captionBox[3] : 0;
+
+	let ox0 = box[0];
+	let oy0 = box[1];
+	let ox1 = box[2];
+	let oy1 = box[3];
+
+	// Pass 0: lines inside grow(box, 2) with >= 90% overlap.
+	const g0 = ox0 - 2;
+	const g1 = oy0 - 2;
+	const g2 = ox1 + 2;
+	const g3 = oy1 + 2;
+	for (let i = firstWithMaxY1Above(maxY1, g1); i < n; i++) {
+		const lb = boxes[i]!;
+		if (lb[1] >= g3) break;
+		if (lb[3] <= g1 || lb[2] <= g0 || lb[0] >= g2) continue;
+		const lw = lb[2] - lb[0];
+		const lh = lb[3] - lb[1];
+		const lArea = lw * lh;
+		if (lArea <= 0) continue;
+		const ix = (lb[2] < g2 ? lb[2] : g2) - (lb[0] > g0 ? lb[0] : g0);
+		const iy = (lb[3] < g3 ? lb[3] : g3) - (lb[1] > g1 ? lb[1] : g1);
+		if (ix > 0 && iy > 0 && (ix * iy) / lArea >= 0.9) {
+			if (lb[0] < ox0) ox0 = lb[0];
+			if (lb[1] < oy0) oy0 = lb[1];
+			if (lb[2] > ox1) ox1 = lb[2];
+			if (lb[3] > oy1) oy1 = lb[3];
 		}
-		if (line.box[1] >= box[3] + 2 && line.box[1] >= botChromeY) {
-			if (capBelow && line.box[3] <= captionBox![1] + 2) return false;
-			return true;
-		}
-		return false;
-	};
-	const isLabel = (line: FigureLine) =>
-		line.box[2] - line.box[0] <= Math.max(60, width * 0.6) &&
-		!prose(line.text) &&
-		!isRunningChrome(line);
-	let out = box;
-	lines.forEach((line, i) => {
-		if (!captionLines.has(i) && inside(line.box, grow(box, 2)) >= 0.9)
-			out = union(out, line.box);
-	});
+	}
+
 	// Two rings of labels: tick labels, then the axis titles beyond them.
 	for (let ring = 0; ring < 2; ring++) {
-		const near = grow(out, 16, 18);
-		let next = out;
-		lines.forEach((line, i) => {
-			if (
-				!captionLines.has(i) &&
-				isLabel(line) &&
-				inside(line.box, near) >= 0.6
-			)
-				next = union(next, line.box);
-		});
-		if (next === out) break;
-		out = next;
+		const n0 = ox0 - 16;
+		const n1 = oy0 - 18;
+		const n2 = ox1 + 16;
+		const n3 = oy1 + 18;
+		let nx0 = ox0;
+		let ny0 = oy0;
+		let nx1 = ox1;
+		let ny1 = oy1;
+		let grew = false;
+		for (let i = firstWithMaxY1Above(maxY1, n1); i < n; i++) {
+			const lb = boxes[i]!;
+			if (lb[1] >= n3) break;
+			if (isProse[i]) continue;
+			if (lb[3] <= n1 || lb[2] <= n0 || lb[0] >= n2) continue;
+			const lw = lb[2] - lb[0];
+			if (lw > maxLabelW) continue;
+			if (lb[3] <= boxY0 - 2 && lb[3] <= topChromeY && !(capAbove && lb[1] >= capY1 - 2)) continue;
+			if (lb[1] >= boxY1 + 2 && lb[1] >= botChromeY && !(capBelow && lb[3] <= capY0 + 2)) continue;
+			const lh = lb[3] - lb[1];
+			const lArea = lw * lh;
+			if (lArea <= 0) continue;
+			const ix = (lb[2] < n2 ? lb[2] : n2) - (lb[0] > n0 ? lb[0] : n0);
+			const iy = (lb[3] < n3 ? lb[3] : n3) - (lb[1] > n1 ? lb[1] : n1);
+			if (ix > 0 && iy > 0 && (ix * iy) / lArea >= 0.6) {
+				if (lb[0] < nx0) {
+					nx0 = lb[0];
+					grew = true;
+				}
+				if (lb[1] < ny0) {
+					ny0 = lb[1];
+					grew = true;
+				}
+				if (lb[2] > nx1) {
+					nx1 = lb[2];
+					grew = true;
+				}
+				if (lb[3] > ny1) {
+					ny1 = lb[3];
+					grew = true;
+				}
+			}
+		}
+		if (!grew) break;
+		ox0 = nx0;
+		oy0 = ny0;
+		ox1 = nx1;
+		oy1 = ny1;
 	}
-	return out;
+	return [ox0, oy0, ox1, oy1];
 }
 
 export function detectFigures(input: FigureInput): PageFigure[] {
@@ -718,18 +1101,43 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	const pageArea = w * h;
 	if (!(w > 0 && h > 0 && Number.isFinite(pageArea))) return [];
 	const items: { box: Box; image: boolean; rule: boolean }[] = [];
-	// Precompute prose lines once so `underText` never rescans/resplits every line per large path.
-	const proseLines = input.lines.filter((l) => prose(l.text));
+	// Precompute y-sorted prose lines with prefix max-y1 once so `underText` is O(log L + local lines).
+	const proseLines: Box[] = [];
+	for (let i = 0; i < input.lines.length; i++) {
+		const l = input.lines[i]!;
+		if (prose(l.text)) proseLines.push(l.box);
+	}
+	let proseMaxY1: Float64Array | null = null;
+	if (proseLines.length > 16) {
+		proseLines.sort((a, b) => a[1] - b[1]);
+		proseMaxY1 = new Float64Array(proseLines.length);
+		let mx = -Infinity;
+		for (let i = 0; i < proseLines.length; i++) {
+			if (proseLines[i]![3] > mx) mx = proseLines[i]![3];
+			proseMaxY1[i] = mx;
+		}
+	}
 	// A box or image under paragraphs (an abstract panel, a page background, an OCR scan) is layout.
 	const underText = (b: Box) => {
+		if (!proseLines.length) return false;
 		const bw = b[2] - b[0];
 		const minCover = 0.2 * area(b);
 		let wide = 0;
 		let covered = 0;
-		for (const l of proseLines) {
-			if (inside(l.box, b) <= 0.8) continue;
-			if (l.box[2] - l.box[0] >= 0.6 * bw && ++wide >= 3) return true;
-			covered += area(l.box);
+		const start = proseMaxY1 ? firstWithMaxY1Above(proseMaxY1, b[1]) : 0;
+		for (let i = start; i < proseLines.length; i++) {
+			const lb = proseLines[i]!;
+			if (proseMaxY1 && lb[1] >= b[3]) break;
+			if (lb[3] <= b[1] || lb[1] >= b[3] || lb[2] <= b[0] || lb[0] >= b[2]) continue;
+			const lw = lb[2] - lb[0];
+			const lh = lb[3] - lb[1];
+			const lArea = lw * lh;
+			if (lArea <= 0) continue;
+			const ix = (lb[2] < b[2] ? lb[2] : b[2]) - (lb[0] > b[0] ? lb[0] : b[0]);
+			const iy = (lb[3] < b[3] ? lb[3] : b[3]) - (lb[1] > b[1] ? lb[1] : b[1]);
+			if ((ix * iy) / lArea <= 0.8) continue;
+			if (lw >= 0.6 * bw && ++wide >= 3) return true;
+			covered += lArea;
 			if (covered >= minCover) return true;
 		}
 		return false;
@@ -930,14 +1338,16 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 		table: { above: 0, below: 0 },
 		figure: { above: 0, below: 0 },
 	};
+	const capSides = new Map<Caption, number>();
+	for (const c of candidates) {
+		if (c.side === "side") continue;
+		const bit = c.side === "above" ? 1 : 2;
+		capSides.set(c.cap, (capSides.get(c.cap) ?? 0) | bit);
+	}
 	for (const cap of captions) {
-		const sides = new Set(
-			candidates
-				.filter((c) => c.cap === cap && c.side !== "side")
-				.map((c) => c.side as "above" | "below"),
-		);
-		if (sides.size === 1)
-			votes[cap.table ? "table" : "figure"][[...sides][0]!]++;
+		const mask = capSides.get(cap) ?? 0;
+		if (mask === 1) votes[cap.table ? "table" : "figure"].above++;
+		else if (mask === 2) votes[cap.table ? "table" : "figure"].below++;
 	}
 	const preferredSide = (cap: Caption) => {
 		const v = votes[cap.table ? "table" : "figure"];
@@ -1095,6 +1505,12 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	// Pass 1 (strong captions first, then unplaced-label weak captions such as bare IEEE "TABLE I"):
 	// claim each caption's primary region + same-row siblings within its span so Pass 2 vertical growth
 	// cannot swallow a weak-captioned table or figure into an adjacent strong figure.
+	const mergeableRegions: Region[] = [];
+	const minMergeArea = 0.002 * pageArea;
+	for (let i = 0; i < regions.length; i++) {
+		const r = regions[i]!;
+		if (area(r.box) >= minMergeArea) mergeableRegions.push(r);
+	}
 	const primaries: {
 		cap: Caption;
 		side: "above" | "below" | "side";
@@ -1117,25 +1533,25 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 			const merged = [best.region];
 			const span = grow(union(cap.box, box), 12, 0);
 			if (best.side !== "side") {
-				let grewRow = true;
+				// Pre-filter regions matching static cap/span/side predicates once outside the fixed-point loop.
+				const pool: Region[] = [];
+				const capAbove = best.side === "above";
+				const capEdge = capAbove ? cap.box[1] + 4 : cap.box[3] - 4;
+				for (let ri = 0; ri < mergeableRegions.length; ri++) {
+					const region = mergeableRegions[ri]!;
+					if (claimed.has(region)) continue;
+					if (region.paths === region.rules && region.imageArea === 0 && !cap.table) continue;
+					const rb = region.box;
+					if (capAbove ? rb[3] > capEdge : rb[1] < capEdge) continue;
+					if (overlapX(rb, span) < 0.9 * (rb[2] - rb[0])) continue;
+					pool.push(region);
+				}
+				let grewRow = pool.length > 0;
 				while (grewRow) {
 					grewRow = false;
-					for (const region of regions) {
-						if (claimed.has(region) || area(region.box) < 0.002 * pageArea)
-							continue;
-						if (
-							region.paths === region.rules &&
-							region.imageArea === 0 &&
-							!cap.table
-						)
-							continue;
-						if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
-							continue;
-						const onSide =
-							best.side === "above"
-								? region.box[3] <= cap.box[1] + 4
-								: region.box[1] >= cap.box[3] - 4;
-						if (!onSide) continue;
+					for (let pi = 0; pi < pool.length; pi++) {
+						const region = pool[pi]!;
+						if (claimed.has(region)) continue;
 						const sameRow =
 							overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
 						if (!sameRow) continue;
@@ -1165,62 +1581,66 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	for (const primary of primaries) {
 		const { cap, merged, span } = primary;
 		let box = primary.box;
-		let grew = primary.side !== "side";
-		while (grew) {
-			grew = false;
-			for (const region of regions) {
-				if (claimed.has(region) || area(region.box) < 0.002 * pageArea)
-					continue;
-				if (
-					region.paths === region.rules &&
-					region.imageArea === 0 &&
-					!cap.table
-				)
-					continue;
-				if (overlapX(region.box, span) < 0.9 * (region.box[2] - region.box[0]))
-					continue;
-				const onSide =
-					primary.side === "above"
-						? region.box[3] <= cap.box[1] + 4
-						: region.box[1] >= cap.box[3] - 4;
-				if (!onSide) continue;
-				const sameRow =
-					overlapY(region.box, box) >= 0.5 * (region.box[3] - region.box[1]);
-				const nearNeighbour = !cap.table && hits(grow(box, 24, 24), region.box);
-				const gapTop = Math.min(box[3], region.box[3]);
-				const gapBot = Math.max(box[1], region.box[1]);
-				const vGap = gapBot - gapTop;
-				const mergedBox = union(box, region.box);
-				if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
-				let stackedPanel = false;
-				if (!sameRow && !nearNeighbour && !cap.table && vGap > 0 && vGap <= 95) {
-					const rw = region.box[2] - region.box[0];
-					const rh = region.box[3] - region.box[1];
-					const bw = box[2] - box[0];
-					const isBanner =
-						rh < 0.1 * h && (region.box[3] < 0.12 * h || region.box[1] > 0.9 * h);
-					const hasVisualContent =
-						region.imageArea > 0 || region.paths - region.rules >= 3;
-					const colOverlap = overlapX(region.box, box);
-					const colAligned = colOverlap >= 0.25 * Math.min(rw, bw);
-					if (!isBanner && hasVisualContent && colAligned) {
-						ensureGapIndices();
-						if (!isGapBlockedByProseOrHeading(gapTop, gapBot, mergedBox)) {
-							const tightBlankStack =
-								vGap <= 48 &&
-								colOverlap >= 0.6 * Math.min(rw, bw) &&
-								Math.min(rw, bw) >= 0.4 * Math.max(rw, bw);
-							if (tightBlankStack || hasAnyGapLine(gapTop, gapBot, mergedBox)) {
-								stackedPanel = true;
+		if (primary.side !== "side") {
+			const pool: Region[] = [];
+			const capAbove = primary.side === "above";
+			const capEdge = capAbove ? cap.box[1] + 4 : cap.box[3] - 4;
+			for (let ri = 0; ri < mergeableRegions.length; ri++) {
+				const region = mergeableRegions[ri]!;
+				if (claimed.has(region)) continue;
+				if (region.paths === region.rules && region.imageArea === 0 && !cap.table) continue;
+				const rb = region.box;
+				if (capAbove ? rb[3] > capEdge : rb[1] < capEdge) continue;
+				if (overlapX(rb, span) < 0.9 * (rb[2] - rb[0])) continue;
+				pool.push(region);
+			}
+			let grew = pool.length > 0;
+			while (grew) {
+				grew = false;
+				for (let pi = 0; pi < pool.length; pi++) {
+					const region = pool[pi]!;
+					if (claimed.has(region)) continue;
+					const rb = region.box;
+					const sameRow = overlapY(rb, box) >= 0.5 * (rb[3] - rb[1]);
+					const nearNeighbour =
+						!cap.table &&
+						box[0] - 24 <= rb[2] &&
+						rb[0] <= box[2] + 24 &&
+						box[1] - 24 <= rb[3] &&
+						rb[1] <= box[3] + 24;
+					const gapTop = Math.min(box[3], rb[3]);
+					const gapBot = Math.max(box[1], rb[1]);
+					const vGap = gapBot - gapTop;
+					const mergedBox = union(box, rb);
+					if (crossesOtherCaption(cap, gapTop, gapBot, mergedBox)) continue;
+					let stackedPanel = false;
+					if (!sameRow && !nearNeighbour && !cap.table && vGap > 0 && vGap <= 95) {
+						const rw = rb[2] - rb[0];
+						const rh = rb[3] - rb[1];
+						const bw = box[2] - box[0];
+						const isBanner = rh < 0.1 * h && (rb[3] < 0.12 * h || rb[1] > 0.9 * h);
+						const hasVisualContent = region.imageArea > 0 || region.paths - region.rules >= 3;
+						const colOverlap = overlapX(rb, box);
+						const colAligned = colOverlap >= 0.25 * Math.min(rw, bw);
+						if (!isBanner && hasVisualContent && colAligned) {
+							ensureGapIndices();
+							if (!isGapBlockedByProseOrHeading(gapTop, gapBot, mergedBox)) {
+								const tightBlankStack =
+									vGap <= 48 &&
+									colOverlap >= 0.6 * Math.min(rw, bw) &&
+									Math.min(rw, bw) >= 0.4 * Math.max(rw, bw);
+								if (tightBlankStack || hasAnyGapLine(gapTop, gapBot, mergedBox)) {
+									stackedPanel = true;
+								}
 							}
 						}
 					}
+					if (!(sameRow || nearNeighbour || stackedPanel)) continue;
+					claimed.add(region);
+					merged.push(region);
+					box = mergedBox;
+					grew = true;
 				}
-				if (!(sameRow || nearNeighbour || stackedPanel)) continue;
-				claimed.add(region);
-				merged.push(region);
-				box = mergedBox;
-				grew = true;
 			}
 		}
 		const imageArea = merged.reduce((sum, r) => sum + r.imageArea, 0);
@@ -1279,9 +1699,10 @@ export function detectFigures(input: FigureInput): PageFigure[] {
 	}
 
 	const out: PageFigure[] = [];
+	const absorbIdx = figures.length > 0 ? buildAbsorbIndex(input.lines, captionLines) : null;
 	for (const f of figures) {
 		let box = clipToPage(
-			absorbText(f.box, input.lines, captionLines, h, f.caption?.box),
+			absorbIdx ? absorbText(f.box, absorbIdx, h, f.caption?.box) : f.box,
 		);
 		if (box[2] - box[0] < 8 || box[3] - box[1] < 8) continue;
 		const boxArea = area(box);
@@ -1342,12 +1763,16 @@ export function linesFromChars(
 ): FigureLine[] {
 	const lines: FigureLine[] = [];
 	let text = "";
-	let box: Box | null = null;
+	let bx0 = 0;
+	let by0 = 0;
+	let bx1 = 0;
+	let by1 = 0;
+	let hasBox = false;
 	const flush = () => {
-		if (box && text.trim())
-			lines.push({ text: text.replace(/\s+/g, " ").trim(), box });
+		if (hasBox && text.trim())
+			lines.push({ text: text.replace(/\s+/g, " ").trim(), box: [bx0, by0, bx1, by1] });
 		text = "";
-		box = null;
+		hasBox = false;
 	};
 	for (let i = 0; i < codes.length; i++) {
 		const code = codes[i]!;
@@ -1355,24 +1780,35 @@ export function linesFromChars(
 			flush();
 			continue;
 		}
-		const l = boxes[i * 4]!;
-		const t = boxes[i * 4 + 1]!;
-		const r = boxes[i * 4 + 2]!;
-		const b = boxes[i * 4 + 3]!;
+		const off = i * 4;
+		const l = boxes[off]!;
+		const t = boxes[off + 1]!;
+		const r = boxes[off + 2]!;
+		const b = boxes[off + 3]!;
 		const ch = String.fromCodePoint(code);
 		if (r - l <= 0 && b - t <= 0) {
-			if (box) text += ch;
+			if (hasBox) text += ch;
 			continue;
 		}
-		if (box) {
-			const lh = box[3] - box[1];
-			const sameLine =
-				overlapY(box, [l, t, r, b]) > 0.4 * Math.min(lh, b - t) &&
-				l > box[0] - lh &&
-				l - box[2] < lh * 4;
+		if (hasBox) {
+			const lh = by1 - by0;
+			const ovY = (by1 < b ? by1 : b) - (by0 > t ? by0 : t);
+			const minH = lh < b - t ? lh : b - t;
+			const sameLine = ovY > 0.4 * minH && l > bx0 - lh && l - bx1 < lh * 4;
 			if (!sameLine) flush();
 		}
-		box = box ? union(box, [l, t, r, b]) : [l, t, r, b];
+		if (hasBox) {
+			if (l < bx0) bx0 = l;
+			if (t < by0) by0 = t;
+			if (r > bx1) bx1 = r;
+			if (b > by1) by1 = b;
+		} else {
+			bx0 = l;
+			by0 = t;
+			bx1 = r;
+			by1 = b;
+			hasBox = true;
+		}
 		text += ch;
 	}
 	flush();
@@ -1415,6 +1851,7 @@ export function readFigureObjects(
 	const { P, toPage } = ctx;
 	const images: Box[] = [];
 	const paths: Box[] = [];
+	const aff = getAffine(toPage);
 	let seen = 0;
 	const mem = P.pdfium.wasmExports.malloc(24);
 	let f32Buf: ArrayBufferLike | null = null;
@@ -1440,6 +1877,12 @@ export function readFigureObjects(
 		const m3 = m[3];
 		const m4 = m[4];
 		const m5 = m[5];
+		const o0 = aff ? aff[0] : 0;
+		const o1 = aff ? aff[1] : 0;
+		const aa = aff ? aff[2] : 0;
+		const ab = aff ? aff[3] : 0;
+		const ac = aff ? aff[4] : 0;
+		const ad = aff ? aff[5] : 0;
 		for (let i = 0; i < count && seen < MAX_OBJECTS; i++) {
 			seen++;
 			const obj = get(i);
@@ -1468,14 +1911,50 @@ export function readFigureObjects(
 			const b = f[1]!;
 			const r = f[2]!;
 			const t = f[3]!;
-			const p0 = toPage(m0 * l + m2 * b + m4, m1 * l + m3 * b + m5);
-			const p1 = toPage(m0 * r + m2 * b + m4, m1 * r + m3 * b + m5);
-			const p2 = toPage(m0 * l + m2 * t + m4, m1 * l + m3 * t + m5);
-			const p3 = toPage(m0 * r + m2 * t + m4, m1 * r + m3 * t + m5);
-			const x0 = Math.min(p0[0], p1[0], p2[0], p3[0]);
-			const y0 = Math.min(p0[1], p1[1], p2[1], p3[1]);
-			const x1 = Math.max(p0[0], p1[0], p2[0], p3[0]);
-			const y1 = Math.max(p0[1], p1[1], p2[1], p3[1]);
+			let x0: number;
+			let y0: number;
+			let x1: number;
+			let y1: number;
+			if (aff) {
+				// Exact same FP sequence as `toPage(m0*x + m2*y + m4, m1*x + m3*y + m5)` with zero tuple allocations.
+				const u0 = m0 * l + m2 * b + m4;
+				const v0 = m1 * l + m3 * b + m5;
+				const ax = o0 + aa * u0 + ac * v0;
+				const ay = o1 + ab * u0 + ad * v0;
+				const u1 = m0 * r + m2 * b + m4;
+				const v1 = m1 * r + m3 * b + m5;
+				const bx = o0 + aa * u1 + ac * v1;
+				const by = o1 + ab * u1 + ad * v1;
+				const u2 = m0 * l + m2 * t + m4;
+				const v2 = m1 * l + m3 * t + m5;
+				const cx = o0 + aa * u2 + ac * v2;
+				const cy = o1 + ab * u2 + ad * v2;
+				const u3 = m0 * r + m2 * t + m4;
+				const v3 = m1 * r + m3 * t + m5;
+				const dx = o0 + aa * u3 + ac * v3;
+				const dy = o1 + ab * u3 + ad * v3;
+				x0 = ax < bx ? ax : bx;
+				if (cx < x0) x0 = cx;
+				if (dx < x0) x0 = dx;
+				y0 = ay < by ? ay : by;
+				if (cy < y0) y0 = cy;
+				if (dy < y0) y0 = dy;
+				x1 = ax > bx ? ax : bx;
+				if (cx > x1) x1 = cx;
+				if (dx > x1) x1 = dx;
+				y1 = ay > by ? ay : by;
+				if (cy > y1) y1 = cy;
+				if (dy > y1) y1 = dy;
+			} else {
+				const p0 = toPage(m0 * l + m2 * b + m4, m1 * l + m3 * b + m5);
+				const p1 = toPage(m0 * r + m2 * b + m4, m1 * r + m3 * b + m5);
+				const p2 = toPage(m0 * l + m2 * t + m4, m1 * l + m3 * t + m5);
+				const p3 = toPage(m0 * r + m2 * t + m4, m1 * r + m3 * t + m5);
+				x0 = Math.min(p0[0], p1[0], p2[0], p3[0]);
+				y0 = Math.min(p0[1], p1[1], p2[1], p3[1]);
+				x1 = Math.max(p0[0], p1[0], p2[0], p3[0]);
+				y1 = Math.max(p0[1], p1[1], p2[1], p3[1]);
+			}
 			if (!Number.isFinite(x0 + y0 + x1 + y1)) continue;
 			(type === FPDF_PAGEOBJ_IMAGE ? images : paths).push([x0, y0, x1, y1]);
 		}
@@ -1516,21 +1995,48 @@ export function readFigureLines(
 		const n = Math.max(0, P.FPDFText_CountChars(tp));
 		const codes = new Uint32Array(n);
 		const boxes = new Float32Array(n * 4);
-		for (let i = 0; i < n; i++) {
-			codes[i] = P.FPDFText_GetUnicode(tp, i);
-			if (
-				P.FPDFText_IsGenerated(tp, i) ||
-				!P.FPDFText_GetLooseCharBox(tp, i, rect)
-			)
-				continue;
-			const f = f32();
-			const a = toPage(f[0]!, f[1]!);
-			const b = toPage(f[2]!, f[3]!);
-			const off = i * 4;
-			boxes[off] = a[0] < b[0] ? a[0] : b[0];
-			boxes[off + 1] = a[1] < b[1] ? a[1] : b[1];
-			boxes[off + 2] = a[0] > b[0] ? a[0] : b[0];
-			boxes[off + 3] = a[1] > b[1] ? a[1] : b[1];
+		const aff = getAffine(toPage);
+		if (aff) {
+			const [o0, o1, a, b, c, d] = aff;
+			for (let i = 0; i < n; i++) {
+				codes[i] = P.FPDFText_GetUnicode(tp, i);
+				if (
+					P.FPDFText_IsGenerated(tp, i) ||
+					!P.FPDFText_GetLooseCharBox(tp, i, rect)
+				)
+					continue;
+				const f = f32();
+				const x0 = f[0]!;
+				const y0 = f[1]!;
+				const x1 = f[2]!;
+				const y1 = f[3]!;
+				const ax = o0 + a * x0 + c * y0;
+				const ay = o1 + b * x0 + d * y0;
+				const bx = o0 + a * x1 + c * y1;
+				const by = o1 + b * x1 + d * y1;
+				const off = i * 4;
+				boxes[off] = ax < bx ? ax : bx;
+				boxes[off + 1] = ay < by ? ay : by;
+				boxes[off + 2] = ax > bx ? ax : bx;
+				boxes[off + 3] = ay > by ? ay : by;
+			}
+		} else {
+			for (let i = 0; i < n; i++) {
+				codes[i] = P.FPDFText_GetUnicode(tp, i);
+				if (
+					P.FPDFText_IsGenerated(tp, i) ||
+					!P.FPDFText_GetLooseCharBox(tp, i, rect)
+				)
+					continue;
+				const f = f32();
+				const a = toPage(f[0]!, f[1]!);
+				const b = toPage(f[2]!, f[3]!);
+				const off = i * 4;
+				boxes[off] = a[0] < b[0] ? a[0] : b[0];
+				boxes[off + 1] = a[1] < b[1] ? a[1] : b[1];
+				boxes[off + 2] = a[0] > b[0] ? a[0] : b[0];
+				boxes[off + 3] = a[1] > b[1] ? a[1] : b[1];
+			}
 		}
 		return linesFromChars(codes, boxes);
 	} finally {

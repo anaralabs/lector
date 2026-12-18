@@ -39,6 +39,26 @@ const RTL = /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaan
 const STRONG_LTR = /(?![\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p{Script=Samaritan}\p{Script=Mandaic}\p{Script=Adlam}])\p{L}/u;
 const NUM = /\p{N}/u;
 
+const CHUNK = 8192;
+const MAX_SHARED_TEXT = 65536;
+let sharedTextBuf = new Uint16Array(8192);
+let derivedVersion = 0;
+
+/** Monotonic counter bumped whenever any PageText mutates its derived caches (lines, layout, haystacks). */
+export function textDerivedVersion(): number {
+	return derivedVersion;
+}
+
+function decodeUnits(buf: Uint16Array, len: number): string {
+	if (len === 0) return "";
+	if (len <= CHUNK) return String.fromCharCode.apply(null, buf.subarray(0, len) as unknown as number[]);
+	let s = "";
+	for (let i = 0; i < len; i += CHUNK) {
+		s += String.fromCharCode.apply(null, buf.subarray(i, Math.min(len, i + CHUNK)) as unknown as number[]);
+	}
+	return s;
+}
+
 /** How selected text is copied, like @anaralabs/lector's `copyOptions`. */
 export interface SelectionTextOptions {
 	/** "preserve" (default) keeps line breaks; "space" joins lines with a space */
@@ -64,7 +84,10 @@ export class PageText {
 
 	/** Lines grouped from char boxes in PDFium logical order (built on first use). */
 	get lines(): Line[] {
-		if (!this.linesCache) this.linesCache = this.buildLines();
+		if (!this.linesCache) {
+			this.linesCache = this.buildLines();
+			derivedVersion++;
+		}
 		return this.linesCache;
 	}
 
@@ -83,6 +106,7 @@ export class PageText {
 
 	/** Drops rebuildable derived caches (search haystacks, line boxes and column layout) to shed memory. */
 	trimDerived() {
+		if (this.haystacks.size || this.layoutCache || this.linesCache) derivedVersion++;
 		this.haystacks.clear();
 		this.layoutCache = null;
 		this.linesCache = null;
@@ -152,57 +176,63 @@ export class PageText {
 			if (line) {
 				const cur: Line = line;
 				const h = cur.b - cur.t;
-				const w = cur.r - cur.l;
 				const vOverlap = Math.min(b, cur.b) - Math.max(t, cur.t);
-				const hOverlap = Math.min(r, cur.r) - Math.max(l, cur.l);
 				const minH = Math.min(b - t, h);
-				const minW = Math.min(r - l, w);
 				let breaks: boolean;
-				const stacked = glyphs === 1 && !isVertical(cur.dir) && hOverlap > minW * 0.5 && vOverlap < minH * 0.5;
-				if (stacked && t >= cur.t + h * 0.5 && t - cur.b < h) {
-					// Second char directly below the first: a vertical line.
-					cur.dir = "ttb";
-					breaks = false;
-				} else if (stacked && b <= cur.b - h * 0.5 && cur.t - b < h) {
-					cur.dir = "btt";
-					breaks = false;
-				} else if (cur.dir === "ttb") {
-					breaks = hOverlap < minW * 0.5 || t < lastT - w * 0.5 || t - cur.b > w * 2;
-				} else if (cur.dir === "btt") {
-					breaks = hOverlap < minW * 0.5 || b > lastB + w * 0.5 || cur.t - b > w * 2;
-				} else {
-					const rtlLine = cur.dir === "rtl";
-					const prev = run;
-					let kind: "rtl" | "ltr" | "num" | "neutral";
-					if (code < 0x80) {
-						kind = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) ? "ltr" : code >= 0x30 && code <= 0x39 ? "num" : "neutral";
-					} else {
-						ch = String.fromCodePoint(code);
-						kind = RTL.test(ch) ? "rtl" : STRONG_LTR.test(ch) ? "ltr" : NUM.test(ch) ? "num" : "neutral";
-					}
-					// Digits run left to right, so in an RTL line they form a run like Latin.
-					const against = rtlLine ? kind === "ltr" || kind === "num" : kind === "rtl";
-					// RTL lines move left (Latin and digits may step right a little); LTR lines move right.
-					// Break on wide horizontal jumps (column gutters, table cells, form labels) as well as backward column jumps.
+				if (glyphs > 1 && cur.dir === undefined && run === null && code < 0x80) {
 					const stepH = Math.max(6, lastB - lastT, b - t);
-					const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2 || l > cur.r + stepH * 3;
-					// A run starts beyond the line's far edge, then moves back towards it.
-					const leavesRun = !prev
-						? rtlLine
-							? r > cur.l + h * 2
-							: l < cur.r - h * 2
-						: rtlLine
-							? l > prev.floor + h * 2 || r < prev.edge - h * 0.5
-							: r < prev.floor - h * 2 || l > prev.edge + h * 0.5;
-					// Neutrals inside a run stay in it, and so do numbers inside an RTL run
-					// in an LTR line (a nested left-to-right level), unless they leave it.
-					const nested = !rtlLine && kind === "num";
-					const inRun: boolean = against || (!!prev && (kind === "neutral" || nested) && !leavesRun);
-					breaks = vOverlap < minH * 0.5 || (inRun ? leavesRun : leavesBase);
-					if (!breaks) {
-						run = inRun
-							? { floor: prev?.floor ?? (rtlLine ? cur.l : cur.r), edge: prev ? (rtlLine ? Math.min(prev.edge, l) : Math.max(prev.edge, r)) : rtlLine ? l : r }
-							: null;
+					breaks = vOverlap < minH * 0.5 || l < cur.r - h * 2 || l > cur.r + stepH * 3;
+					if (!breaks && !dirSet && ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a))) dirSet = true;
+				} else {
+					const w = cur.r - cur.l;
+					const hOverlap = Math.min(r, cur.r) - Math.max(l, cur.l);
+					const minW = Math.min(r - l, w);
+					const stacked = glyphs === 1 && !isVertical(cur.dir) && hOverlap > minW * 0.5 && vOverlap < minH * 0.5;
+					if (stacked && t >= cur.t + h * 0.5 && t - cur.b < h) {
+						// Second char directly below the first: a vertical line.
+						cur.dir = "ttb";
+						breaks = false;
+					} else if (stacked && b <= cur.b - h * 0.5 && cur.t - b < h) {
+						cur.dir = "btt";
+						breaks = false;
+					} else if (cur.dir === "ttb") {
+						breaks = hOverlap < minW * 0.5 || t < lastT - w * 0.5 || t - cur.b > w * 2;
+					} else if (cur.dir === "btt") {
+						breaks = hOverlap < minW * 0.5 || b > lastB + w * 0.5 || cur.t - b > w * 2;
+					} else {
+						const rtlLine = cur.dir === "rtl";
+						const prev = run;
+						let kind: "rtl" | "ltr" | "num" | "neutral";
+						if (code < 0x80) {
+							kind = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) ? "ltr" : code >= 0x30 && code <= 0x39 ? "num" : "neutral";
+						} else {
+							ch = String.fromCodePoint(code);
+							kind = RTL.test(ch) ? "rtl" : STRONG_LTR.test(ch) ? "ltr" : NUM.test(ch) ? "num" : "neutral";
+						}
+						// Digits run left to right, so in an RTL line they form a run like Latin.
+						const against = rtlLine ? kind === "ltr" || kind === "num" : kind === "rtl";
+						// RTL lines move left (Latin and digits may step right a little); LTR lines move right.
+						// Break on wide horizontal jumps (column gutters, table cells, form labels) as well as backward column jumps.
+						const stepH = Math.max(6, lastB - lastT, b - t);
+						const leavesBase = rtlLine ? l > cur.r + h * 0.5 || r < cur.l - h * 2 : l < cur.r - h * 2 || l > cur.r + stepH * 3;
+						// A run starts beyond the line's far edge, then moves back towards it.
+						const leavesRun = !prev
+							? rtlLine
+								? r > cur.l + h * 2
+								: l < cur.r - h * 2
+							: rtlLine
+								? l > prev.floor + h * 2 || r < prev.edge - h * 0.5
+								: r < prev.floor - h * 2 || l > prev.edge + h * 0.5;
+						// Neutrals inside a run stay in it, and so do numbers inside an RTL run
+						// in an LTR line (a nested left-to-right level), unless they leave it.
+						const nested = !rtlLine && kind === "num";
+						const inRun: boolean = against || (!!prev && (kind === "neutral" || nested) && !leavesRun);
+						breaks = vOverlap < minH * 0.5 || (inRun ? leavesRun : leavesBase);
+						if (!breaks) {
+							run = inRun
+								? { floor: prev?.floor ?? (rtlLine ? cur.l : cur.r), edge: prev ? (rtlLine ? Math.min(prev.edge, l) : Math.max(prev.edge, r)) : rtlLine ? l : r }
+								: null;
+						}
 					}
 				}
 				if (breaks) close();
@@ -256,7 +286,10 @@ export class PageText {
 
 	/** Columns, margins, paragraphs, words and sentences (built on first use). */
 	layout(): PageLayout {
-		if (!this.layoutCache) this.layoutCache = new PageLayout(this.codes, this.boxes, this.lines, this.pageHeight);
+		if (!this.layoutCache) {
+			this.layoutCache = new PageLayout(this.codes, this.boxes, this.lines, this.pageHeight);
+			derivedVersion++;
+		}
 		return this.layoutCache;
 	}
 
@@ -383,18 +416,33 @@ export class PageText {
 	/** Selection rects for chars [from, to), one per line, in page points. */
 	rects(from: number, to: number): Rect[] {
 		const out: Rect[] = [];
-		const { boxes } = this;
-		for (const line of this.lines) {
-			if (line.end <= from || line.start >= to) continue;
-			const a = Math.max(from, line.start);
-			const z = Math.min(to, line.end);
+		if (from >= to) return out;
+		const { boxes, lines } = this;
+		// Lines are in strictly increasing non-overlapping char-index order: binary-search first line with line.end > from.
+		let lo = 0;
+		let hi = lines.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (lines[mid]!.end <= from) lo = mid + 1;
+			else hi = mid;
+		}
+		for (let li = lo; li < lines.length; li++) {
+			const line = lines[li]!;
+			if (line.start >= to) break;
+			const a = from > line.start ? from : line.start;
+			const z = to < line.end ? to : line.end;
 			if (isVertical(line.dir)) {
 				let t = Infinity;
 				let b = -Infinity;
 				for (let i = a; i < z; i++) {
-					if (!this.hasBox(i)) continue;
-					t = Math.min(t, boxes[i * 4 + 1]!);
-					b = Math.max(b, boxes[i * 4 + 3]!);
+					const off = i * 4;
+					const bl = boxes[off]!;
+					const bt = boxes[off + 1]!;
+					const br = boxes[off + 2]!;
+					const bb = boxes[off + 3]!;
+					if (!(br > bl || bb > bt)) continue;
+					if (bt < t) t = bt;
+					if (bb > b) b = bb;
 				}
 				if (t < b) out.push({ x: line.l, y: t, w: line.r - line.l, h: b - t });
 				continue;
@@ -405,17 +453,23 @@ export class PageText {
 			let t = Infinity;
 			let b = -Infinity;
 			for (let i = a; i < z; i++) {
-				if (!this.hasBox(i)) continue;
-				l = Math.min(l, boxes[i * 4]!);
-				r = Math.max(r, boxes[i * 4 + 2]!);
-				t = Math.min(t, boxes[i * 4 + 1]!);
-				b = Math.max(b, boxes[i * 4 + 3]!);
+				const off = i * 4;
+				const bl = boxes[off]!;
+				const bt = boxes[off + 1]!;
+				const br = boxes[off + 2]!;
+				const bb = boxes[off + 3]!;
+				if (!(br > bl || bb > bt)) continue;
+				if (bl < l) l = bl;
+				if (br > r) r = br;
+				if (bt < t) t = bt;
+				if (bb > b) b = bb;
 			}
 			if (l < r) out.push({ x: l, y: t, w: r - l, h: b - t });
 		}
 		// Consecutive same-column lines meet halfway: loose boxes overlap (translucent
 		// fills would double up into stripes) or leave hairline gaps. Walk back across
 		// sibling cells on the same row so row-by-row split tables still meet per column.
+		if (out.length <= 1) return out;
 		const bottomFixed = new Uint8Array(out.length);
 		for (let i = 1; i < out.length; i++) {
 			const b = out[i]!;
@@ -454,50 +508,156 @@ export class PageText {
 	 * copy options (SelectionTextOptions).
 	 */
 	text(from: number, to: number, options: SelectionTextOptions = { ignoreHyphenation: true }) {
+		const codes = this.codes;
+		const start = from > 0 ? from : 0;
+		const end = to < codes.length ? to : codes.length;
+		if (start >= end) return "";
 		const space = options.lineBreaks === "space";
-		let s = "";
-		const end = Math.min(to, this.codes.length);
-		for (let i = Math.max(0, from); i < end; i++) {
-			const c = this.codes[i]!;
+		const keepHyphen = !options.ignoreHyphenation;
+		const span = end - start;
+		let buf: Uint16Array;
+		let cap: number;
+		if (span <= sharedTextBuf.length) {
+			buf = sharedTextBuf;
+			cap = sharedTextBuf.length;
+		} else if (span <= MAX_SHARED_TEXT) {
+			let next = sharedTextBuf.length;
+			while (next < span) next *= 2;
+			sharedTextBuf = new Uint16Array(Math.min(MAX_SHARED_TEXT, next));
+			buf = sharedTextBuf;
+			cap = buf.length;
+		} else {
+			buf = new Uint16Array(span);
+			cap = span;
+		}
+		let len = 0;
+		const grow = (need: number) => {
+			cap = Math.max(need, cap * 2);
+			const next = new Uint16Array(cap);
+			next.set(buf.subarray(0, len));
+			buf = next;
+			if (cap <= MAX_SHARED_TEXT) sharedTextBuf = next;
+		};
+		for (let i = start; i < end; i++) {
+			const c = codes[i]!;
 			if (c === 0x0d) continue;
 			if (c === 0x02) {
 				// PDFium's marker for a hyphen it joined across a line break.
-				if (!options.ignoreHyphenation) s += space ? "- " : "-\n";
+				if (keepHyphen) {
+					if (len + 2 > cap) grow(len + 2);
+					buf[len++] = 0x2d;
+					buf[len++] = space ? 0x20 : 0x0a;
+				}
 				continue;
 			}
 			if (c === 0x0a && space) {
 				// Chinese/Japanese wrap without a separator; everything else gets a space.
-				const prev = s.codePointAt(s.length - 1) ?? 0;
-				const next = this.codes[i + 1] ?? 0;
-				if (!(CJK.test(String.fromCodePoint(prev)) && CJK.test(String.fromCodePoint(next)))) s += " ";
+				const prev = len > 0 ? buf[len - 1]! : 0;
+				const next = codes[i + 1] ?? 0;
+				if (!(prev >= 0x2e00 && next >= 0x2e00 && CJK.test(String.fromCharCode(prev)) && CJK.test(String.fromCodePoint(next)))) {
+					if (len >= cap) grow(len + 1);
+					buf[len++] = 0x20;
+				}
 				continue;
 			}
-			s += String.fromCodePoint(c || 0x20);
+			const cp = c || 0x20;
+			if (cp <= 0xffff) {
+				if (len >= cap) grow(len + 1);
+				buf[len++] = cp;
+			} else {
+				if (len + 2 > cap) grow(len + 2);
+				const v = cp - 0x10000;
+				buf[len++] = 0xd800 | (v >> 10);
+				buf[len++] = 0xdc00 | (v & 0x3ff);
+			}
 		}
-		return s;
+		return decodeUnits(buf, len);
 	}
 
 	/** All page text (as `text()`), plus the char index of each UTF-16 unit. */
 	textWithMap(): { text: string; chars: Int32Array } {
-		let s = "";
-		const chars: number[] = [];
-		for (let i = 0; i < this.codes.length; i++) {
-			const c = this.codes[i]!;
-			if (c === 0x0d || c === 0x02) continue;
-			const ch = String.fromCodePoint(c || 0x20);
-			s += ch;
-			for (let k = 0; k < ch.length; k++) chars.push(i);
+		const codes = this.codes;
+		const n = codes.length;
+		if (n === 0) return { text: "", chars: new Int32Array(0) };
+		let buf: Uint16Array;
+		let cap: number;
+		if (n <= sharedTextBuf.length) {
+			buf = sharedTextBuf;
+			cap = sharedTextBuf.length;
+		} else if (n <= MAX_SHARED_TEXT) {
+			let next = sharedTextBuf.length;
+			while (next < n) next *= 2;
+			sharedTextBuf = new Uint16Array(Math.min(MAX_SHARED_TEXT, next));
+			buf = sharedTextBuf;
+			cap = buf.length;
+		} else {
+			buf = new Uint16Array(n);
+			cap = n;
 		}
-		return { text: s, chars: Int32Array.from(chars) };
+		let chars = new Int32Array(n);
+		let charsCap = n;
+		let len = 0;
+		const grow = (need: number) => {
+			if (need > cap) {
+				cap = Math.max(need, cap * 2);
+				const nextBuf = new Uint16Array(cap);
+				nextBuf.set(buf.subarray(0, len));
+				buf = nextBuf;
+				if (cap <= MAX_SHARED_TEXT) sharedTextBuf = nextBuf;
+			}
+			if (need > charsCap) {
+				charsCap = Math.max(need, charsCap * 2);
+				const nextChars = new Int32Array(charsCap);
+				nextChars.set(chars.subarray(0, len));
+				chars = nextChars;
+			}
+		};
+		for (let i = 0; i < n; i++) {
+			const c = codes[i]!;
+			if (c === 0x0d || c === 0x02) continue;
+			const cp = c || 0x20;
+			if (cp <= 0xffff) {
+				if (len >= charsCap || len >= cap) grow(len + 1);
+				buf[len] = cp;
+				chars[len] = i;
+				len++;
+			} else {
+				if (len + 2 > charsCap || len + 2 > cap) grow(len + 2);
+				const v = cp - 0x10000;
+				buf[len] = 0xd800 | (v >> 10);
+				chars[len] = i;
+				len++;
+				buf[len] = 0xdc00 | (v & 0x3ff);
+				chars[len] = i;
+				len++;
+			}
+		}
+		return { text: decodeUnits(buf, len), chars: len === chars.length ? chars : chars.slice(0, len) };
 	}
 
 	private haystacks = new Map<number, Haystack>();
+
+	/** Returns an already-built search haystack for these options without folding. */
+	peekHaystack(options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): Haystack | undefined {
+		const key = (options.matchDiacritics === false ? 1 : 0) | (options.ignoreHyphenation ? 2 : 0);
+		return this.haystacks.get(key);
+	}
+
+	/** Caches an already-built search haystack for these options (avoids re-folding matching pages). */
+	setHaystack(options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation">, haystack: Haystack) {
+		const key = (options.matchDiacritics === false ? 1 : 0) | (options.ignoreHyphenation ? 2 : 0);
+		this.haystacks.set(key, haystack);
+		derivedVersion++;
+	}
 
 	/** Folded text for search (see buildHaystack), cached per folding variant. */
 	haystack(options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): Haystack {
 		const key = (options.matchDiacritics === false ? 1 : 0) | (options.ignoreHyphenation ? 2 : 0);
 		let h = this.haystacks.get(key);
-		if (!h) this.haystacks.set(key, (h = buildHaystack(this.codes, options)));
+		if (!h) {
+			this.haystacks.set(key, (h = buildHaystack(this.codes, options)));
+			derivedVersion++;
+		}
 		return h;
 	}
 

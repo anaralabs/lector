@@ -17,8 +17,8 @@ import { uploadRank } from "./upload-rank";
 import type { DocumentInfo, EagerTileInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, SizeEntry } from "./protocol";
 import { defaultTilePoolMax, type EagerTileResult, type ImagesResult, RasterPool, type SizesResult, type TextResult, type TileResult } from "./raster-pool";
 import { TileCache } from "./tile-cache";
-import { boundedDistance, extendMatchPage, foldCodes, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
-import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints } from "./text";
+import { boundedDistance, extendMatchPage, foldCodes, foldCodesInto, type FoldScratch, foldQuery, insertRanked, matchPage, type RawMatch, type SearchOptions, splitLimit } from "./search";
+import { PageText, type Rect, type SelectionTextOptions, type TextPoint, comparePoints, textDerivedVersion } from "./text";
 
 export type Color = [number, number, number, number];
 
@@ -2430,7 +2430,7 @@ export class ViewerCore {
 			}
 			const pt = this.texts.get(p);
 			if (pt) {
-				const s = foldCodes(pt.codes, fold);
+				const s = pt.peekHaystack(fold)?.text ?? foldCodes(pt.codes, fold);
 				this.cacheSearchText(foldKey, p, s);
 				return s;
 			}
@@ -2478,6 +2478,12 @@ export class ViewerCore {
 		let lastProgress = performance.now();
 		let sentTotal = 0;
 		let slice = performance.now();
+		// Single reused scratch map for the active page so cold matching pages avoid a second full fold pass,
+		// while non-matching pages incur zero persistent Int32Array allocation.
+		const foldScratch: FoldScratch = { map: new Int32Array(4096), len: 0 };
+		let scratchPage = -1;
+		let scratchModel: PageText | null = null;
+		let scratchStr = "";
 		for (let i = 0; i < pages.length; i++) {
 			if (this.cancelled.has(id)) throw new Error("cancelled");
 			const page = pages[i]!;
@@ -2493,24 +2499,41 @@ export class ViewerCore {
 				if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i);
 				pageModel = await this.loadText(page);
 				if (this.cancelled.has(id)) throw new Error("cancelled");
-				pageStr = foldCodes(pageModel.codes, fold);
+				const existing = pageModel.peekHaystack(fold);
+				if (existing) {
+					pageStr = existing.text;
+				} else {
+					pageStr = foldCodesInto(pageModel.codes, fold, foldScratch);
+					scratchPage = page;
+					scratchModel = pageModel;
+					scratchStr = pageStr;
+				}
 				this.cacheSearchText(foldKey, page, pageStr);
 			}
 			const pageLen = pageStr.length;
 			// The next page's head, so a match can run across the page break.
 			const nextPage = pages[i + 1] === page + 1 ? page + 1 : -1;
-			let combined = pageStr;
 			let sep = 0;
+			let nextHead = "";
 			let nextModel: PageText | null = nextPage >= 0 ? (this.texts.get(nextPage) ?? null) : null;
-			let pageHay: { text: string; map: Int32Array } | null = null;
-			let nextHay: { text: string; map: Int32Array } | null = null;
+			let pageHay: { text: string; map: Int32Array } | null = pageModel?.peekHaystack(fold) ?? null;
+			let nextHay: { text: string; map: Int32Array } | null = nextModel?.peekHaystack(fold) ?? null;
 			const ensurePage = async () => {
 				if (!pageModel) {
 					if (distance || exactCount < limit) prefetchWarmMatches(i + 1);
 					pageModel = await this.loadText(page);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
 				}
-				if (!pageHay) pageHay = pageModel.haystack(fold);
+				if (!pageHay) {
+					if (scratchPage === page && scratchModel === pageModel) {
+						pageHay = { text: scratchStr, map: foldScratch.map.slice(0, foldScratch.len) };
+						pageModel.setHaystack(fold, pageHay);
+						scratchPage = -1;
+						scratchModel = null;
+					} else {
+						pageHay = pageModel.haystack(fold);
+					}
+				}
 				return { text: pageModel, map: pageHay.map };
 			};
 			const ensureNext = async () => {
@@ -2518,7 +2541,16 @@ export class ViewerCore {
 					nextModel = await this.loadText(nextPage);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
 				}
-				if (!nextHay) nextHay = nextModel.haystack(fold);
+				if (!nextHay) {
+					if (scratchPage === nextPage && scratchModel === nextModel) {
+						nextHay = { text: scratchStr, map: foldScratch.map.slice(0, foldScratch.len) };
+						nextModel.setHaystack(fold, nextHay);
+						scratchPage = -1;
+						scratchModel = null;
+					} else {
+						nextHay = nextModel.haystack(fold);
+					}
+				}
 				return { text: nextModel, map: nextHay.map };
 			};
 			const toHit = async (m: RawMatch, allowNext: boolean): Promise<SearchHit | null> => {
@@ -2531,9 +2563,9 @@ export class ViewerCore {
 				const parts: SearchHit["parts"] = [{ page, index: from, length: to - from, rects: text.rects(from, to) }];
 				const s0 = Math.max(0, from - 40);
 				const before = text.text(s0, from);
-				let snippet = before + text.text(from, Math.min(text.length, to + 40));
-				let matchEnd = before.length + text.text(from, to).length;
 				const tail = m.end - pageLen - sep;
+				let snippet: string;
+				let matchEnd: number;
 				if (allowNext && nextPage >= 0 && tail > 0) {
 					const next = await ensureNext();
 					if (tail > next.map.length) return null;
@@ -2541,8 +2573,15 @@ export class ViewerCore {
 					const nTo = next.map[tail - 1]! + 1;
 					parts.push({ page: nextPage, index: nFrom, length: nTo - nFrom, rects: next.text.rects(nFrom, nTo) });
 					const head = `${before}${text.text(from, text.length)}`.trimEnd();
-					snippet = `${head} ${next.text.text(nFrom, Math.min(next.text.length, nTo + 40))}`;
-					matchEnd = head.length + 1 + next.text.text(nFrom, nTo).length;
+					const nextMatch = next.text.text(nFrom, nTo);
+					const nextAfter = next.text.text(nTo, Math.min(next.text.length, nTo + 40));
+					snippet = `${head} ${nextMatch}${nextAfter}`;
+					matchEnd = head.length + 1 + nextMatch.length;
+				} else {
+					const matchStr = text.text(from, to);
+					const after = text.text(to, Math.min(text.length, to + 40));
+					snippet = before + matchStr + after;
+					matchEnd = before.length + matchStr.length;
 				}
 				const first = parts[0]!;
 				return {
@@ -2657,15 +2696,41 @@ export class ViewerCore {
 					if (!(this.pool.affinity && this.fetchingWhole)) prefetchAhead(i + 1);
 					nextModel = await this.loadText(nextPage);
 					if (this.cancelled.has(id)) throw new Error("cancelled");
-					nextStr = foldCodes(nextModel.codes, fold);
+					const existingNext = nextModel.peekHaystack(fold);
+					if (existingNext) {
+						nextStr = existingNext.text;
+					} else {
+						// Preserve active page's scratch map if local matches need it before folding nextPage into scratch.
+						if (pageModel && scratchPage === page && scratchModel === pageModel && !pageHay && pageLen > 0) {
+							local ??= matchPage(pageStr, pageLen, q, maxDistance, distance);
+							if (local.exact.length > 0 || local.fuzzy.length > 0) {
+								pageHay = { text: scratchStr, map: foldScratch.map.slice(0, foldScratch.len) };
+								pageModel.setHaystack(fold, pageHay);
+							}
+						}
+						nextStr = foldCodesInto(nextModel.codes, fold, foldScratch);
+						scratchPage = nextPage;
+						scratchModel = nextModel;
+						scratchStr = nextStr;
+					}
 					this.cacheSearchText(foldKey, nextPage, nextStr);
 				}
 				sep = pageStr.endsWith(" ") || !pageStr ? 0 : 1;
-				combined = pageStr + (sep ? " " : "") + nextStr.slice(0, q.length * 2);
+				nextHead = nextStr.slice(0, q.length * 2);
 			}
-			const found = local
-				? extendMatchPage(local, combined, pageLen, q, maxDistance, distance)
-				: matchPage(combined, pageLen, q, maxDistance, distance);
+			let found: { exact: RawMatch[]; fuzzy: RawMatch[] };
+			if (!nextHead && !sep) {
+				found = local ?? matchPage(pageStr, pageLen, q, maxDistance, distance);
+			} else {
+				const base = local ?? matchPage(pageStr, pageLen, q, maxDistance, distance);
+				if (pageLen === 0) {
+					found = base;
+				} else {
+					const tailStart = Math.max(0, pageLen - q.length + 1);
+					const boundary = pageStr.slice(tailStart) + (sep ? " " : "") + nextHead;
+					found = extendMatchPage(base, boundary, pageLen, q, maxDistance, distance, tailStart);
+				}
+			}
 			let lastSpan = "";
 			for (const m of found.exact) {
 				if (exactCount > limit) {
@@ -3076,20 +3141,37 @@ export class ViewerCore {
 		this.emit({ type: "cursor", cursor: c });
 	}
 
+	private textTotalBytes = 0;
+	private textTrackedSize = 0;
+	private textTrackedDerivedVersion = -1;
+
 	private textBudgetBytes() {
 		return (this.opts.textureBudgetMB <= 128 ? 12 : 24) * 1024 * 1024;
 	}
 
 	private storeText(page: number, text: PageText) {
-		this.texts.delete(page);
+		const prev = this.texts.get(page);
+		if (prev) {
+			this.textTotalBytes -= prev.byteSize();
+			this.texts.delete(page);
+		}
 		this.texts.set(page, text);
+		this.textTotalBytes += text.byteSize();
+		this.textTrackedSize = this.texts.size;
 		this.trimTexts(page);
 	}
 
 	private trimTexts(keepPage: number) {
 		const budget = this.textBudgetBytes();
+		const dv = textDerivedVersion();
+		// Fast path: when no PageText derived cache (lines/layout/haystacks) has changed and no external
+		// mutation changed `this.texts.size`, the incremental `textTotalBytes` is exact (O(1) instead of O(P)).
+		if (this.texts.size === this.textTrackedSize && dv === this.textTrackedDerivedVersion && this.textTotalBytes <= budget) return;
 		let total = 0;
 		for (const t of this.texts.values()) total += t.byteSize();
+		this.textTotalBytes = total;
+		this.textTrackedSize = this.texts.size;
+		this.textTrackedDerivedVersion = dv;
 		if (total <= budget) return;
 		const canAim = this.canAim();
 		const cur = canAim ? this.currentPage() : keepPage;
@@ -3102,15 +3184,20 @@ export class ViewerCore {
 		};
 		// Pass 1: drop derived search haystacks and layout caches on offscreen pages.
 		for (const [p, t] of this.texts) {
-			if (total <= budget) return;
+			if (total <= budget) break;
 			if (pinned(p)) continue;
 			const before = t.byteSize();
 			t.trimDerived();
 			total -= before - t.byteSize();
 		}
+		if (total <= budget) {
+			this.textTotalBytes = total;
+			this.textTrackedDerivedVersion = textDerivedVersion();
+			return;
+		}
 		// Pass 2: evict oldest offscreen PageText objects (re-extracted on demand if visited again).
 		for (const [p, t] of [...this.texts]) {
-			if (total <= budget * 0.8) return;
+			if (total <= budget * 0.8) break;
 			if (pinned(p)) continue;
 			this.texts.delete(p);
 			this.links.delete(p);
@@ -3119,6 +3206,9 @@ export class ViewerCore {
 			this.imagesLoaded.delete(p);
 			total -= t.byteSize();
 		}
+		this.textTotalBytes = total;
+		this.textTrackedSize = this.texts.size;
+		this.textTrackedDerivedVersion = textDerivedVersion();
 	}
 
 	private requestImages(page: number, priority: number) {

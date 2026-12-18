@@ -407,26 +407,84 @@ export function selectToneMappedImages(
 		}
 		// Include abutting non-overlapping sibling strips (e.g. a 62%/38% two-strip scan)
 		// without pulling in inset photos or cropped MRC overlays that sit inside a full-page image.
-		const candidates = images
-			.map((_, i) => i)
-			.filter((i) => !bigSet.has(i) && frac(images[i]!.box) >= SCAN_TILE_MIN_FRACTION);
-		let grew = true;
-		while (grew) {
-			grew = false;
-			const curUnion: ToneCandidate["box"] = [x0, y0, x1, y1];
-			for (let idx = candidates.length - 1; idx >= 0; idx--) {
-				const i = candidates[idx]!;
+		// Track which group entries each candidate has already been checked against so each (cand, group) pair
+		// is tested at most once across the fixed-point growth (O(N * |group|) worst case, O(N) when all insets fail against bigs).
+		const candIdx: number[] = [];
+		const candArea: number[] = [];
+		for (let i = 0; i < images.length; i++) {
+			if (bigSet.has(i)) continue;
+			const b = images[i]!.box;
+			if (frac(b) >= SCAN_TILE_MIN_FRACTION) {
+				candIdx.push(i);
+				candArea.push(Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1])));
+			}
+		}
+		if (candIdx.length > 0) {
+			const checkedUpTo = new Int32Array(candIdx.length);
+			// Pre-prune candidates that already overlap an initial big image by > 15% (they can never join `group` since `group` only grows).
+			let activeLen = 0;
+			for (let k = 0; k < candIdx.length; k++) {
+				const i = candIdx[k]!;
 				const b = images[i]!.box;
-				if (!boxesAbutOrTouch(b, curUnion)) continue;
-				const bArea = Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
-				if (group.some((g) => overlapArea(b, images[g]!.box) / bArea > 0.15)) continue;
-				group.push(i);
-				candidates.splice(idx, 1);
-				x0 = Math.min(x0, b[0]);
-				y0 = Math.min(y0, b[1]);
-				x1 = Math.max(x1, b[2]);
-				y1 = Math.max(y1, b[3]);
-				grew = true;
+				const bArea = candArea[k]!;
+				let blocked = false;
+				for (let g = 0; g < group.length; g++) {
+					if (overlapArea(b, images[group[g]!]!.box) / bArea > 0.15) {
+						blocked = true;
+						break;
+					}
+				}
+				if (!blocked) {
+					candIdx[activeLen] = i;
+					candArea[activeLen] = bArea;
+					checkedUpTo[activeLen] = group.length;
+					activeLen++;
+				}
+			}
+			let grew = activeLen > 0;
+			while (grew) {
+				grew = false;
+				const curUnion: ToneCandidate["box"] = [x0, y0, x1, y1];
+				for (let idx = activeLen - 1; idx >= 0; idx--) {
+					const i = candIdx[idx]!;
+					const b = images[i]!.box;
+					if (!boxesAbutOrTouch(b, curUnion)) continue;
+					const bArea = candArea[idx]!;
+					let blocked = false;
+					const fromG = checkedUpTo[idx]!;
+					for (let g = fromG; g < group.length; g++) {
+						if (overlapArea(b, images[group[g]!]!.box) / bArea > 0.15) {
+							blocked = true;
+							break;
+						}
+					}
+					if (blocked) {
+						// Mark dead in place rather than swapping so remaining candidates keep exact reverse index order.
+						candIdx[idx] = -1;
+						continue;
+					}
+					checkedUpTo[idx] = group.length;
+					group.push(i);
+					candIdx[idx] = -1;
+					if (b[0] < x0) x0 = b[0];
+					if (b[1] < y0) y0 = b[1];
+					if (b[2] > x1) x1 = b[2];
+					if (b[3] > y1) y1 = b[3];
+					grew = true;
+				}
+				// Compact removed candidates in order.
+				if (grew) {
+					let w = 0;
+					for (let k = 0; k < activeLen; k++) {
+						if (candIdx[k]! >= 0) {
+							candIdx[w] = candIdx[k]!;
+							candArea[w] = candArea[k]!;
+							checkedUpTo[w] = checkedUpTo[k]!;
+							w++;
+						}
+					}
+					activeLen = w;
+				}
 			}
 		}
 		groupUnion = [x0, y0, x1, y1];
@@ -520,18 +578,96 @@ export function selectToneMappedImages(
 			const rb = find(b);
 			if (ra !== rb) parent[rb] = ra;
 		};
-		// Sweep vertically-sorted and horizontally-sorted orders in O(N log N) to link abutting same-span strips.
+		// Sweep sorted strips by `axis`, bucketed by 2pt-quantized perpendicular span for larger pages
+		// (O(N log N) even when hundreds/thousands of strips share the same Y band at distinct X positions).
 		const linkAxis = (axis: 0 | 1) => {
-			const order = rest.map((_, idx) => idx).sort((a, b) => images[rest[a]!]!.box[axis] - images[rest[b]!]!.box[axis]);
-			for (let i = 0; i < order.length; i++) {
-				const ai = order[i]!;
-				const ab = images[rest[ai]!]!.box;
-				const limit = ab[axis + 2] + 2;
-				for (let j = i + 1; j < order.length; j++) {
-					const bi = order[j]!;
-					const bb = images[rest[bi]!]!.box;
-					if (bb[axis] > limit) break;
-					if (sameSpanAbuttingStrips(ab, bb)) unite(ai, bi);
+			if (rest.length <= 256) {
+				const order: number[] = new Array(rest.length);
+				for (let i = 0; i < rest.length; i++) order[i] = i;
+				order.sort((a, b) => images[rest[a]!]!.box[axis] - images[rest[b]!]!.box[axis]);
+				const axisEnd = (axis + 2) as 2 | 3;
+				const perp = (1 - axis) as 0 | 1;
+				const perpEnd = (perp + 2) as 2 | 3;
+				for (let i = 0; i < order.length; i++) {
+					const ai = order[i]!;
+					const ab = images[rest[ai]!]!.box;
+					const limit = ab[axisEnd] + 2;
+					for (let j = i + 1; j < order.length; j++) {
+						const bi = order[j]!;
+						const bb = images[rest[bi]!]!.box;
+						if (bb[axis] > limit) break;
+						if (Math.abs(ab[perp] - bb[perp]) <= 2 && Math.abs(ab[perpEnd] - bb[perpEnd]) <= 2) unite(ai, bi);
+					}
+				}
+				return;
+			}
+			const perp = (1 - axis) as 0 | 1;
+			const perpEnd = (perp + 2) as 2 | 3;
+			const axisEnd = (axis + 2) as 2 | 3;
+			const buckets = new Map<number, number[]>();
+			for (let idx = 0; idx < rest.length; idx++) {
+				const b = images[rest[idx]!]!.box;
+				const k0 = Math.floor(b[perp] * 0.5);
+				const k1 = Math.floor(b[perpEnd] * 0.5);
+				// Pack (k0, k1) into a single exact 53-bit integer key (26 bits each with bias) to avoid nested Maps.
+				const key = (k0 + 0x2000000) * 0x4000000 + (k1 + 0x2000000);
+				let list = buckets.get(key);
+				if (!list) {
+					list = [];
+					buckets.set(key, list);
+				}
+				list.push(idx);
+			}
+			const sweepLists = (aList: number[], bList: number[] | null) => {
+				if (bList === null) {
+					if (aList.length <= 1) return;
+					for (let i = 0; i < aList.length; i++) {
+						const ai = aList[i]!;
+						const ab = images[rest[ai]!]!.box;
+						const limit = ab[axisEnd] + 2;
+						for (let j = i + 1; j < aList.length; j++) {
+							const bi = aList[j]!;
+							const bb = images[rest[bi]!]!.box;
+							if (bb[axis] > limit) break;
+							if (Math.abs(ab[perp] - bb[perp]) <= 2 && Math.abs(ab[perpEnd] - bb[perpEnd]) <= 2) unite(ai, bi);
+						}
+					}
+					return;
+				}
+				const bMaxEnd = new Float64Array(bList.length);
+				let mx = -Infinity;
+				for (let j = 0; j < bList.length; j++) {
+					const e = images[rest[bList[j]!]!]!.box[axisEnd];
+					if (e > mx) mx = e;
+					bMaxEnd[j] = mx;
+				}
+				let jStart = 0;
+				for (let i = 0; i < aList.length; i++) {
+					const ai = aList[i]!;
+					const ab = images[rest[ai]!]!.box;
+					const lo = ab[axis] - 2;
+					const hi = ab[axisEnd] + 2;
+					while (jStart < bList.length && bMaxEnd[jStart]! < lo) jStart++;
+					for (let j = jStart; j < bList.length; j++) {
+						const bi = bList[j]!;
+						const bb = images[rest[bi]!]!.box;
+						if (bb[axis] > hi) break;
+						if (bb[axisEnd] + 2 >= ab[axis] && Math.abs(ab[perp] - bb[perp]) <= 2 && Math.abs(ab[perpEnd] - bb[perpEnd]) <= 2) {
+							unite(ai, bi);
+						}
+					}
+				}
+			};
+			for (const list of buckets.values()) {
+				if (list.length > 1) list.sort((a, b) => images[rest[a]!]!.box[axis] - images[rest[b]!]!.box[axis]);
+			}
+			// Sweep within each bucket and with its 4 forward-neighboring quantized (k0, k1) buckets (covers |Δ| <= 2).
+			const neighborDeltas = [1, 0x4000000 - 1, 0x4000000, 0x4000000 + 1];
+			for (const [key, list] of buckets) {
+				sweepLists(list, null);
+				for (let o = 0; o < neighborDeltas.length; o++) {
+					const nb = buckets.get(key + neighborDeltas[o]!);
+					if (nb) sweepLists(list, nb);
 				}
 			}
 		};
