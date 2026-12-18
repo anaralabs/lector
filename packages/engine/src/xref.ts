@@ -5,7 +5,8 @@
 // (including FlateDecode + PNG predictors, /Prev chains, and /ObjStm containers).
 // No runtime imports: tests load this file in Node.
 
-const latin1 = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes);
+const latin1Decoder = new TextDecoder("latin1");
+const latin1 = (bytes: Uint8Array) => latin1Decoder.decode(bytes);
 
 /** `startxref` offset from the file's last bytes. */
 export function findStartxref(tail: Uint8Array): number | null {
@@ -50,6 +51,22 @@ export type ParseXrefResult =
 	| { status: "truncated" }
 	| { status: "invalid" };
 
+/** Skips PDF whitespace and `%...` line comments in raw bytes starting at `pos`. */
+function skipByteWsAndComments(bytes: Uint8Array, pos: number): number {
+	const len = bytes.length;
+	while (pos < len) {
+		const ch = bytes[pos]!;
+		if (ch <= 0x20) {
+			pos++;
+		} else if (ch === 0x25) {
+			while (pos < len && bytes[pos]! !== 0x0a && bytes[pos]! !== 0x0d) pos++;
+		} else {
+			break;
+		}
+	}
+	return pos;
+}
+
 /**
  * Detailed classic xref parser distinguishing `truncated` (ran off the end of
  * `bytes` mid-table/trailer, so a larger Range window can complete it) from
@@ -58,54 +75,109 @@ export type ParseXrefResult =
 export function parseXrefDetailed(bytes: Uint8Array, base: number, at: number, offsetShift = 0): ParseXrefResult {
 	if (at < base || at >= base + bytes.length) return { status: "invalid" };
 	const shift = offsetShift > 0 && Number.isSafeInteger(offsetShift) ? offsetShift : 0;
-	const text = latin1(bytes.subarray(at - base));
-	let pos = skipWsAndComments(text, 0);
-	if (pos >= text.length) return { status: "truncated" };
-	if (!text.startsWith("xref", pos)) {
-		return "xref".startsWith(text.slice(pos)) ? { status: "truncated" } : { status: "invalid" };
+	const len = bytes.length;
+	let pos = skipByteWsAndComments(bytes, at - base);
+	if (pos >= len) return { status: "truncated" };
+	// Verify "xref" directly on raw bytes before decoding any JS string (avoids decoding 4 MiB on /Type /XRef streams).
+	if (pos + 4 > len) {
+		for (let i = 0; pos + i < len; i++) {
+			if (bytes[pos + i] !== (i === 0 ? 0x78 : i === 1 ? 0x72 : i === 2 ? 0x65 : 0x66)) return { status: "invalid" };
+		}
+		return { status: "truncated" };
 	}
-	if (pos + 4 < text.length && !isPdfDelim(text.charCodeAt(pos + 4))) return { status: "invalid" };
+	if (bytes[pos] !== 0x78 || bytes[pos + 1] !== 0x72 || bytes[pos + 2] !== 0x65 || bytes[pos + 3] !== 0x66) {
+		return { status: "invalid" };
+	}
+	if (pos + 4 < len && !isPdfDelim(bytes[pos + 4]!)) return { status: "invalid" };
 	const offsets = new Map<number, number>();
 	const free = new Set<number>();
 	pos += 4;
-	const section = /(\d+)\s+(\d+)\s*/y;
-	const entry = /(\d{10}) (\d{5}) ([nf])\s{0,2}/y;
 	for (;;) {
-		pos = skipWsAndComments(text, pos);
-		if (pos >= text.length) return { status: "truncated" };
-		section.lastIndex = pos;
-		const s = section.exec(text);
-		if (!s) {
-			if (/^\d+\s*$/.test(text.slice(pos))) return { status: "truncated" };
-			break;
+		pos = skipByteWsAndComments(bytes, pos);
+		if (pos >= len) return { status: "truncated" };
+		const b0 = bytes[pos]!;
+		if (b0 < 0x30 || b0 > 0x39) break;
+		let p = pos;
+		let first = 0;
+		while (p < len) {
+			const c = bytes[p]!;
+			if (c < 0x30 || c > 0x39) break;
+			first = first * 10 + (c - 0x30);
+			p++;
 		}
-		pos = section.lastIndex;
-		const first = Number(s[1]);
-		const count = Number(s[2]);
+		const afterFirst = p;
+		while (p < len && bytes[p]! <= 0x20) p++;
+		if (p >= len) return { status: "truncated" };
+		if (p === afterFirst) break;
+		const c2 = bytes[p]!;
+		if (c2 < 0x30 || c2 > 0x39) break;
+		let count = 0;
+		while (p < len) {
+			const c = bytes[p]!;
+			if (c < 0x30 || c > 0x39) break;
+			count = count * 10 + (c - 0x30);
+			p++;
+		}
+		if (!Number.isSafeInteger(first) || !Number.isSafeInteger(count)) return { status: "invalid" };
+		while (p < len && bytes[p]! <= 0x20) p++;
+		pos = p;
 		for (let i = 0; i < count; i++) {
-			if (pos + 18 > text.length) return { status: "truncated" };
-			entry.lastIndex = pos;
-			const e = entry.exec(text);
-			if (!e) return { status: "invalid" };
-			pos = entry.lastIndex;
+			if (pos + 18 > len) return { status: "truncated" };
+			// 10-digit byte offset + ' ' + 5-digit gen + ' ' + ('n' | 'f') + up to 2 whitespace bytes.
+			let offVal = 0;
+			for (let d = 0; d < 10; d++) {
+				const ch = bytes[pos + d]!;
+				if (ch < 0x30 || ch > 0x39) return { status: "invalid" };
+				offVal = offVal * 10 + (ch - 0x30);
+			}
+			if (bytes[pos + 10] !== 0x20) return { status: "invalid" };
+			for (let d = 11; d < 16; d++) {
+				const ch = bytes[pos + d]!;
+				if (ch < 0x30 || ch > 0x39) return { status: "invalid" };
+			}
+			if (bytes[pos + 16] !== 0x20) return { status: "invalid" };
+			const flag = bytes[pos + 17]!;
+			if (flag !== 0x6e && flag !== 0x66) return { status: "invalid" };
+			pos += 18;
+			if (pos < len && bytes[pos]! <= 0x20) {
+				pos++;
+				if (pos < len && bytes[pos]! <= 0x20) pos++;
+			}
 			const num = first + i;
 			if (offsets.has(num) || free.has(num)) continue;
-			if (e[3] === "n") offsets.set(num, Number(e[1]) + shift);
+			if (flag === 0x6e) offsets.set(num, offVal + shift);
 			else free.add(num);
 		}
 	}
-	pos = skipWsAndComments(text, pos);
-	if (pos >= text.length) return { status: "truncated" };
-	if (!text.startsWith("trailer", pos)) {
-		return "trailer".startsWith(text.slice(pos)) ? { status: "truncated" } : { status: "invalid" };
+	pos = skipByteWsAndComments(bytes, pos);
+	if (pos >= len) return { status: "truncated" };
+	// Only decode the trailer tail after the entries table (cap to 16 KiB unless trailer exceeds it,
+	// avoiding multi-MB decode when a linearized head classic xref sits at the start of a large buffer).
+	const trailerLimit = Math.min(len, pos + 16384);
+	let text = latin1(bytes.subarray(pos, trailerLimit));
+	let tpos = 0;
+	if (!text.startsWith("trailer", tpos)) {
+		return trailerLimit === len && "trailer".startsWith(text.slice(tpos)) ? { status: "truncated" } : { status: "invalid" };
 	}
-	if (pos + 7 < text.length && !isPdfDelim(text.charCodeAt(pos + 7))) return { status: "invalid" };
-	pos = skipWsAndComments(text, pos + 7);
-	if (pos + 2 > text.length) return { status: "truncated" };
-	if (text.charCodeAt(pos) !== 0x3c || text.charCodeAt(pos + 1) !== 0x3c) return { status: "invalid" };
-	const dictRes = extractDict(text, pos);
+	if (tpos + 7 < text.length && !isPdfDelim(text.charCodeAt(tpos + 7))) return { status: "invalid" };
+	tpos = skipWsAndComments(text, tpos + 7);
+	if (tpos + 2 > text.length && trailerLimit < len) {
+		text = latin1(bytes.subarray(pos));
+		tpos = skipWsAndComments(text, 7);
+	}
+	if (tpos + 2 > text.length) return { status: "truncated" };
+	if (text.charCodeAt(tpos) !== 0x3c || text.charCodeAt(tpos + 1) !== 0x3c) return { status: "invalid" };
+	let dictRes = extractDict(text, tpos);
+	if (!dictRes && trailerLimit < len) {
+		text = latin1(bytes.subarray(pos));
+		dictRes = extractDict(text, tpos);
+	}
 	if (!dictRes) return { status: "truncated" };
-	const afterTrailer = skipWsAndComments(text, dictRes.end);
+	let afterTrailer = skipWsAndComments(text, dictRes.end);
+	if (afterTrailer + 10 >= text.length && pos + text.length < len) {
+		text = latin1(bytes.subarray(pos));
+		afterTrailer = skipWsAndComments(text, dictRes.end);
+	}
 	if (afterTrailer >= text.length) return { status: "truncated" };
 	if (!text.startsWith("startxref", afterTrailer)) {
 		return "startxref".startsWith(text.slice(afterTrailer)) ? { status: "truncated" } : { status: "invalid" };
@@ -582,6 +654,8 @@ export interface PageResourceOptions {
 	xrefOffset?: number;
 	/** additional byte boundaries (e.g. raw superseded/freed offsets and /Prev xref offsets across incremental saves) */
 	boundaryOffsets?: Iterable<number>;
+	/** precomputed deduplicated sorted bounds from `buildSortedBounds` to avoid O(N log N) re-sorting per jump */
+	sortedBounds?: number[];
 	/** maximum total coalesced resource bytes to prefetch (default 12 MiB) */
 	maxBytes?: number;
 	/** maximum inferred byte span for a single resource object (default 8 MiB) */
@@ -611,6 +685,9 @@ const MAX_CONTENT_REFS = 32;
 const MAX_FORM_PROBES_TOP = 16;
 const MAX_FORM_PROBES_NESTED = 8;
 const MAX_AUX_REFS = 32;
+const MAX_AUX_INSPECT_REFS = 8;
+const MAX_AUX_INSPECT_BYTES = 4096;
+const MAX_ANNOT_REFS = 128;
 const MAX_AUX_SINGLE_BYTES = 512 * 1024;
 const MAX_META_SINGLE_BYTES = 128 * 1024;
 const MAX_ANNOT_SINGLE_BYTES = 64 * 1024;
@@ -981,7 +1058,11 @@ async function walkPagePath(xref: ParsedXref, target: number | ((pageCount: numb
 		}
 		// Fetch uncached /ObjStm containers through `reader.read` (64 KiB) rather than 4 KiB `readMany` so multi-ObjStm trees don't truncate.
 		const [directBytes, stmMaps] = await Promise.all([
-			directFetch.length ? reader.readMany(directFetch) : Promise.resolve([] as (Uint8Array | null)[]),
+			directFetch.length
+				? reader.readMany
+					? reader.readMany(directFetch)
+					: Promise.all(directFetch.map(([id, off]) => reader.read(id, off)))
+				: Promise.resolve([] as (Uint8Array | null)[]),
 			Promise.all(stmNums.map((id) => loadObjStm(id))),
 		]);
 		const directMap = new Map<number, Uint8Array | null>();
@@ -1243,7 +1324,7 @@ export async function pagePathResources(
 	const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESOURCE_BYTES;
 	const maxSingleBytes = opts.maxSingleBytes ?? DEFAULT_MAX_SINGLE_RESOURCE_BYTES;
 	const coalesceGap = opts.coalesceGap ?? DEFAULT_COALESCE_GAP;
-	const sortedOffs = buildSortedBounds(xref, opts.fileLength, opts.xrefOffset, opts.boundaryOffsets);
+	const sortedOffs = opts.sortedBounds ?? buildSortedBounds(xref, opts.fileLength, opts.xrefOffset, opts.boundaryOffsets);
 
 	const spanOf = (num: number, limit = maxSingleBytes): [number, number] | null => {
 		const off = xref.offsets.get(num);
@@ -1270,21 +1351,29 @@ export async function pagePathResources(
 	const xobjSpans: [number, number][] = [];
 	const fontSpans: [number, number][] = [];
 	const auxSpans: [number, number][] = [];
+	const annotSpans: [number, number][] = [];
 	const visitedXObj = new Set<number>();
-	const visitedFont = new Set<number>();
-	const visitedCidFont = new Set<number>();
-	const visitedDescArr = new Set<number>();
-	const visitedFontDesc = new Set<number>();
+	const probedXObj = new Set<number>();
+	const inspectedFont = new Set<number>();
+	const inspectedCidFont = new Set<number>();
+	const inspectedDescArr = new Set<number>();
+	const inspectedFontDesc = new Set<number>();
+	const inspectedAux = new Set<number>();
 	const visitedFontStream = new Set<number>();
 	const visitedAux = new Set<number>();
-	const pendingFontRefs: number[] = [];
-	const inlineFontDicts: string[] = [];
-	const headerReader = reader.readHeaders ?? reader.readMany;
+	const visitedAnnot = new Set<number>();
+	const headerReader =
+		reader.readHeaders ??
+		reader.readMany ??
+		((objs: [number, number][]) => Promise.all(objs.map(([id, off]) => reader.read(id, off))));
 
 	const FONT_KEYS = new Set(["ToUnicode", "Encoding", "CIDToGIDMap", "FontDescriptor", "DescendantFonts"]);
 	const CID_FONT_KEYS = new Set(["CIDToGIDMap", "FontDescriptor"]);
 	const DESC_KEYS = new Set(["FontFile", "FontFile2", "FontFile3"]);
-	const RES_KEYS = new Set(["XObject", "Font", "ColorSpace", "ExtGState"]);
+	const RES_KEYS = new Set(["XObject", "Font", "ColorSpace", "ExtGState", "Pattern", "Shading"]);
+	const EXT_GSTATE_KEYS = new Set(["SMask"]);
+	const SMASK_KEYS = new Set(["G"]);
+	const IMAGE_KEYS = new Set(["SMask", "Mask", "ColorSpace"]);
 
 	const spanOfObj = (num: number, limit = maxSingleBytes): [number, number] | null => {
 		const direct = spanOf(num, limit);
@@ -1300,9 +1389,16 @@ export async function pagePathResources(
 		if (sp) auxSpans.push(sp);
 	};
 
+	const addAnnotRef = (num: number) => {
+		if (visitedAnnot.has(num) || visitedAnnot.size >= MAX_ANNOT_REFS) return;
+		visitedAnnot.add(num);
+		const sp = spanOfObj(num, Math.min(maxSingleBytes, MAX_ANNOT_SINGLE_BYTES));
+		if (sp) annotSpans.push(sp);
+	};
+
 	// Piggyback small document-open metadata (/Info, /AcroForm) onto the final parallel batch
-	// (zero extra RTTs) so attemptOpen() avoids worker sync XHRs. Target-page /Annots are added
-	// after resource traversal so citation-heavy pages never starve /ColorSpace or /ExtGState slots.
+	// (zero extra RTTs) so attemptOpen() avoids worker sync XHRs. Target-page /Annots are budgeted
+	// in their own tier after /ColorSpace and /ExtGState so citation-heavy pages never starve them.
 	const infoRef = refOf(stripStrings(xref.trailer), "Info");
 	if (infoRef !== null) addAuxRef(infoRef, MAX_META_SINGLE_BYTES);
 	const acroFormRef = walked.catalogText ? refOf(stripStrings(walked.catalogText), "AcroForm") : null;
@@ -1315,14 +1411,6 @@ export async function pagePathResources(
 		if (sp) fontSpans.push(sp);
 	};
 
-	const inspectFontDescriptor = (descText: string) => {
-		const fields = scanTopLevelDict(descText, DESC_KEYS);
-		for (const key of DESC_KEYS) {
-			const ref = fields.get(key)?.ref;
-			if (ref !== undefined) addFontStream(ref);
-		}
-	};
-
 	const resolveDict = async (spec: DictKeyValue | null): Promise<string | null> => {
 		if (!spec) return null;
 		if (spec.inline) return spec.inline;
@@ -1330,193 +1418,86 @@ export async function pagePathResources(
 		return null;
 	};
 
-	interface ResourceNode {
-		fontRef?: number;
-		fontText: string | null;
-		xoRefs: number[];
-		imageMasks: number[];
-		auxRefs: number[];
-		children: ResourceNode[];
-	}
-
-	const fetchResourceTree = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null): Promise<ResourceNode | null> => {
-		if (depth > 2) return null;
-		const resSpec = extractTopLevelKey(dictText, "Resources") ?? fallbackRes;
-		const resText = await resolveDict(resSpec);
-		if (!resText) return null;
-		const resFields = scanTopLevelDict(resText, RES_KEYS);
-		const xoSpec = resFields.get("XObject") ?? null;
-		const fontSpec = resFields.get("Font") ?? null;
-		const auxRefs: number[] = [];
-		const seenAuxLocal = new Set<number>();
-		const pushAuxLocal = (id: number) => {
-			if (seenAuxLocal.has(id) || auxRefs.length >= MAX_AUX_REFS) return;
-			seenAuxLocal.add(id);
-			auxRefs.push(id);
+	// Resolve a /Font dictionary's full dependency chain (/ToUnicode, /Encoding, /CIDToGIDMap,
+	// /DescendantFonts, /FontDescriptor, /FontFile*) concurrently with Form XObject probing.
+	const resolveFontChain = async (fontText: string | null): Promise<number[]> => {
+		if (!fontText) return [];
+		const streams: number[] = [];
+		const pendingRefs: number[] = [];
+		const inlineDicts: string[] = [];
+		const fontEntries = scanTopLevelDict(fontText);
+		for (const entry of fontEntries.values()) {
+			if (pendingRefs.length + inlineDicts.length >= MAX_FONT_REFS) break;
+			if (entry.ref !== undefined) {
+				streams.push(entry.ref);
+				if (inspectedFont.has(entry.ref) || inspectedFont.size >= MAX_FONT_REFS) continue;
+				inspectedFont.add(entry.ref);
+				pendingRefs.push(entry.ref);
+			} else if (entry.inline) {
+				inlineDicts.push(entry.inline);
+			}
+		}
+		if (pendingRefs.length === 0 && inlineDicts.length === 0) return streams;
+		const inspectFontDescriptor = (descText: string) => {
+			const fields = scanTopLevelDict(descText, DESC_KEYS);
+			for (const key of DESC_KEYS) {
+				const ref = fields.get(key)?.ref;
+				if (ref !== undefined) streams.push(ref);
+			}
 		};
-		for (const auxKey of ["ColorSpace", "ExtGState"] as const) {
-			const spec = resFields.get(auxKey);
-			if (!spec) continue;
-			if (spec.ref !== undefined) pushAuxLocal(spec.ref);
-			else if (spec.inline) {
-				for (const m of stripStrings(spec.inline).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
-					pushAuxLocal(Number(m[1]));
-					if (auxRefs.length >= MAX_AUX_REFS) break;
-				}
-			}
-		}
-		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
-		const xoRefs: number[] = [];
-		const seenLocal = new Set<number>();
-		if (xoText) {
-			for (const m of stripStrings(xoText).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
-				const id = Number(m[1]);
-				if (seenLocal.has(id)) continue;
-				seenLocal.add(id);
-				xoRefs.push(id);
-				if (xoRefs.length >= MAX_XOBJECT_REFS) break;
-			}
-		}
-		const imageMasks: number[] = [];
-		let children: ResourceNode[] = [];
-		if (depth < 2 && xoRefs.length > 0 && !(depth === 1 && xoRefs.length > MAX_FORM_PROBES_NESTED)) {
-			const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
-			const toProbe: [number, number][] = [];
-			for (let i = 0; i < xoRefs.length && toProbe.length < probeLimit; i++) {
-				const id = xoRefs[i]!;
-				const off = xref.offsets.get(id);
-				if (off !== undefined) toProbe.push([id, off]);
-			}
-			if (toProbe.length > 0) {
-				const headers = await headerReader(toProbe);
-				const nestedForms: string[] = [];
-				for (let i = 0; i < toProbe.length; i++) {
-					const raw = headers[i];
-					if (!raw) continue;
-					const text = objectText(raw, toProbe[i]![0]);
-					if (!text) continue;
-					const head = extractDict(text);
-					if (!head) continue;
-					const cleanHead = stripStrings(head.dict);
-					if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
-						nestedForms.push(head.dict);
-					} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
-						const imgFields = scanTopLevelDict(head.dict, new Set(["SMask", "Mask", "ColorSpace"]));
-						const smaskRef = imgFields.get("SMask")?.ref;
-						if (smaskRef !== undefined) imageMasks.push(smaskRef);
-						const maskRef = imgFields.get("Mask")?.ref;
-						if (maskRef !== undefined) imageMasks.push(maskRef);
-						const csSpec = imgFields.get("ColorSpace");
-						if (csSpec?.ref !== undefined) pushAuxLocal(csSpec.ref);
-						else if (csSpec?.arrayRefs) for (const id of csSpec.arrayRefs) pushAuxLocal(id);
-					}
-				}
-				if (nestedForms.length > 0) {
-					const resolved = await Promise.all(nestedForms.map((dict) => fetchResourceTree(dict, depth + 1, null)));
-					children = resolved.filter((n): n is ResourceNode => n !== null);
-				}
-			}
-		}
-		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontText, xoRefs, imageMasks, auxRefs, children };
-	};
-
-	const applyResourceTree = (node: ResourceNode | null) => {
-		if (!node) return;
-		if (node.fontRef !== undefined) addFontStream(node.fontRef);
-		if (node.fontText && visitedFont.size + inlineFontDicts.length < MAX_FONT_REFS) {
-			const fontEntries = scanTopLevelDict(node.fontText);
-			for (const entry of fontEntries.values()) {
-				if (visitedFont.size + inlineFontDicts.length >= MAX_FONT_REFS) break;
-				if (entry.ref !== undefined) {
-					if (visitedFont.has(entry.ref)) continue;
-					visitedFont.add(entry.ref);
-					pendingFontRefs.push(entry.ref);
-					addFontStream(entry.ref);
-				} else if (entry.inline) {
-					inlineFontDicts.push(entry.inline);
-				}
-			}
-		}
-		for (const auxId of node.auxRefs) addAuxRef(auxId);
-		if (visitedXObj.size < MAX_XOBJECT_REFS) {
-			for (const id of node.xoRefs) {
-				if (visitedXObj.has(id)) continue;
-				visitedXObj.add(id);
-				const sp = spanOf(id);
-				if (sp) xobjSpans.push(sp);
-				if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
-			}
-			for (const maskRef of node.imageMasks) {
-				if (visitedXObj.has(maskRef) || visitedXObj.size >= MAX_XOBJECT_REFS) continue;
-				visitedXObj.add(maskRef);
-				const sp = spanOf(maskRef);
-				if (sp) xobjSpans.push(sp);
-			}
-		}
-		for (const child of node.children) applyResourceTree(child);
-	};
-
-	applyResourceTree(await fetchResourceTree(pageText, 0, walked.inheritedResources));
-	// Add target-page /Annots after /ColorSpace and /ExtGState so large annotation arrays only use remaining slots.
-	const annotsSpec = extractTopLevelKey(pageText, "Annots");
-	if (annotsSpec?.ref !== undefined) addAuxRef(annotsSpec.ref, MAX_ANNOT_SINGLE_BYTES);
-	else if (annotsSpec?.arrayRefs) {
-		for (const id of annotsSpec.arrayRefs) addAuxRef(id, MAX_ANNOT_SINGLE_BYTES);
-	}
-
-	// Resolve discovered /Font dicts in parallel batches to prefetch /ToUnicode, /Encoding,
-	// /CIDToGIDMap, and embedded /FontFile* streams before PDFium starts rendering the page.
-	if (pendingFontRefs.length > 0 || inlineFontDicts.length > 0) {
-		const fetchedFonts = pendingFontRefs.length > 0 ? await walked.readManyTexts(pendingFontRefs) : [];
-		const descRefs: number[] = [];
-		const cidRefs: number[] = [];
-		const descArrRefs: number[] = [];
 		const queueDesc = (spec: DictKeyValue | undefined, target: number[]) => {
 			if (!spec) return;
 			if (spec.inline) inspectFontDescriptor(spec.inline);
-			else if (spec.ref !== undefined && !visitedFontDesc.has(spec.ref) && visitedFontDesc.size < MAX_FONT_REFS) {
-				visitedFontDesc.add(spec.ref);
-				target.push(spec.ref);
-				addFontStream(spec.ref);
+			else if (spec.ref !== undefined) {
+				streams.push(spec.ref);
+				if (!inspectedFontDesc.has(spec.ref) && inspectedFontDesc.size < MAX_FONT_REFS) {
+					inspectedFontDesc.add(spec.ref);
+					target.push(spec.ref);
+				}
 			}
 		};
 		const inspectCidFontDict = (cidText: string, targetDesc: number[]) => {
 			const fields = scanTopLevelDict(cidText, CID_FONT_KEYS);
 			const cidMap = fields.get("CIDToGIDMap")?.ref;
-			if (cidMap !== undefined) addFontStream(cidMap);
+			if (cidMap !== undefined) streams.push(cidMap);
 			queueDesc(fields.get("FontDescriptor"), targetDesc);
 		};
 		const inspectDescendantArrayBody = (body: string, targetCid: number[], targetDesc: number[]) => {
 			const parsed = parseTopLevelArray(body);
 			for (const id of parsed.refs) {
-				if (visitedCidFont.size >= MAX_FONT_REFS) break;
-				if (!visitedCidFont.has(id)) {
-					visitedCidFont.add(id);
+				streams.push(id);
+				if (inspectedCidFont.size < MAX_FONT_REFS && !inspectedCidFont.has(id)) {
+					inspectedCidFont.add(id);
 					targetCid.push(id);
-					addFontStream(id);
 				}
 			}
 			for (const inlineCid of parsed.inlines) inspectCidFontDict(inlineCid, targetDesc);
 		};
+		const fetchedFonts = pendingRefs.length > 0 ? await walked.readManyTexts(pendingRefs) : [];
+		const descRefs: number[] = [];
+		const cidRefs: number[] = [];
+		const descArrRefs: number[] = [];
 		const inspectFontDict = (text: string) => {
 			const fields = scanTopLevelDict(text, FONT_KEYS);
 			const toUni = fields.get("ToUnicode")?.ref;
-			if (toUni !== undefined) addFontStream(toUni);
+			if (toUni !== undefined) streams.push(toUni);
 			const enc = fields.get("Encoding")?.ref;
-			if (enc !== undefined) addFontStream(enc);
+			if (enc !== undefined) streams.push(enc);
 			const cidMap = fields.get("CIDToGIDMap")?.ref;
-			if (cidMap !== undefined) addFontStream(cidMap);
+			if (cidMap !== undefined) streams.push(cidMap);
 			queueDesc(fields.get("FontDescriptor"), descRefs);
 			const descFonts = fields.get("DescendantFonts");
 			if (descFonts?.arrayRaw !== undefined) {
 				inspectDescendantArrayBody(descFonts.arrayRaw, cidRefs, descRefs);
-			} else if (descFonts?.ref !== undefined && !visitedDescArr.has(descFonts.ref) && visitedDescArr.size < MAX_FONT_REFS) {
-				visitedDescArr.add(descFonts.ref);
-				descArrRefs.push(descFonts.ref);
-				addFontStream(descFonts.ref);
+			} else if (descFonts?.ref !== undefined) {
+				streams.push(descFonts.ref);
+				if (!inspectedDescArr.has(descFonts.ref) && inspectedDescArr.size < MAX_FONT_REFS) {
+					inspectedDescArr.add(descFonts.ref);
+					descArrRefs.push(descFonts.ref);
+				}
 			}
 		};
-		for (const t of inlineFontDicts) inspectFontDict(t);
+		for (const t of inlineDicts) inspectFontDict(t);
 		for (const t of fetchedFonts) if (t) inspectFontDict(t);
 
 		// Stage 2: fetch simple /FontDescriptor, direct CIDFonts, and indirect /DescendantFonts arrays in one batch.
@@ -1559,21 +1540,218 @@ export async function pagePathResources(
 				}
 			}
 		}
+		return streams;
+	};
+
+	// Inspect small indirect /ColorSpace (e.g. [/ICCBased N 0 R], [/Indexed ...]) and /ExtGState
+	// (/SMask << /G N 0 R >>) dicts concurrently with Form/Font probes to catch their referenced streams.
+	const inspectAuxSubRefs = async (candidates: { id: number; kind: "dict" | "cs" | "gs" }[]): Promise<number[]> => {
+		const batch: { id: number; kind: "dict" | "cs" | "gs" }[] = [];
+		for (const item of candidates) {
+			if (batch.length >= MAX_AUX_INSPECT_REFS || inspectedAux.size >= MAX_AUX_INSPECT_REFS * 2) break;
+			if (inspectedAux.has(item.id)) continue;
+			const sp = spanOfObj(item.id, MAX_AUX_INSPECT_BYTES);
+			if (!sp) continue;
+			inspectedAux.add(item.id);
+			batch.push(item);
+		}
+		if (batch.length === 0) return [];
+		const texts = await walked.readManyTexts(batch.map((b) => b.id));
+		const discovered: number[] = [];
+		for (let i = 0; i < batch.length; i++) {
+			const rawText = texts[i];
+			if (!rawText) continue;
+			const streamPos = rawText.indexOf("stream");
+			const headOnly = streamPos >= 0 ? rawText.slice(0, streamPos) : rawText;
+			const kind = batch[i]!.kind;
+			if (kind === "cs" || kind === "dict") {
+				const body = kind === "cs" ? extractBracketBody(headOnly) : null;
+				if (body !== null) {
+					for (const ref of parseTopLevelArray(body).refs) discovered.push(ref);
+				} else {
+					const dictRes = extractDict(headOnly);
+					if (dictRes) {
+						for (const m of stripStrings(dictRes.dict).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+							discovered.push(Number(m[1]));
+							if (discovered.length >= MAX_AUX_REFS) break;
+						}
+					}
+				}
+			} else {
+				const fields = scanTopLevelDict(headOnly, EXT_GSTATE_KEYS);
+				const smask = fields.get("SMask");
+				if (smask?.ref !== undefined) discovered.push(smask.ref);
+				else if (smask?.inline) {
+					const gRef = scanTopLevelDict(smask.inline, SMASK_KEYS).get("G")?.ref;
+					if (gRef !== undefined) discovered.push(gRef);
+				}
+			}
+		}
+		return discovered;
+	};
+
+	interface ResourceNode {
+		fontRef?: number;
+		fontStreams: number[];
+		xoRefs: number[];
+		imageMasks: number[];
+		auxRefs: number[];
+		children: ResourceNode[];
+	}
+
+	const fetchResourceTree = async (dictText: string, depth: number, fallbackRes: DictKeyValue | null): Promise<ResourceNode | null> => {
+		if (depth > 2) return null;
+		const resSpec = extractTopLevelKey(dictText, "Resources") ?? fallbackRes;
+		const resText = await resolveDict(resSpec);
+		if (!resText) return null;
+		const resFields = scanTopLevelDict(resText, RES_KEYS);
+		const xoSpec = resFields.get("XObject") ?? null;
+		const fontSpec = resFields.get("Font") ?? null;
+		const auxRefs: number[] = [];
+		const auxInspect: { id: number; kind: "dict" | "cs" | "gs" }[] = [];
+		const seenAuxLocal = new Set<number>();
+		const pushAuxLocal = (id: number, inspectKind?: "dict" | "cs" | "gs") => {
+			if (seenAuxLocal.has(id) || auxRefs.length >= MAX_AUX_REFS) return;
+			seenAuxLocal.add(id);
+			auxRefs.push(id);
+			if (inspectKind && auxInspect.length < MAX_AUX_INSPECT_REFS) auxInspect.push({ id, kind: inspectKind });
+		};
+		for (const auxKey of ["ColorSpace", "ExtGState", "Pattern", "Shading"] as const) {
+			const spec = resFields.get(auxKey);
+			if (!spec) continue;
+			const inspectKind = auxKey === "ColorSpace" ? "cs" : auxKey === "ExtGState" ? "gs" : undefined;
+			if (spec.ref !== undefined) pushAuxLocal(spec.ref, inspectKind ? "dict" : undefined);
+			else if (spec.inline) {
+				for (const m of stripStrings(spec.inline).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+					pushAuxLocal(Number(m[1]), inspectKind);
+					if (auxRefs.length >= MAX_AUX_REFS) break;
+				}
+			}
+		}
+		const [xoText, fontText] = await Promise.all([resolveDict(xoSpec), resolveDict(fontSpec)]);
+		const xoRefs: number[] = [];
+		const seenLocal = new Set<number>();
+		if (xoText) {
+			for (const m of stripStrings(xoText).matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+				const id = Number(m[1]);
+				if (seenLocal.has(id)) continue;
+				seenLocal.add(id);
+				xoRefs.push(id);
+				if (xoRefs.length >= MAX_XOBJECT_REFS) break;
+			}
+		}
+		const imageMasks: number[] = [];
+		// Start /Font resolution and small /ColorSpace+/ExtGState sub-ref inspection CONCURRENTLY
+		// with Form XObject header probing instead of waiting for depth 0->1->2 Forms to finish first.
+		const fontWork = resolveFontChain(fontText);
+		const auxSubWork = auxInspect.length > 0 ? inspectAuxSubRefs(auxInspect) : Promise.resolve([] as number[]);
+		const xobjWork = (async (): Promise<ResourceNode[]> => {
+			if (!(depth < 2 && xoRefs.length > 0 && !(depth === 1 && xoRefs.length > MAX_FORM_PROBES_NESTED))) return [];
+			const probeLimit = depth === 0 ? MAX_FORM_PROBES_TOP : MAX_FORM_PROBES_NESTED;
+			const toProbe: [number, number][] = [];
+			for (let i = 0; i < xoRefs.length && toProbe.length < probeLimit; i++) {
+				const id = xoRefs[i]!;
+				if (probedXObj.has(id)) continue;
+				const off = xref.offsets.get(id);
+				if (off !== undefined) {
+					probedXObj.add(id);
+					toProbe.push([id, off]);
+				}
+			}
+			if (toProbe.length === 0) return [];
+			const headers = await headerReader(toProbe);
+			const nestedForms: string[] = [];
+			for (let i = 0; i < toProbe.length; i++) {
+				const raw = headers[i];
+				if (!raw) continue;
+				const text = objectText(raw, toProbe[i]![0]);
+				if (!text) continue;
+				const head = extractDict(text);
+				if (!head) continue;
+				const cleanHead = stripStrings(head.dict);
+				if (/\/Subtype\s*\/Form\b/.test(cleanHead)) {
+					nestedForms.push(head.dict);
+				} else if (/\/Subtype\s*\/Image\b/.test(cleanHead)) {
+					const imgFields = scanTopLevelDict(head.dict, IMAGE_KEYS);
+					const smaskRef = imgFields.get("SMask")?.ref;
+					if (smaskRef !== undefined) imageMasks.push(smaskRef);
+					const maskRef = imgFields.get("Mask")?.ref;
+					if (maskRef !== undefined) imageMasks.push(maskRef);
+					const csSpec = imgFields.get("ColorSpace");
+					if (csSpec?.ref !== undefined) pushAuxLocal(csSpec.ref);
+					else if (csSpec?.arrayRefs) for (const id of csSpec.arrayRefs) pushAuxLocal(id);
+				}
+			}
+			if (nestedForms.length === 0) return [];
+			const resolved = await Promise.all(nestedForms.map((dict) => fetchResourceTree(dict, depth + 1, null)));
+			return resolved.filter((n): n is ResourceNode => n !== null);
+		})();
+		const [fontStreams, auxSubRefs, children] = await Promise.all([fontWork, auxSubWork, xobjWork]);
+		for (const id of auxSubRefs) pushAuxLocal(id);
+		return { ...(fontSpec?.ref !== undefined && { fontRef: fontSpec.ref }), fontStreams, xoRefs, imageMasks, auxRefs, children };
+	};
+
+	const applyResourceTree = (node: ResourceNode | null) => {
+		if (!node) return;
+		if (node.fontRef !== undefined) addFontStream(node.fontRef);
+		for (const id of node.fontStreams) addFontStream(id);
+		for (const auxId of node.auxRefs) addAuxRef(auxId);
+		if (visitedXObj.size < MAX_XOBJECT_REFS) {
+			for (const id of node.xoRefs) {
+				if (visitedXObj.has(id)) continue;
+				visitedXObj.add(id);
+				const sp = spanOf(id);
+				if (sp) xobjSpans.push(sp);
+				if (visitedXObj.size >= MAX_XOBJECT_REFS) break;
+			}
+			for (const maskRef of node.imageMasks) {
+				if (visitedXObj.has(maskRef) || visitedXObj.size >= MAX_XOBJECT_REFS) continue;
+				visitedXObj.add(maskRef);
+				const sp = spanOf(maskRef);
+				if (sp) xobjSpans.push(sp);
+			}
+		}
+		for (const child of node.children) applyResourceTree(child);
+	};
+
+	const annotsSpec = extractTopLevelKey(pageText, "Annots");
+	const indirectAnnotsWork =
+		annotsSpec?.ref !== undefined && spanOfObj(annotsSpec.ref, Math.min(maxSingleBytes, MAX_ANNOT_SINGLE_BYTES))
+			? walked.readObjText(annotsSpec.ref)
+			: Promise.resolve(null);
+	const [resourceTree, indirectAnnotsText] = await Promise.all([
+		fetchResourceTree(pageText, 0, walked.inheritedResources),
+		indirectAnnotsWork,
+	]);
+	applyResourceTree(resourceTree);
+	if (annotsSpec?.ref !== undefined) {
+		addAnnotRef(annotsSpec.ref);
+		if (indirectAnnotsText) {
+			const body = extractBracketBody(indirectAnnotsText);
+			if (body !== null) {
+				for (const id of parseTopLevelArray(body).refs) addAnnotRef(id);
+			}
+		}
+	} else if (annotsSpec?.arrayRefs) {
+		for (const id of annotsSpec.arrayRefs) addAnnotRef(id);
 	}
 
 	// Reserve budget for page /Contents first, then /Font streams, then aux resources (/ColorSpace,
-	// /ExtGState, /Annots, /Info, /AcroForm), then /XObjects so heavy figures never crowd out drawing commands.
+	// /ExtGState, /Pattern, /Shading, /Info, /AcroForm), then /Annots, then /XObjects so heavy
+	// figures and large annotation lists never crowd out drawing commands or color/graphics state.
 	const keptContents = coalesceSpans(contentSpans, coalesceGap, maxBytes);
 	const contentBudget = keptContents.reduce((sum, [s, e]) => sum + (e - s), 0);
 	const keptFonts = coalesceSpans(fontSpans, coalesceGap, Math.max(0, maxBytes - contentBudget));
 	const fontBudget = keptFonts.reduce((sum, [s, e]) => sum + (e - s), 0);
 	const keptAux = coalesceSpans(auxSpans, coalesceGap, Math.max(0, maxBytes - contentBudget - fontBudget));
 	const auxBudget = keptAux.reduce((sum, [s, e]) => sum + (e - s), 0);
-	const remainingBudget = Math.max(0, maxBytes - contentBudget - fontBudget - auxBudget);
+	const keptAnnots = coalesceSpans(annotSpans, coalesceGap, Math.max(0, maxBytes - contentBudget - fontBudget - auxBudget));
+	const annotBudget = keptAnnots.reduce((sum, [s, e]) => sum + (e - s), 0);
+	const remainingBudget = Math.max(0, maxBytes - contentBudget - fontBudget - auxBudget - annotBudget);
 	const keptXObjs = coalesceSpans(xobjSpans, coalesceGap, remainingBudget);
 	// Merge overlaps unconditionally (total is already <= maxBytes) and only bridge gaps that fit remaining headroom,
 	// so already-reserved /Contents and /Font spans can never be dropped.
-	const combined = [...keptContents, ...keptFonts, ...keptAux, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const combined = [...keptContents, ...keptFonts, ...keptAux, ...keptAnnots, ...keptXObjs].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 	const merged: [number, number][] = [];
 	for (const [s, e] of combined) {
 		const last = merged[merged.length - 1];

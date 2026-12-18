@@ -305,10 +305,13 @@ test("openUrl prefetches coalesced Page-1 Form XObject figure spans and cancels 
 			const imgEnd = offsets.get(115)! + imgPayload.length;
 			const coveringReqs = rangeRequests.filter(([s, e]) => s <= imgStart && e >= imgEnd);
 			assert.equal(coveringReqs.length, 1, `expected 1 coalesced range request for all 16 images, got ${JSON.stringify(rangeRequests)}`);
-			// Verify the image bytes are actually seeded in opened.seeds!
-			const seedSet = new Set(opened.seeds.map(([s]) => s));
-			assert.ok(seedSet.has(Math.floor(imgStart / 16384) * 16384), "first image granule seeded");
-			assert.ok(seedSet.has(Math.floor(imgEnd / 16384) * 16384), "last image granule seeded");
+			// Verify the image bytes are actually seeded in opened.seeds (coalesced into contiguous runs)!
+			const hasGranule = (off: number) => {
+				const g = Math.floor(off / 16384) * 16384;
+				return opened.seeds.some(([s, b]) => s <= g && s + b.length >= g + 16384);
+			};
+			assert.ok(hasGranule(imgStart), "first image granule seeded");
+			assert.ok(hasGranule(imgEnd), "last image granule seeded");
 		},
 	);
 });
@@ -430,8 +433,8 @@ test("openUrl lets fast whole-file FileStream win without duplicate figure range
 			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
 			const opened = await openUrl("https://example.test/drop.pdf", true, true, 0, new AbortController().signal, net);
 			assert.ok("seeds" in opened, "recovered via range reads after whole stream dropped");
-			const seedSet = new Set(opened.seeds.map(([s]) => s));
-			assert.ok(seedSet.has(Math.floor((offsets.get(5)! + 7_000_000) / 16384) * 16384), "image bytes fetched via range fallback");
+			const g = Math.floor((offsets.get(5)! + 7_000_000) / 16384) * 16384;
+			assert.ok(opened.seeds.some(([s, b]) => s <= g && s + b.length >= g + 16384), "image bytes fetched via range fallback");
 		},
 	);
 });

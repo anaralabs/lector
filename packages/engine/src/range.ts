@@ -1,6 +1,6 @@
 // Decisions for HTTP range loading, kept free of I/O so tests run them in Node.
 
-import type { ErrorCode } from "./protocol";
+import type { ErrorCode, SizeHint } from "./protocol";
 
 /** Total length from `Content-Range: bytes 0-1023/12345` (null when absent, unexposed by CORS, or `*`). */
 export function totalFromContentRange(header: string | null): number | null {
@@ -10,6 +10,8 @@ export function totalFromContentRange(header: string | null): number | null {
 
 /** files up to this size open from one request instead of range reads */
 export const WHOLE_FILE_MAX = 8 * 1024 * 1024;
+/** files above this size start tail range reads eagerly alongside the probe stream while racing it */
+export const EAGER_RACE_MIN = 2 * 1024 * 1024;
 /** files up to this size keep downloading whole while range reads open them: whichever has the first page first wins */
 export const RACE_FILE_MAX = 32 * 1024 * 1024;
 
@@ -114,13 +116,15 @@ export function bodyComplete(received: number, contentLength: string | null, con
 	return received > 0 && (!(declared > 0) || declared === received);
 }
 
+const latin1Decoder = new TextDecoder("latin1");
+
 /**
  * The linearization dictionary in a file's first bytes (`/Linearized 1 /L len
  * /E endOfFirstPage /O firstPageObj /N pages ...`), or null for a file that is
  * not linearized or whose /L disagrees with its real length (updated since).
  */
 export function readLinearization(head: Uint8Array, fileLen: number): { firstPageEnd: number; pages: number } | null {
-	const text = new TextDecoder("latin1").decode(head.subarray(0, Math.min(head.length, 2048)));
+	const text = latin1Decoder.decode(head.subarray(0, Math.min(head.length, 2048)));
 	const dict = /<<[^>]*\/Linearized\s+[\d.]+[^>]*>>/.exec(text)?.[0];
 	if (!dict) return null;
 	const num = (key: string) => Number(new RegExp(`/${key}\\s+(\\d+)`).exec(dict)?.[1]);
@@ -205,13 +209,18 @@ export function raceResourcePlan(s: {
 }): "whole" | "stop-stream" | "keep-both" {
 	const remain = Math.max(0, s.length - s.received);
 	if (remain === 0) return "whole";
-	if (s.rangeBytes < HEAVY_RESOURCE_BYTES) return "keep-both";
 	if (s.rangeBytes >= remain * 0.85) return "whole";
 	if (s.elapsedMs >= 20 && s.received > 0) {
 		const perMs = s.received / s.elapsedMs;
 		const wholeMs = remain / perMs;
+		if (s.rangeBytes < HEAVY_RESOURCE_BYTES) {
+			// Even a <512 KiB prefetch duplicates bytes and splits bandwidth if the whole stream is nearly done.
+			return wholeMs <= s.rttMs + (2 * s.rangeBytes) / perMs ? "whole" : "keep-both";
+		}
 		const rangeMs = s.rttMs + s.rangeBytes / perMs;
 		if (wholeMs <= rangeMs * 1.15) return "whole";
+	} else if (s.rangeBytes < HEAVY_RESOURCE_BYTES) {
+		return "keep-both";
 	}
 	return "stop-stream";
 }
@@ -259,4 +268,34 @@ export function planMissingRuns(
 		}
 	}
 	return runs;
+}
+
+/**
+ * Page indices whose sizes are read synchronously during document open.
+ * In Range mode (`rangeRead = true`), only the exact landing page(s) are read
+ * before `opened` so neighbor pages' `/Resources` or `/Group` dicts never stall
+ * first paint behind serial 256 KiB sync XHRs; ViewerCore fetches neighbor sizes
+ * asynchronously afterwards.
+ */
+export function hintedPageIndices(hint: SizeHint | undefined, pageCount: number, rangeRead: boolean): number[] {
+	if (!hint || pageCount <= 0) return [];
+	if (hint.all || (hint.maxAll !== undefined && pageCount <= hint.maxAll)) return Array.from({ length: pageCount }, (_, i) => i);
+	const want = new Set<number>();
+	const clamp = (p: number) => Math.min(pageCount - 1, Math.max(0, Math.floor(p)));
+	if (rangeRead) {
+		for (const p of hint.pages) want.add(clamp(p));
+		if (hint.fraction !== undefined && Number.isFinite(hint.fraction)) {
+			want.add(clamp(Math.max(0, Math.min(1, hint.fraction)) * pageCount));
+		}
+		if (want.size === 0) want.add(0);
+		return [...want].sort((a, b) => a - b);
+	}
+	want.add(0);
+	const around = (p: number) => {
+		for (let i = p - 1; i <= p + 2; i++) if (i >= 0 && i < pageCount) want.add(i);
+	};
+	for (const p of hint.pages) around(clamp(p));
+	// Pages of one size are the common case: the fraction maps to a page linearly.
+	if (hint.fraction !== undefined && Number.isFinite(hint.fraction)) around(Math.floor(Math.max(0, Math.min(1, hint.fraction)) * pageCount));
+	return [...want].sort((a, b) => a - b);
 }
