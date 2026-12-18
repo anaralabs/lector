@@ -319,8 +319,12 @@ export class GLCompositor implements Compositor {
 	resize(w: number, h: number) {
 		if (this.canvas.width !== w) this.canvas.width = w;
 		if (this.canvas.height !== h) this.canvas.height = h;
-		this.w = w;
-		this.h = h;
+		if (this.w !== w || this.h !== h) {
+			this.w = w;
+			this.h = h;
+			// Force the next use() to re-upload u_view even when staying in the same program.
+			this.mode = null;
+		}
 	}
 
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, _gamma?: number): WebGLTexture | null {

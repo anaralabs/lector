@@ -231,6 +231,19 @@ test("GLCompositor caches per-program uniforms, state, bound texture, and readTe
 	assert.ok(buf);
 	assert.equal(counts.getParameter, 0, "readTextures uses cached GL limits");
 
+	// Resizing when the previous frame ended in solid mode must re-upload u_view for solid draws immediately
+	// (even before any drawTexture switches programs) and also for subsequent tex draws.
+	comp.begin([0.1, 0.1, 0.1]);
+	comp.drawRect(0, 0, 100, 100, [1, 1, 1, 1], "none");
+	reset();
+	comp.resize(1600, 900);
+	comp.begin([0.1, 0.1, 0.1]);
+	comp.drawRect(0, 0, 100, 100, [1, 1, 1, 1], "none");
+	assert.equal(counts.viewport, 1, "resize updates GL viewport");
+	assert.equal(counts.uniform2f, 1, "resize re-uploads solid u_view even when staying in solid mode");
+	comp.drawTexture(tex, 0, 0, 64, 64, 1.25);
+	assert.equal(counts.uniform2f, 2, "resize also re-uploads tex u_view on next texture draw");
+
 	// free() on 512x512 pooled textures must not call gl.isContextLost() per tile.
 	const px512 = new Uint8Array(512 * 512 * 4);
 	const t512 = comp.upload(px512, 512, 512);
