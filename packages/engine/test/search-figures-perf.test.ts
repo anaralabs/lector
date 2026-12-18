@@ -252,17 +252,36 @@ test("PageLayout adversarial multi-column + long abbreviation paragraph stay lin
 
 	// Warmup
 	new PageLayout(colCodes.subarray(0, 40), colBoxes.subarray(0, 160), colLines.slice(0, 10), 800);
-	const cpu0 = process.cpuUsage();
-	const layoutCols = new PageLayout(colCodes, colBoxes, colLines, 800);
-	const layoutSent = new PageLayout(sentCodes, sentBoxes, sentLines, 10_000);
-	const s0 = layoutSent.sentence(0);
-	const d = process.cpuUsage(cpu0);
-	const ms = (d.user + d.system) / 1000;
+	let maxSpliceLen = 0;
+	let splitCalls = 0;
+	const origSplice = Array.prototype.splice;
+	const origSplit = String.prototype.split;
+	Array.prototype.splice = function (...args: unknown[]) {
+		if (this.length > maxSpliceLen) maxSpliceLen = this.length;
+		return (origSplice as (...a: unknown[]) => unknown[]).apply(this, args);
+	} as typeof Array.prototype.splice;
+	String.prototype.split = function (...args: unknown[]) {
+		splitCalls++;
+		return (origSplit as (...a: unknown[]) => string[]).apply(this, args);
+	} as typeof String.prototype.split;
+	try {
+		const cpu0 = process.cpuUsage();
+		const layoutCols = new PageLayout(colCodes, colBoxes, colLines, 800);
+		const layoutSent = new PageLayout(sentCodes, sentBoxes, sentLines, 10_000);
+		const s0 = layoutSent.sentence(0);
+		const d = process.cpuUsage(cpu0);
+		const ms = (d.user + d.system) / 1000;
 
-	assert.equal(layoutCols.columns.length, colCount);
-	assert.equal(s0.start, 0);
-	assert.equal(s0.end, sentStr.length);
-	assert.ok(ms < 150, `adversarial PageLayout (2k cols + 3k abbrev merges) took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
+		assert.equal(layoutCols.columns.length, colCount);
+		assert.equal(s0.start, 0);
+		assert.equal(s0.end, sentStr.length);
+		assert.ok(maxSpliceLen <= 4, `expected no O(C) open.splice shifts (max spliced array len <= 4, vs 2,047 on main), got ${maxSpliceLen}`);
+		assert.equal(splitCalls, 0, `expected 0 String.prototype.split calls (joinsSentenceRange vs 6,000+ splits on main), got ${splitCalls}`);
+		assert.ok(ms < 150, `adversarial PageLayout (2k cols + 3k abbrev merges) took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
+	} finally {
+		Array.prototype.splice = origSplice;
+		String.prototype.split = origSplit;
+	}
 });
 
 test("detectFigures sparse pages avoid 2.25MB grid sweeps and dense rule/overlap pages stay linear (< 100ms)", () => {
