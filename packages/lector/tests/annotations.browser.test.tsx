@@ -1,5 +1,6 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { AnnotationTooltip } from "../src/components/annotation-tooltip";
 import { AnnotationHighlightLayer } from "../src/components/layers/annotation-highlight-layer";
 import {
@@ -313,10 +314,7 @@ test("uncontrolled AnnotationTooltip opens on first click and closes on second c
 	const trigger = view.getByTestId("trigger");
 
 	// Click 1: opens tooltip
-	act(() => {
-		trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
-		trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-	});
+	await userEvent.click(trigger);
 	await act(async () => {
 		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
 		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
@@ -324,10 +322,7 @@ test("uncontrolled AnnotationTooltip opens on first click and closes on second c
 	expect(vp.querySelector('[data-annotation-tooltip="click"]')).not.toBeNull();
 
 	// Click 2 on trigger: must toggle closed (not dismiss-on-pointerdown then immediately reopen on click)
-	act(() => {
-		trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
-		trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-	});
+	await userEvent.click(trigger);
 	await act(async () => {
 		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
 		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
