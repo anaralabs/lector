@@ -22,6 +22,7 @@ interface UseAnnotationTooltipProps {
 
 interface UseAnnotationTooltipReturn {
 	isOpen: boolean;
+	isPositioned: boolean;
 	setIsOpen: (open: boolean) => void;
 	refs: ReturnType<typeof useFloating>["refs"];
 	floatingStyles: ReturnType<typeof useFloating>["floatingStyles"];
@@ -48,7 +49,7 @@ export const useAnnotationTooltip = ({
 	const effectiveIsOpen =
 		((isOpen && isPositionCalculated) || controlledIsOpen) ?? false;
 
-	const { refs, floatingStyles, context } = useFloating({
+	const { refs, floatingStyles, context, isPositioned } = useFloating({
 		placement: position,
 		open: effectiveIsOpen,
 		onOpenChange: (open) => {
@@ -194,6 +195,7 @@ export const useAnnotationTooltip = ({
 
 	return {
 		isOpen: effectiveIsOpen,
+		isPositioned: isPositionCalculated && isPositioned,
 		setIsOpen,
 		refs,
 		floatingStyles,

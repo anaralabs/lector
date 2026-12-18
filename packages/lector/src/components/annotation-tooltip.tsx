@@ -61,6 +61,7 @@ const TooltipPortal = ({
 	const viewportRef = usePdf((state) => state.viewportRef);
 	const {
 		isOpen: effectiveIsOpen,
+		isPositioned,
 		setIsOpen,
 		refs,
 		floatingStyles,
@@ -94,7 +95,8 @@ const TooltipPortal = ({
 			style={{
 				...floatingStyles,
 				position: "absolute",
-				pointerEvents: "auto",
+				pointerEvents: isPositioned ? "auto" : "none",
+				visibility: isPositioned ? "visible" : "hidden",
 				zIndex,
 			}}
 			onMouseEnter={onMouseEnter}
