@@ -3490,8 +3490,8 @@ export class ViewerCore {
 		return null;
 	}
 
-	private tileKey(page: number, scale: number, x: number, y: number) {
-		const key = `${page}:${scale}:${x}:${y}${this.bakeTag()}`;
+	private tileKey(page: number, scale: number, x: number, y: number, tag = this.bakeTag()) {
+		const key = `${page}:${scale}:${x}:${y}${tag}`;
 		if (!this.dirt.edited(page)) return key;
 		const box: Box | null = scale <= this.baseScale(page) ? null : [x / scale, y / scale, (x + TILE) / scale, (y + TILE) / scale];
 		const v = this.dirt.version(page, box);
@@ -3499,10 +3499,35 @@ export class ViewerCore {
 	}
 
 	/** 2D tiles are baked by the workers, so a gamma or tone change makes them different tiles. */
+	private cachedBakeTag = "";
+	private cachedBakeGamma = NaN;
+	private cachedBakeDark = false;
+	private cachedBakePaper: readonly [number, number, number] | null = null;
+	private cachedBakeInk: readonly [number, number, number] | null = null;
 	private bakeTag() {
 		if (this.gl.kind !== "canvas2d") return "";
 		const { gamma, dark, paper, ink } = this.opts;
-		return dark ? `@${gamma}|${paper.join()}|${ink.join()}` : `@${gamma}`;
+		if (
+			this.cachedBakeGamma === gamma &&
+			this.cachedBakeDark === dark &&
+			(!dark ||
+				(this.cachedBakePaper !== null &&
+					this.cachedBakeInk !== null &&
+					this.cachedBakePaper[0] === paper[0] &&
+					this.cachedBakePaper[1] === paper[1] &&
+					this.cachedBakePaper[2] === paper[2] &&
+					this.cachedBakeInk[0] === ink[0] &&
+					this.cachedBakeInk[1] === ink[1] &&
+					this.cachedBakeInk[2] === ink[2]))
+		) {
+			return this.cachedBakeTag;
+		}
+		this.cachedBakeGamma = gamma;
+		this.cachedBakeDark = dark;
+		this.cachedBakePaper = dark ? [paper[0], paper[1], paper[2]] : null;
+		this.cachedBakeInk = dark ? [ink[0], ink[1], ink[2]] : null;
+		this.cachedBakeTag = dark ? `@${gamma}|${paper.join()}|${ink.join()}` : `@${gamma}`;
+		return this.cachedBakeTag;
 	}
 
 	private bake() {
@@ -3544,15 +3569,16 @@ export class ViewerCore {
 		}
 	}
 
-	private ensureTile(page: number, scale: number, x: number, y: number, w: number, h: number, priority: number, keep: Set<string>, pin = false) {
-		const key = this.tileKey(page, scale, x, y);
+	private ensureTile(page: number, scale: number, x: number, y: number, w: number, h: number, priority: number, keep: Set<string>, pin = false, precomputedKey?: string) {
+		const tag = this.bakeTag();
+		const key = precomputedKey ?? this.tileKey(page, scale, x, y, tag);
 		if (pin) this.pinned.add(key);
 		const existing = this.tiles.get(key);
 		if (existing) existing.lastWanted = this.frameId;
 		if (existing && (existing.tex || existing.arrived || existing.failed || existing.loading)) return;
 		let tile = existing;
 		if (!tile) {
-			tile = { key, page, scale, x, y, w, h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId, bakeTag: this.bakeTag() };
+			tile = { key, page, scale, x, y, w, h, tex: null, arrived: false, lastUsed: 0, lastWanted: this.frameId, bakeTag: tag };
 			this.tiles.set(key, tile);
 			this.placeholders.add(tile);
 			let set = this.tilesByPage.get(page);
@@ -3560,7 +3586,7 @@ export class ViewerCore {
 			set.add(tile);
 		}
 		// Not kept for the pool while it loads from the cache: a queued raster job for it is dropped.
-		if (scale === this.baseScale(page) && !this.dirt.edited(page) && this.cache?.has(page, scale, w, h, this.bakeTag())) {
+		if (scale === this.baseScale(page) && !this.dirt.edited(page) && this.cache?.has(page, scale, w, h, tag)) {
 			this.loadCached(tile);
 			return;
 		}
@@ -3726,13 +3752,20 @@ export class ViewerCore {
 		// tiles still drawn on visible pages after zooming out) still stop zoomed-out thrashing.
 		const budgetBytes = this.budgetBytes();
 		const roomAhead = this.gl.textureBytes < budgetBytes * 0.8;
-		let plannedBaseBytes = 0;
-		for (const t of this.tiles.values()) {
-			if (t.tex && (t.lastUsed >= this.frameId - 1 || (t.scale <= this.baseScale(t.page) && t.lastWanted >= this.frameId - 1))) {
-				plannedBaseBytes += t.w * t.h * 4;
+		// When total textureBytes is already below 80% of budget, plannedBaseBytes (a subset) is guaranteed below 80% too.
+		let baseRoomAhead = roomAhead;
+		if (!baseRoomAhead) {
+			let plannedBaseBytes = 0;
+			const limit = budgetBytes * 0.8;
+			const prevFrame = this.frameId - 1;
+			for (const t of this.tiles.values()) {
+				if (t.tex && (t.lastUsed >= prevFrame || (t.lastWanted >= prevFrame && t.scale <= this.baseScale(t.page)))) {
+					plannedBaseBytes += t.w * t.h * 4;
+					if (plannedBaseBytes >= limit) break;
+				}
 			}
+			baseRoomAhead = plannedBaseBytes < limit;
 		}
-		const baseRoomAhead = plannedBaseBytes < budgetBytes * 0.8;
 		const remote = this.pool.affinity;
 		// While remote pages are still opening, flying, or waiting to paint sharp — or during a
 		// programmatic jump flight / post-jump sharp wait — dedicate all workers to the landing target
@@ -3770,13 +3803,14 @@ export class ViewerCore {
 			}
 		}
 		if (!jumpFocus) this.backgroundSizes(visible[0] ?? 0);
+		const tag = this.bakeTag();
 		const baseTile = (p: number, priority: number, pin = false) => {
 			if (this.estimated[p]) return;
 			const s = this.baseScale(p);
 			const size = this.pages[p]!;
 			const w = Math.round(size.w * s);
 			const h = Math.round(size.h * s);
-			const key = this.tileKey(p, s, 0, 0);
+			const key = this.tileKey(p, s, 0, 0, tag);
 			if (keep.has(key)) return;
 			// A heavy page about to be blank shows a coarse pass while its base renders; scans gain nothing (decode-bound).
 			const base = this.tiles.get(key);
@@ -3786,7 +3820,7 @@ export class ViewerCore {
 				const ps = s / PREVIEW_DIV;
 				if (cost.ms > PREVIEW_MS && cost.overhead < cost.ms * 0.3) this.ensureTile(p, ps, 0, 0, Math.max(1, Math.round(size.w * ps)), Math.max(1, Math.round(size.h * ps)), priority - 0.5, keep, pin);
 			}
-			this.ensureTile(p, s, 0, 0, w, h, priority, keep, pin);
+			this.ensureTile(p, s, 0, 0, w, h, priority, keep, pin, key);
 		};
 
 		// 0. flight: pin and prioritise destination base bitmaps first; on local docs also pin the
@@ -3841,11 +3875,12 @@ export class ViewerCore {
 						const y = ty * TILE;
 						const dx = r.x + (x + TILE / 2) / s - cx;
 						const dy = r.y + (y + TILE / 2) / s - cy;
+						const key = this.tileKey(p, s, x, y, tag);
 						// A later pass must not demote a tile an earlier one asked for (the pool keeps the last priority).
-						if (base !== 10 && keep.has(this.tileKey(p, s, x, y))) continue;
-						if (base !== 10 && !roomAhead && !this.tiles.has(this.tileKey(p, s, x, y))) continue;
+						if (base !== 10 && keep.has(key)) continue;
+						if (base !== 10 && !roomAhead && !this.tiles.has(key)) continue;
 						const prio = base + Math.hypot(dx, dy) * cam.zoom * 1e-4;
-						this.ensureTile(p, s, x, y, Math.min(TILE, pw - x), Math.min(TILE, ph - y), prio, keep, !!flight && base === 10);
+						this.ensureTile(p, s, x, y, Math.min(TILE, pw - x), Math.min(TILE, ph - y), prio, keep, !!flight && base === 10, key);
 					}
 				}
 			}
@@ -3853,8 +3888,10 @@ export class ViewerCore {
 		this.pool.retain(keep);
 		this.pool.pump();
 		// Placeholder tiles that will never be rendered are forgotten.
-		for (const tile of [...this.placeholders]) {
-			if (!tile.tex && !tile.arrived && !tile.failed && !tile.loading && tile.key !== this.eagerKey && !keep.has(tile.key) && !this.pool.has(tile.key)) this.dropTile(tile);
+		if (this.placeholders.size > 0) {
+			for (const tile of this.placeholders) {
+				if (!tile.tex && !tile.arrived && !tile.failed && !tile.loading && tile.key !== this.eagerKey && !keep.has(tile.key) && !this.pool.has(tile.key)) this.dropTile(tile);
+			}
 		}
 		return visible;
 	}
@@ -3951,35 +3988,36 @@ export class ViewerCore {
 			if (this.evicting === 0) return;
 		} else if (this.evicting === 0) this.evicting = budget * 0.85;
 		const floor = Math.max(this.evicting, this.gl.textureBytes - EVICT_STEP);
+		const target1 = Math.min(floor, budget);
 		// Tiles this frame drew or planned (look-ahead) stay: evicting a planned
 		// tile only makes the next plan request it again.
-		while (this.gl.textureBytes > floor || this.gl.textureBytes > budget) {
-			const t = this.oldestTile(frameId, false);
-			if (!t) break;
-			this.dropTile(t);
-			this.gl.trim?.();
-		}
+		// `this.tiles` is kept in LRU order on draw, so one forward pass visits oldest first;
+		// free() may park 512x512 textures in the pool (counted in textureBytes) or free 2x bytes
+		// for toned 2D tiles, so track minimum freed bytes and trim once after the pass.
+		const evictPass = (targetBytes: number, ahead: boolean) => {
+			if (this.gl.textureBytes <= targetBytes) return;
+			let bytes = this.gl.textureBytes;
+			let dropped = 0;
+			for (const t of this.tiles.values()) {
+				if (bytes <= targetBytes) break;
+				if (!t.tex || t.lastUsed === frameId || (ahead ? this.pinned.has(t.key) : t.lastWanted === frameId)) continue;
+				const before = this.gl.textureBytes;
+				const tileBytes = t.w * t.h * 4;
+				this.dropTile(t);
+				const delta = before - this.gl.textureBytes;
+				bytes -= delta > tileBytes ? delta : tileBytes;
+				dropped++;
+			}
+			if (dropped > 0) this.gl.trim?.();
+		};
+		evictPass(target1, false);
 		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
 		// Still over: give up look-ahead tiles too (never what is on screen, nor a
 		// flight's destination).
-		while (this.gl.textureBytes > budget) {
-			const t = this.oldestTile(frameId, true);
-			if (!t) break;
-			this.dropTile(t);
-			this.gl.trim?.();
-		}
+		evictPass(budget, true);
 	}
 
 	private evicting = 0;
-
-	/** `this.tiles` is kept in LRU order on draw, so the first evictable entry is the oldest. */
-	private oldestTile(frameId: number, ahead: boolean) {
-		for (const t of this.tiles.values()) {
-			if (!t.tex || t.lastUsed === frameId || (ahead ? this.pinned.has(t.key) : t.lastWanted === frameId)) continue;
-			return t;
-		}
-		return null;
-	}
 
 	// ---------------------------------------------------------------- frame
 
@@ -4180,9 +4218,11 @@ export class ViewerCore {
 		// contrast. Alpha is boosted: light-mode alphas (~0.35) read too faint on dark.
 		const mark = (c: Color, dark: boolean): Color => markColor(c, dark ? paper : null);
 		const px = dpr;
-		gl.resetState();
 		gl.begin(background);
 		const view = this.viewRect();
+		const bakeTag = this.bakeTag();
+		const paperColor: Color = dark ? [paper[0], paper[1], paper[2], 1] : WHITE;
+		// Draw all 1px page borders together before page tiles so WebGL stays on the solid program and alpha blend once per frame instead of toggling program & blend state twice per visible page.
 		for (const p of visible) {
 			const r = this.layout[p]!;
 			const sx = (r.x - this.cam.x) * S;
@@ -4194,7 +4234,13 @@ export class ViewerCore {
 			gl.drawRect(sx - 1, sy + ph, pw + 2, 1, PAGE_EDGE, "alpha");
 			gl.drawRect(sx - 1, sy, 1, ph, PAGE_EDGE, "alpha");
 			gl.drawRect(sx + pw, sy, 1, ph, PAGE_EDGE, "alpha");
-			gl.drawRect(sx, sy, pw, ph, dark ? [paper[0], paper[1], paper[2], 1] : WHITE);
+		}
+		for (const p of visible) {
+			const r = this.layout[p]!;
+			const sx = (r.x - this.cam.x) * S;
+			const sy = (r.y - this.cam.y) * S;
+			const pw = r.w * S;
+			const ph = r.h * S;
 
 			// Visible part of the page in page points, to skip off-screen tiles.
 			const vx0 = view.x0 - r.x;
@@ -4204,9 +4250,8 @@ export class ViewerCore {
 			const ready: Tile[] = [];
 			const settledTiles: Tile[] = [];
 			const edited = this.dirt.edited(p);
-			const stale = new Set<Tile>();
+			let stale: Set<Tile> | null = null;
 			const base = this.baseScale(p);
-			const bakeTag = this.bakeTag();
 			for (const t of this.tilesByPage.get(p) ?? []) {
 				if (!t.tex && !t.failed) continue;
 				if (!this.tileMatchesBakeTag(t, bakeTag)) continue;
@@ -4219,24 +4264,27 @@ export class ViewerCore {
 				if (edited && this.isStale(t)) {
 					// A pre-edit tile only stands in for its own replacement, never from another zoom level.
 					if (t.scale !== target && t.scale > base) continue;
+					stale ??= new Set();
 					stale.add(t);
 				}
 				ready.push(t);
 				settledTiles.push(t);
 			}
-			if (this.settling.has(p) && stale.size === 0) {
+			if (this.settling.has(p) && (!stale || stale.size === 0)) {
 				this.settling.delete(p);
 				this.emit({ type: "form-painted", page: p });
 			}
 			// Coarse first, the target scale last so it ends up on top; a pre-edit tile under its replacement.
-			ready.sort((a, b) => (a.scale === target ? 1 : 0) - (b.scale === target ? 1 : 0) || a.scale - b.scale || (stale.has(a) ? 0 : 1) - (stale.has(b) ? 0 : 1));
+			if (ready.length > 1) {
+				ready.sort((a, b) => (a.scale === target ? 1 : 0) - (b.scale === target ? 1 : 0) || a.scale - b.scale || (stale?.has(a) ? 0 : 1) - (stale?.has(b) ? 0 : 1));
+			}
 			// If the target scale fully covers the view, skip the fallbacks.
-			const covered = this.coveredByTarget(p, ready, target);
+			const covered = this.coveredByTarget(p, ready, target, view);
 			let start = covered ? ready.findIndex((t) => t.scale === target) : 0;
 			let end = ready.length;
 			// Every layer is a full blit on a CPU: start from the finest scale that covers the view, and mid-zoom draw only that one.
 			if (!covered && this.gl.kind === "canvas2d") {
-				start = this.firstCovering(p, ready);
+				start = this.firstCovering(p, ready, view);
 				if (zooming) while (end > start + 1 && ready[end - 1]!.scale !== ready[start]!.scale) end--;
 			}
 			const pageSharp = !this.estimated[p] && (covered || (target <= base && ready.some((t) => t.scale === base)));
@@ -4244,11 +4292,16 @@ export class ViewerCore {
 				sharp = false;
 				const pageSettled =
 					!this.estimated[p] &&
-					(this.coveredByTarget(p, settledTiles, target) || (target <= base && settledTiles.some((t) => t.scale === base)));
+					(this.coveredByTarget(p, settledTiles, target, view) || (target <= base && settledTiles.some((t) => t.scale === base)));
 				if (!pageSettled) settled = false;
 			}
+			// Skip the full-page opaque paper quad when opaque target tiles cover the entire visible page area
+			// (avoiding a full-page solid overdraw on fill-bound GPUs and Canvas2D).
+			if (!(covered && start >= 0)) {
+				gl.drawRect(sx, sy, pw, ph, paperColor);
+			}
 			// 2D, at rest: the target tiles go down first and the fallbacks only fill the target's holes, so no pixel is blitted twice.
-			const holes = this.gl.kind === "canvas2d" && !covered && !zooming ? this.targetHoles(p, ready, target, sx, sy, S) : null;
+			const holes = this.gl.kind === "canvas2d" && !covered && !zooming ? this.targetHoles(p, ready, target, sx, sy, S, view) : null;
 			const order = holes ? [...ready.slice(start, end).filter((t) => t.scale === target), ...ready.slice(start, end).filter((t) => t.scale !== target)] : ready;
 			const firstFallback = holes ? order.findIndex((t) => t.scale !== target) : -1;
 			const drawTiles = (clipped = false, cl = -Infinity, ct = -Infinity, cr = Infinity, cb = Infinity) => {
@@ -4463,9 +4516,8 @@ export class ViewerCore {
 	}
 
 	/** Device-pixel rects of the target-scale grid cells in view that have no tile yet. */
-	private targetHoles(page: number, ready: Tile[], target: number, sx: number, sy: number, S: number) {
+	private targetHoles(page: number, ready: Tile[], target: number, sx: number, sy: number, S: number, view = this.viewRect()) {
 		const r = this.layout[page]!;
-		const view = this.viewRect();
 		const pw = Math.round(r.w * target);
 		const ph = Math.round(r.h * target);
 		const lx0 = Math.max(0, (view.x0 - r.x) * target);
@@ -4488,9 +4540,8 @@ export class ViewerCore {
 	}
 
 	/** Index in `ready` (coarse to fine) of the first tile of the finest scale whose tiles cover the page's visible part. */
-	private firstCovering(page: number, ready: Tile[]) {
+	private firstCovering(page: number, ready: Tile[], view = this.viewRect()) {
 		const r = this.layout[page]!;
-		const view = this.viewRect();
 		const x0 = Math.max(0, view.x0 - r.x);
 		const y0 = Math.max(0, view.y0 - r.y);
 		const x1 = Math.min(r.w, view.x1 - r.x);
@@ -4509,9 +4560,8 @@ export class ViewerCore {
 		return 0;
 	}
 
-	private coveredByTarget(page: number, ready: Tile[], target: number) {
+	private coveredByTarget(page: number, ready: Tile[], target: number, view = this.viewRect()) {
 		const r = this.layout[page]!;
-		const view = this.viewRect();
 		const pw = Math.round(r.w * target);
 		const ph = Math.round(r.h * target);
 		const lx0 = Math.max(0, (view.x0 - r.x) * target);
@@ -4522,11 +4572,34 @@ export class ViewerCore {
 		// A base bitmap spans the whole page. Above it, only the required grid cells count:
 		// a neighboring tile or two versions of an edited tile cannot fill a missing cell.
 		if (target === this.baseScale(page)) return ready.some((t) => t.scale === target);
-		const have = new Set<string>();
-		for (const t of ready) if (t.scale === target) have.add(`${t.x}:${t.y}`);
-		for (let y = Math.floor(ly0 / TILE) * TILE; y < ly1; y += TILE) {
-			for (let x = Math.floor(lx0 / TILE) * TILE; x < lx1; x += TILE) {
-				if (!have.has(`${x}:${y}`)) return false;
+		const tx0 = Math.floor(lx0 / TILE);
+		const ty0 = Math.floor(ly0 / TILE);
+		const tx1 = Math.ceil(lx1 / TILE);
+		const ty1 = Math.ceil(ly1 / TILE);
+		const cols = tx1 - tx0;
+		const rows = ty1 - ty0;
+		const need = cols * rows;
+		if (need <= 32) {
+			let mask = 0;
+			for (let i = 0; i < ready.length; i++) {
+				const t = ready[i]!;
+				if (t.scale !== target) continue;
+				const tx = t.x / TILE - tx0;
+				const ty = t.y / TILE - ty0;
+				if (tx >= 0 && tx < cols && ty >= 0 && ty < rows) mask |= 1 << (ty * cols + tx);
+			}
+			const full = need === 32 ? -1 : (1 << need) - 1;
+			return mask === full;
+		}
+		const have = new Set<number>();
+		for (let i = 0; i < ready.length; i++) {
+			const t = ready[i]!;
+			if (t.scale === target) have.add((t.y / TILE) * 65536 + t.x / TILE);
+		}
+		for (let ty = ty0; ty < ty1; ty++) {
+			const rowKey = ty * 65536;
+			for (let tx = tx0; tx < tx1; tx++) {
+				if (!have.has(rowKey + tx)) return false;
 			}
 		}
 		return true;

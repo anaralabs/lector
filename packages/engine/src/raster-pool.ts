@@ -209,16 +209,52 @@ export function budgetedWorkerCount(want: number, live: number, budget = PAGE_PD
 	return Math.max(1, Math.min(want, budget - live));
 }
 
-const median = (xs: number[]) => {
-	const s = [...xs].sort((a, b) => a - b);
-	return s.length ? s[Math.floor(s.length / 2)]! : undefined;
-};
+function lowerBound(arr: readonly number[], value: number): number {
+	let lo = 0;
+	let hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (arr[mid]! < value) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+function sortedInsert(arr: number[], value: number) {
+	arr.splice(lowerBound(arr, value), 0, value);
+}
+
+function sortedReplace(arr: number[], oldVal: number, newVal: number) {
+	if (oldVal === newVal) return;
+	const oldIdx = lowerBound(arr, oldVal);
+	if (oldIdx >= arr.length || arr[oldIdx] !== oldVal) return;
+	if (newVal > oldVal) {
+		let i = oldIdx;
+		const last = arr.length - 1;
+		while (i < last && arr[i + 1]! < newVal) {
+			arr[i] = arr[i + 1]!;
+			i++;
+		}
+		arr[i] = newVal;
+	} else {
+		let i = oldIdx;
+		while (i > 0 && arr[i - 1]! > newVal) {
+			arr[i] = arr[i - 1]!;
+			i--;
+		}
+		arr[i] = newVal;
+	}
+}
 
 export class RasterPool {
 	private lanes: Lane[];
 	private queue = new Map<string, Job>();
+	private sortedJobs: Job[] | null = null;
+	private queueDirty = true;
 	private inflight = new Map<number, Job>();
 	private costs = new Map<number, PageCost>();
+	private warmContents: number[] = [];
+	private warmOverheads: number[] = [];
 	private prior: PageCost = { content: DEFAULT_CONTENT, overhead: 0, warm: 0 };
 	/** what extracting a page's text takes once loaded (scans decode their image for dark mode) */
 	private textMs = TEXT_MS;
@@ -370,7 +406,10 @@ export class RasterPool {
 		}
 		const queued = this.queue.get(key);
 		if (queued) {
-			queued.priority = priority;
+			if (queued.priority !== priority) {
+				queued.priority = priority;
+				this.queueDirty = true;
+			}
 			if (queued.msg.t === "text" && msg.t === "text") {
 				if (!msg.ephemeral) queued.msg.ephemeral = false;
 				if (msg.meta !== false) queued.msg.meta = true;
@@ -386,11 +425,17 @@ export class RasterPool {
 		const id = this.nextId++;
 		const reduce = msg.t === "tile" && this.reduced.has(msg.page) ? { reduce: OOM_REDUCE } : {};
 		this.queue.set(key, { key, priority, msg: { ...msg, ...reduce, id } as JobMsg, page: msg.page, onDone, frac, est: 0, started: 0, warm: false });
+		this.queueDirty = true;
 	}
 
 	/** Drop queued tile jobs whose key is not in `keep` (text jobs are cheap and always kept); unwanted running tiles may be cancelled. */
 	retain(keep: Set<string>) {
-		for (const job of this.queue.values()) if (job.msg.t === "tile" && !job.key.startsWith("thumb:") && !keep.has(job.key)) this.queue.delete(job.key);
+		for (const job of this.queue.values()) {
+			if (job.msg.t === "tile" && !job.key.startsWith("thumb:") && !keep.has(job.key)) {
+				this.queue.delete(job.key);
+				this.queueDirty = true;
+			}
+		}
 		this.unwanted.clear();
 		for (const job of this.inflight.values()) if (job.msg.t === "tile" && !job.key.startsWith("thumb:") && !keep.has(job.key)) this.unwanted.add(job.msg.id);
 	}
@@ -403,6 +448,8 @@ export class RasterPool {
 		}
 		this.lanes = [];
 		this.queue.clear();
+		this.sortedJobs = null;
+		this.queueDirty = true;
 		this.inflight.clear();
 	}
 
@@ -549,7 +596,11 @@ export class RasterPool {
 		// Fast exit when every ready lane is busy and no unwanted jobs can be cancelled.
 		const anyIdle = this.lanes.some((l) => l.ready && !l.busy && !l.eager);
 		if (!anyIdle && this.unwanted.size === 0) return;
-		const jobs = [...this.queue.values()].sort((a, b) => a.priority - b.priority);
+		if (this.queueDirty || !this.sortedJobs) {
+			this.sortedJobs = [...this.queue.values()].sort((a, b) => a.priority - b.priority);
+			this.queueDirty = false;
+		}
+		const jobs = this.sortedJobs;
 		const free = this.lanes.map((l) => (!l.ready || l.eager ? Infinity : this.remaining(l, now)));
 		const pages = this.lanes.map((l) => new Set(l.pages));
 		// While an unmeasured cold page's whole-page probe (`frac >= 1` or eager base) is still running,
@@ -645,6 +696,7 @@ export class RasterPool {
 		job.est = this.cost(job, job.warm, false, true);
 		job.started = now;
 		this.queue.delete(job.key);
+		this.queueDirty = true;
 		lane.busy = job;
 		this.inflight.set(job.msg.id, job);
 		if (job.page >= 0 && !(job.msg.t === "text" && job.msg.ephemeral)) {
@@ -674,6 +726,9 @@ export class RasterPool {
 		if (job.msg.t !== "tile") return;
 		const frac = Math.max(MIN_FRAC, job.frac);
 		const c = this.costs.get(job.page) ?? { content: 0, overhead: 0, warm: 0 };
+		const wasWarm = c.warm > 0;
+		const prevContent = c.content;
+		const prevOverhead = c.overhead;
 		if (job.warm) {
 			c.content = c.warm ? c.content + (ms / frac - c.content) * EMA : ms / frac;
 			c.warm++;
@@ -684,9 +739,18 @@ export class RasterPool {
 		} else if (c.warm) c.overhead += (Math.max(0, ms - c.content * frac) - c.overhead) * EMA;
 		else c.cold ??= { ms, frac };
 		this.costs.set(job.page, c);
-		// Pages of one document cost alike: unseen pages start from the typical page.
-		const known = [...this.costs.values()].filter((k) => k.warm);
-		if (known.length) this.prior = { content: median(known.map((k) => k.content))!, overhead: median(known.map((k) => k.overhead))!, warm: 0 };
+		// Maintain sorted arrays of warm page content/overhead so unseen pages get the exact median in O(log P) search + local shift instead of cloning & sorting O(P log P) every tile.
+		if (c.warm > 0) {
+			if (!wasWarm) {
+				sortedInsert(this.warmContents, c.content);
+				sortedInsert(this.warmOverheads, c.overhead);
+			} else {
+				sortedReplace(this.warmContents, prevContent, c.content);
+				sortedReplace(this.warmOverheads, prevOverhead, c.overhead);
+			}
+			const mid = this.warmContents.length >>> 1;
+			this.prior = { content: this.warmContents[mid]!, overhead: this.warmOverheads[mid]!, warm: 0 };
+		}
 	}
 
 
@@ -831,7 +895,10 @@ export class RasterPool {
 			job?.onDone(msg);
 			displaced?.onDone(msg);
 		} else {
-			if (displaced && !this.queue.has(displaced.key)) this.queue.set(displaced.key, displaced);
+			if (displaced && !this.queue.has(displaced.key)) {
+				this.queue.set(displaced.key, displaced);
+				this.queueDirty = true;
+			}
 			if (job) this.retryOrSkip(job, msg);
 		}
 		this.pump();
@@ -856,6 +923,7 @@ export class RasterPool {
 				job.msg = { ...job.msg, reduce: OOM_REDUCE };
 			}
 			this.queue.set(job.key, job);
+			this.queueDirty = true;
 			return;
 		}
 		const failure: PageFailure = { code: msg.code, phase, message: msg.message };
@@ -867,7 +935,10 @@ export class RasterPool {
 		const first = !this.failedPages.has(page);
 		this.failedPages.add(page);
 		const dropped = [...this.queue.values()].filter((q) => q.page === page);
-		for (const q of dropped) this.queue.delete(q.key);
+		for (const q of dropped) {
+			this.queue.delete(q.key);
+			this.queueDirty = true;
+		}
 		if (first) this.onPageFailed(page, failure);
 		job.onDone(msg);
 		for (const q of dropped) q.onDone(msg);
