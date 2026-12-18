@@ -2714,7 +2714,7 @@ export class ViewerCore {
 				nextHead = nextStr.slice(0, q.length * 2);
 			}
 			let found: { exact: RawMatch[]; fuzzy: RawMatch[] };
-			if (!nextHead) {
+			if (!nextHead && !sep) {
 				found = local ?? matchPage(pageStr, pageLen, q, maxDistance, distance);
 			} else {
 				const base = local ?? matchPage(pageStr, pageLen, q, maxDistance, distance);

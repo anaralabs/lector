@@ -94,18 +94,53 @@ test("PageText.rects binary-search and chunked text/textWithMap stay fast on 30k
 	assert.equal(wm.chars[1], 0);
 	assert.equal(wm.chars[2], 1);
 
-	// 40,000 scattered rects() queries over 3,000 lines: O(Q log L) (~10ms) vs O(Q * L) linear scan (~150ms+ on main).
+	// 80,000 scattered rects() queries over 3,000 lines: O(Q log L) (~15ms) vs O(Q * L) linear scan (~220ms+ on main).
 	pt.rects(0, 10);
 	const cpu0 = process.cpuUsage();
 	let count = 0;
-	for (let q = 0; q < 40_000; q++) {
+	for (let q = 0; q < 80_000; q++) {
 		const s = (q * 19) % (n - 15);
 		count += pt.rects(s, s + 8).length;
 	}
 	const d = process.cpuUsage(cpu0);
 	const ms = (d.user + d.system) / 1000;
-	assert.ok(count >= 40_000);
-	assert.ok(ms < 150, `40k rects() queries over 3k lines took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
+	assert.ok(count >= 80_000);
+	assert.ok(ms < 100, `80k rects() queries over 3k lines took ${ms.toFixed(1)}ms CPU (expected < 100ms)`);
+});
+
+test("ViewerCore.runSearch preserves fuzzy boundary hits when the following page is blank", async () => {
+	const core = makeCoreForPerf(2);
+	try {
+		const internal = core as unknown as {
+			storeText: (page: number, text: InstanceType<typeof PageText>) => void;
+			runSearch: (
+				id: number,
+				query: string,
+				opts: { threshold?: number; limit?: number },
+				fuzzy: boolean,
+				onProgress: null,
+			) => Promise<{ exactMatches: { page: number }[]; fuzzyMatches: { page: number }[] }>;
+		};
+		const makePage = (str: string) => {
+			const codes = new Uint32Array(str.length);
+			const boxes = new Float32Array(str.length * 4);
+			for (let i = 0; i < str.length; i++) {
+				codes[i] = str.charCodeAt(i);
+				boxes[i * 4] = 20 + i * 8;
+				boxes[i * 4 + 1] = 20;
+				boxes[i * 4 + 2] = 27 + i * 8;
+				boxes[i * 4 + 3] = 32;
+			}
+			return new PageText(codes, boxes, 792);
+		};
+		internal.storeText(0, makePage("ab"));
+		internal.storeText(1, makePage(""));
+		const res = await internal.runSearch(1, "ab c", { threshold: 0.75, limit: 10 }, true, null);
+		assert.equal(res.fuzzyMatches.length, 1, "trailing boundary separator before blank page matches main");
+		assert.equal(res.fuzzyMatches[0]?.page, 0);
+	} finally {
+		core.dispose();
+	}
 });
 
 test("extendMatchPage with boundary baseOffset matches full-string concatenation across random boundaries", () => {
@@ -128,6 +163,12 @@ test("extendMatchPage with boundary baseOffset matches full-string concatenation
 
 test("storeText/trimTexts incremental byte accounting avoids O(P^2) over 6,000 pages while preserving eviction", () => {
 	const core = makeCoreForPerf(6000);
+	let byteSizeCalls = 0;
+	const origByteSize = PageText.prototype.byteSize;
+	PageText.prototype.byteSize = function () {
+		byteSizeCalls++;
+		return origByteSize.call(this);
+	};
 	try {
 		const internal = core as unknown as {
 			storeText: (page: number, text: InstanceType<typeof PageText>) => void;
@@ -137,6 +178,7 @@ test("storeText/trimTexts incremental byte accounting avoids O(P^2) over 6,000 p
 		const boxes = new Float32Array(120 * 4);
 		// Warmup
 		internal.storeText(0, new PageText(codes, boxes, 792));
+		byteSizeCalls = 0;
 		const cpu0 = process.cpuUsage();
 		for (let p = 1; p < 6000; p++) {
 			internal.storeText(p, new PageText(codes, boxes, 792));
@@ -144,13 +186,15 @@ test("storeText/trimTexts incremental byte accounting avoids O(P^2) over 6,000 p
 		const d = process.cpuUsage(cpu0);
 		const ms = (d.user + d.system) / 1000;
 		assert.equal(internal.texts.size, 6000);
-		assert.ok(ms < 150, `6,000 storeText/trimTexts calls took ${ms.toFixed(1)}ms CPU (expected < 150ms, O(P))`);
+		assert.ok(byteSizeCalls <= 12_000, `expected O(P) byteSize() calls (<= 12,000, vs ~18M on main), got ${byteSizeCalls}`);
+		assert.ok(ms < 100, `6,000 storeText/trimTexts calls took ${ms.toFixed(1)}ms CPU (expected < 100ms, O(P))`);
 	} finally {
+		PageText.prototype.byteSize = origByteSize;
 		core.dispose();
 	}
 });
 
-test("PageLayout adversarial multi-column + long abbreviation paragraph stay under 50ms", () => {
+test("PageLayout adversarial multi-column + long abbreviation paragraph stay linear (< 150ms)", () => {
 	// 1. 2,048 balanced columns arriving right-to-left (breaks open.splice O(C^2) and buildParagraphs O(C*R) on main).
 	// Hierarchy of gutter widths (wider at powers of 2) keeps XY-cut balanced (depth 11 << 64) so all 2,048 columns form.
 	const colCount = 2048;
@@ -221,7 +265,7 @@ test("PageLayout adversarial multi-column + long abbreviation paragraph stay und
 	assert.ok(ms < 150, `adversarial PageLayout (2k cols + 3k abbrev merges) took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
 });
 
-test("detectFigures sparse pages avoid 2.25MB grid sweeps and dense rule/overlap pages stay under 50ms", () => {
+test("detectFigures sparse pages avoid 2.25MB grid sweeps and dense rule/overlap pages stay linear (< 100ms)", () => {
 	// 500 sparse standard pages (612x792 with 1 image + 2 lines): fast-path avoids 500 x 2.25MB allocations (~300ms+ on main).
 	detectFigures({ page: 0, w: 612, h: 792, images: [[100, 100, 400, 300]], paths: [], lines: [{ text: "Figure 1: Test.", box: [100, 310, 300, 320] }] });
 	const cpu0 = process.cpuUsage();
