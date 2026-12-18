@@ -1,5 +1,6 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
+import { AnnotationTooltip } from "../src/components/annotation-tooltip";
 import { AnnotationHighlightLayer } from "../src/components/layers/annotation-highlight-layer";
 import {
 	type Annotation,
@@ -257,4 +258,79 @@ test("closed annotation tooltips attach no scroll/resize listeners and render ho
 		window.addEventListener = origWinAdd;
 		window.removeEventListener = origWinRem;
 	}
+});
+
+test("uncontrolled AnnotationTooltip opens on first click and closes on second click", async () => {
+	let pdf!: ReturnType<typeof PDFStore.useContext>;
+	const annotation: Annotation = {
+		id: "uncontrolled-1",
+		pageNumber: 1,
+		comment: "hello",
+		highlights: [{ pageNumber: 1, top: 20, left: 20, width: 100, height: 14 }],
+		color: "yellow",
+		borderColor: "orange",
+		createdAt: new Date(0),
+		updatedAt: new Date(0),
+	};
+
+	function Host() {
+		pdf = PDFStore.useContext();
+		return (
+			<div
+				ref={(el) => {
+					pdf.getState().viewportRef.current = el;
+				}}
+				data-testid="vp-uncontrolled"
+				style={{
+					width: 600,
+					height: 400,
+					overflow: "auto",
+					position: "relative",
+				}}
+			>
+				<div
+					data-page-number="1"
+					style={{ position: "relative", width: 600, height: 800 }}
+				>
+					<AnnotationTooltip
+						annotation={annotation}
+						renderTooltipContent={() => <span>uncontrolled-tip</span>}
+					>
+						<span data-testid="trigger">highlight</span>
+					</AnnotationTooltip>
+				</div>
+			</div>
+		);
+	}
+
+	const Wrapper = wrapperFor();
+	const view = render(
+		<Wrapper>
+			<Host />
+		</Wrapper>,
+	);
+	const vp = view.getByTestId("vp-uncontrolled");
+	const trigger = view.getByTestId("trigger");
+
+	// Click 1: opens tooltip
+	act(() => {
+		trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+	});
+	await act(async () => {
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+	});
+	expect(vp.querySelector('[data-annotation-tooltip="click"]')).not.toBeNull();
+
+	// Click 2 on trigger: must toggle closed (not dismiss-on-pointerdown then immediately reopen on click)
+	act(() => {
+		trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+	});
+	await act(async () => {
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+	});
+	expect(vp.querySelector('[data-annotation-tooltip="click"]')).toBeNull();
 });

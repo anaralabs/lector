@@ -39,6 +39,7 @@ interface TooltipPortalProps {
 	className?: string;
 	kind: "click" | "hover";
 	zIndex: number;
+	triggerRef: React.RefObject<HTMLDivElement | null>;
 	onMouseEnter?: () => void;
 	onMouseLeave?: () => void;
 	renderContent: (onClose: () => void) => React.ReactNode;
@@ -52,6 +53,7 @@ const TooltipPortal = ({
 	className,
 	kind,
 	zIndex,
+	triggerRef,
 	onMouseEnter,
 	onMouseLeave,
 	renderContent,
@@ -69,6 +71,13 @@ const TooltipPortal = ({
 		position,
 		isOpen,
 	});
+
+	// Attach the trigger DOM element so Floating UI's useDismiss recognizes clicks
+	// on the highlight itself (and does not dismiss-before-click and immediately reopen).
+	useEffect(() => {
+		const el = triggerRef.current;
+		if (el) refs.setReference(el);
+	}, [refs, triggerRef]);
 
 	if (!effectiveIsOpen || !viewportRef.current) return null;
 	const content = renderContent(() => {
@@ -112,6 +121,7 @@ export const AnnotationTooltip = ({
 	isOpen: controlledIsOpen,
 	hoverIsOpen: controlledHoverIsOpen,
 }: AnnotationTooltipProps) => {
+	const triggerRef = useRef<HTMLDivElement | null>(null);
 	const closeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 	const isMouseInTooltipRef = useRef(false);
 	const [triggeredPosition, setTriggeredPosition] = useState<
@@ -120,7 +130,9 @@ export const AnnotationTooltip = ({
 	const [uncontrolledIsOpen, setUncontrolledIsOpen] = useState(
 		() => Date.now() - new Date(annotation.createdAt).getTime() < 1000,
 	);
-	const [uncontrolledHoverIsOpen, setUncontrolledHoverIsOpen] = useState(false);
+	const [uncontrolledHoverIsOpen, setUncontrolledHoverIsOpen] = useState(
+		() => Date.now() - new Date(annotation.createdAt).getTime() < 1000,
+	);
 
 	useEffect(() => {
 		return () => {
@@ -196,6 +208,7 @@ export const AnnotationTooltip = ({
 	return (
 		<>
 			<div
+				ref={triggerRef}
 				onClick={handleClick}
 				onMouseEnter={handleMouseEnter}
 				onMouseLeave={handleMouseLeave}
@@ -212,6 +225,7 @@ export const AnnotationTooltip = ({
 					className={className}
 					kind="click"
 					zIndex={50}
+					triggerRef={triggerRef}
 					renderContent={(onClose) =>
 						renderTooltipContent({
 							annotation,
@@ -231,6 +245,7 @@ export const AnnotationTooltip = ({
 					className={hoverClassName}
 					kind="hover"
 					zIndex={51}
+					triggerRef={triggerRef}
 					onMouseEnter={handleTooltipMouseEnter}
 					onMouseLeave={handleTooltipMouseLeave}
 					renderContent={(onClose) =>

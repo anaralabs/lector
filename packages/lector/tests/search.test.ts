@@ -242,4 +242,20 @@ test("prefiltered fuzzy search matches full Levenshtein across >32-char and Unic
 	expect(repeated.exactMatches).toEqual([]);
 	expect(repeated.fuzzyMatches).toEqual([]);
 	expect(performance.now() - t0).toBeLessThan(250);
+
+	// >255 distinct non-ASCII code units before ASCII characters must not wrap
+	// the ASCII id lookup table (Uint16Array vs Uint8Array).
+	const distinctWide = Array.from({ length: 300 }, (_, i) =>
+		String.fromCharCode(0x4e00 + i),
+	).join("");
+	const wideQuery = `${distinctWide}ab`;
+	const mutated = [...wideQuery];
+	for (let i = 0; i < 29; i++) mutated[100 + i * 3] = "\u3042";
+	const wideRes = searchDocument(
+		[{ pageNumber: 1, text: `lead ${mutated.join("")} tail` }],
+		wideQuery,
+		{ threshold: 0.9, limit: 10 },
+	);
+	expect(wideRes.fuzzyMatches).toHaveLength(1);
+	expect(wideRes.fuzzyMatches[0]?.pageNumber).toBe(1);
 });

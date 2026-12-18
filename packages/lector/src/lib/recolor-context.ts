@@ -706,11 +706,35 @@ export function applyContextRecolor(
 		{ fill: makeSlot(initialFill), stroke: makeSlot(initialStroke) },
 	];
 	let styleTop = styleStack[0]!;
+	let trackedCanvasW = target.canvas?.width ?? -1;
+	let trackedCanvasH = target.canvas?.height ?? -1;
+
+	// Resizing a canvas (e.g. `canvas.width = ...`) resets the native 2D context
+	// state back to `#000000` and clears the save/restore stack. Detect that so
+	// shadowed fillStyle/strokeStyle never desync or write stale styles on cleanup.
+	const syncCanvasReset = (self: CanvasRenderingContext2D): boolean => {
+		const canvas = self.canvas;
+		if (!canvas) return false;
+		const w = canvas.width;
+		const h = canvas.height;
+		if (w === trackedCanvasW && h === trackedCanvasH) return false;
+		trackedCanvasW = w;
+		trackedCanvasH = h;
+		const curFill = fillDesc!.get!.call(self);
+		const curStroke = strokeDesc!.get!.call(self);
+		styleStack.length = 1;
+		styleStack[0] = { fill: makeSlot(curFill), stroke: makeSlot(curStroke) };
+		styleTop = styleStack[0]!;
+		clipFlags.length = 1;
+		clipFlags[0] = false;
+		return true;
+	};
 
 	const syncUnderlyingStyle = (
 		self: CanvasRenderingContext2D,
 		isFill: boolean,
 	): string | CanvasGradient | CanvasPattern => {
+		syncCanvasReset(self);
 		const slot = isFill ? styleTop.fill : styleTop.stroke;
 		if (slot.mapped !== slot.orig) {
 			(self as RecolorableContext)[RECOLOR_PAINTED] = true;
@@ -724,12 +748,18 @@ export function applyContextRecolor(
 
 	const restoreUnderlyingStyles = () => {
 		if (!canShadowStyles) return;
-		if (styleTop.fill.applied && styleTop.fill.mapped !== styleTop.fill.orig) {
+		if (syncCanvasReset(target)) return;
+		if (
+			styleTop.fill.applied &&
+			styleTop.fill.mapped !== styleTop.fill.orig &&
+			fillDesc!.get!.call(target) === styleTop.fill.mapped
+		) {
 			fillDesc!.set!.call(target, styleTop.fill.orig);
 		}
 		if (
 			styleTop.stroke.applied &&
-			styleTop.stroke.mapped !== styleTop.stroke.orig
+			styleTop.stroke.mapped !== styleTop.stroke.orig &&
+			strokeDesc!.get!.call(target) === styleTop.stroke.mapped
 		) {
 			strokeDesc!.set!.call(target, styleTop.stroke.orig);
 		}
@@ -746,9 +776,11 @@ export function applyContextRecolor(
 			configurable: true,
 			enumerable: true,
 			get() {
+				syncCanvasReset(this);
 				return (isFill ? styleTop.fill : styleTop.stroke).orig;
 			},
 			set(value: string | CanvasGradient | CanvasPattern) {
+				syncCanvasReset(this);
 				const slot = isFill ? styleTop.fill : styleTop.stroke;
 				if (typeof value === "string") {
 					if (value === slot.orig) return;

@@ -304,6 +304,27 @@ describe("applyContextRecolor", () => {
 		}
 	});
 
+	it("resyncs shadowed styles if the canvas backing store is resized mid-install", () => {
+		const ctx = makeCtx(16);
+		const cleanup = applyContextRecolor(ctx, testMap);
+		ctx.fillStyle = "#ffffff";
+		ctx.fillRect(0, 0, 16, 16);
+		expect(pixel(ctx)).toBe(DARK);
+
+		// Resizing canvas resets native 2D context state back to #000000.
+		ctx.canvas.width = 24;
+		expect(ctx.fillStyle).toBe("#000000");
+		ctx.fillRect(0, 0, 24, 16);
+		expect(pixel(ctx)).toBe(LIGHT);
+
+		// Same-dimension reset before cleanup must not restore the stale pre-reset style.
+		ctx.fillStyle = "#ffffff";
+		ctx.fillRect(0, 0, 24, 16);
+		ctx.canvas.width = 24;
+		cleanup();
+		expect(ctx.fillStyle).toBe("#000000");
+	});
+
 	it("releases temporary canvas backing store after luminosity soft-mask correction", () => {
 		const svgNS = "http://www.w3.org/2000/svg";
 		const svg = document.createElementNS(svgNS, "svg");

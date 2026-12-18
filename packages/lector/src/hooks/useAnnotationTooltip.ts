@@ -91,7 +91,7 @@ export const useAnnotationTooltip = ({
 			return;
 		}
 
-		refs.setReference({
+		refs.setPositionReference({
 			getBoundingClientRect() {
 				const pageRect = pageElement.getBoundingClientRect();
 				let minLeft = Infinity;

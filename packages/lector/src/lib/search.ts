@@ -167,7 +167,7 @@ export function createBoundedDistance(query: string, maxDistance: number) {
 const NON_QUERY_BIGRAM = -0x3fffffff;
 
 interface SlidingFilter {
-	charToIdAscii: Uint8Array;
+	charToIdAscii: Uint16Array;
 	charToIdWide: Map<number, number> | null;
 	qCharCount: Int32Array;
 	uRem: Int32Array;
@@ -190,7 +190,7 @@ function createSlidingFilter(
 	const m = query.length;
 	if (maxDistance <= 0 || maxDistance >= m) return null;
 
-	const charToIdAscii = new Uint8Array(128);
+	const charToIdAscii = new Uint16Array(128);
 	let charToIdWide: Map<number, number> | null = null;
 	const queryIds = new Int32Array(m);
 	let uniqueCount = 0;
