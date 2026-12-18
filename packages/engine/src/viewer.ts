@@ -29,7 +29,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, defaultTextureBudgetMB, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
-import { abandonWhole, abandonWholeSearch, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, EAGER_RACE_MIN, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { buildSortedBounds, findStartxref, imageMaskSpans, mergeXref, nextBoundAfter, type PagePathResources, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -694,15 +694,16 @@ class SeedBlocks {
 	}
 
 	seeds(): [number, Uint8Array][] {
-		return [...this.blocks];
+		return coalesceGranuleRuns(this.blocks);
 	}
 }
 
 /** bytes read at an object's offset: a page dictionary, or a page tree node with its /Kids */
 const OBJECT_BYTES = 4 * 1024;
 const NODE_BYTES = 64 * 1024;
+const latin1Decoder = new TextDecoder("latin1");
 /** maximum bytes read for a single PDF 1.5+ /ObjStm container when its exact span is known */
-const MAX_OBJSTM_BYTES = 256 * 1024;
+const MAX_OBJSTM_BYTES = 1024 * 1024;
 /** a cross-reference table larger than this is left to the workers */
 const MAX_XREF_BYTES = 4 * 1024 * 1024;
 /** maximum combined /Prev and /XRefStm hops followed when assembling a RangeXref */
@@ -717,7 +718,7 @@ function boundedObjectEnd(store: SeedBlocks, offset: number, defaultSize: number
 	if (exact !== null) {
 		const exactClamped = Math.min(length, Math.min(exact, offset + maxSize));
 		// If the complete object already sits in cached granules, never spill past its end into an uncached neighbor granule.
-		if (store.bytes(offset, exactClamped) !== null) return exactClamped;
+		if (store.hasSpan(offset, exactClamped)) return exactClamped;
 		// Otherwise we must go to the network anyway: keep at least `defaultSize` for neighborhood read-ahead,
 		// while expanding up to `exactClamped` when a larger /ObjStm exceeds `defaultSize`.
 		return Math.min(length, Math.max(Math.min(length, offset + defaultSize), exactClamped));
@@ -739,7 +740,7 @@ function cachedCompleteObject(store: SeedBlocks, offset: number, maxBytes: numbe
 	if (cachedEnd <= offset) return null;
 	const slice = store.bytes(offset, Math.min(cachedEnd, limit));
 	if (!slice) return null;
-	const text = new TextDecoder("latin1").decode(slice);
+	const text = latin1Decoder.decode(slice);
 	const endObj = text.indexOf("endobj");
 	if (endObj < 0) return null;
 	const streamIdx = text.indexOf("stream");
@@ -814,7 +815,9 @@ export function coalesceGranuleRuns(blocks: Map<number, Uint8Array>, skip?: Set<
 			j++;
 		}
 		if (j === i + 1) {
-			runs.push([runStart, blocks.get(runStart)!]);
+			// Always return a fresh detached copy so callers transferring run buffers
+			// to workers can never detach granules retained in `blocks` or `dictCache`.
+			runs.push([runStart, blocks.get(runStart)!.slice()]);
 		} else {
 			const merged = new Uint8Array(runEnd - runStart);
 			let off = 0;
@@ -841,7 +844,9 @@ function putDictGranule(dictCache: Map<number, Uint8Array>, start: number, bytes
 		dictCache.set(start, existing);
 		return;
 	}
-	dictCache.set(start, detachGranule(bytes));
+	// Always store an independent copy so dictCache never aliases a store granule
+	// whose backing ArrayBuffer may later be transferred to a worker.
+	dictCache.set(start, bytes.slice());
 	if (dictCache.size > DICT_CACHE_MAX_GRANULES) {
 		const oldest = dictCache.keys().next().value;
 		if (oldest !== undefined) dictCache.delete(oldest);
@@ -922,7 +927,7 @@ export async function prefetchPageFromXref(
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 		},
-		{ fileLength: rangeXref.length, completeXref: rangeXref.completeXref, xrefOffset: rangeXref.startxref, boundaryOffsets: rangeXref.boundaryOffsets },
+		{ fileLength: rangeXref.length, completeXref: rangeXref.completeXref, xrefOffset: rangeXref.startxref, boundaryOffsets: rangeXref.boundaryOffsets, ...(sortedBounds && { sortedBounds }) },
 	);
 	if (signal.aborted || !path) return { runs: [], complete: false };
 	const pageSpans: [number, number][] = [];
@@ -1052,13 +1057,13 @@ async function parseRangeXrefFromStore(store: SeedBlocks, tailStart: number): Pr
 	let hops = 0;
 	let completeXref = true;
 	const seen = new Set<number>([startxref]);
-	// Keep every raw object & xref offset seen across revisions (before mergeXref discards superseded/freed entries)
-	// so inferred stream spans never bridge across dead bytes left behind by incremental saves.
+	// Keep extra object & xref offsets from superseded revisions (before mergeXref discards older/freed entries)
+	// so inferred stream spans never bridge across dead bytes left behind by incremental saves, without duplicating
+	// the primary revision's offsets that `buildSortedBounds` already iterates from `xref.offsets`.
 	const boundaryOffsets: number[] = [startxref];
 	const recordBoundaries = (rev: ParsedXref) => {
 		for (const off of rev.offsets.values()) boundaryOffsets.push(off);
 	};
-	recordBoundaries(xref);
 	const attachHybrid = async (rev: ParsedXref): Promise<ParsedXref> => {
 		if (rev.xrefStm === undefined || seen.has(rev.xrefStm)) return rev;
 		if (hops >= MAX_XREF_HOPS) {
@@ -1200,7 +1205,7 @@ async function prefetchPagePath(
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 		},
-		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets },
+		{ fileLength: store.length, completeXref, xrefOffset: startxref, boundaryOffsets, ...(sortedBounds && { sortedBounds }) },
 	);
 	if (!path) return { whole: null, rangeXref };
 	if (typeof target === "number" && Number.isInteger(target) && target >= 0) rangeXref.pages.add(target);
@@ -1365,10 +1370,25 @@ async function race(
 		},
 		{ once: true },
 	);
-	const eager = length > WHOLE_FILE_MAX;
+	const eager = length > EAGER_RACE_MIN;
+	const farTail = length > WHOLE_FILE_MAX;
 	let viaRanges: Promise<Opened> | null = null;
-	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, eager, credentials));
-	const slow = eager ? Promise.resolve() : new Promise<void>((resolve) => (stream.onSlow = resolve));
+	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, farTail, credentials));
+	const slow = eager
+		? Promise.resolve()
+		: new Promise<void>((resolve) => {
+				stream.onSlow = resolve;
+				if (firstPage && length > 1024 * 1024) {
+					void stream.until(2048).then((ok) => {
+						if (!ok || !stream.onSlow) return;
+						const lin = readLinearization(stream.buf.subarray(0, Math.min(stream.received, 2048)), length);
+						if (lin && lin.firstPageEnd <= length * 0.5) {
+							stream.onSlow = undefined;
+							resolve();
+						}
+					});
+				}
+			});
 	const viaWhole = stream.whole.then((blob): Opened | Promise<Opened> => (blob ? { blob, mode: "whole" } : ranges()));
 	const opened = await Promise.race([slow.then(ranges).catch(() => viaWhole), viaWhole]);
 	if ("blob" in opened) ranging.abort();
@@ -1436,8 +1456,15 @@ async function openRanges(
 	store.add(0, head.buf.slice(0, head.seeded));
 	const seeds = store.seeds();
 	if (rangeXref) for (const [start, bytes] of seeds) markKnownGranules(rangeXref.known, start, bytes.length, length, rangeXref.pages);
-	const sent = new Set(seeds.map(([start]) => start));
-	const late = far ? far.then(() => [...store.blocks].filter(([start]) => !sent.has(start))) : undefined;
+	const sent = new Set<number>();
+	for (const [start, bytes] of seeds) {
+		const end = Math.min(length, start + bytes.length);
+		for (let g = Math.ceil(start / RANGE_GRANULE) * RANGE_GRANULE; g < end; g += RANGE_GRANULE) {
+			if (Math.min(length, g + RANGE_GRANULE) > end) break;
+			sent.add(g);
+		}
+	}
+	const late = far ? far.then(() => coalesceGranuleRuns(store.blocks, sent)) : undefined;
 	return { length, seeds, stream: head, late, ...(rangeXref && { rangeXref }), ...(lazyXrefTailStart !== undefined && { lazyXrefTailStart }) };
 }
 
@@ -1967,6 +1994,18 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			sharedSeeds.push([start, bytes.slice()]);
 			sharedSeedBytes += bytes.byteLength;
 		};
+		const broadcastBlock = (start: number, bytes: Uint8Array, owned: boolean, exclude?: EventTarget | null) => {
+			const targets: Worker[] = [];
+			for (const w of rasterWorkers) {
+				const worker = w();
+				if (worker !== exclude) targets.push(worker);
+			}
+			for (let i = 0; i < targets.length; i++) {
+				const transferable = owned && i === targets.length - 1 && bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength;
+				const data = transferable ? bytes : bytes.slice();
+				targets[i]!.postMessage({ t: "block", start, data }, [data.buffer]);
+			}
+		};
 		// The racing download's prefix keeps seeding the workers, and once complete it is their source.
 		void opening.then(
 			() => {
@@ -1989,10 +2028,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						const chunk = s.buf.subarray(start, upTo);
 						if (rangeXref) markKnownGranules(rangeXref.known, start, chunk.byteLength, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 						recordShared(start, chunk);
-						for (const w of rasterWorkers) {
-							const data = chunk.slice();
-							w().postMessage({ t: "block", start, data }, [data.buffer]);
-						}
+						broadcastBlock(start, chunk, false);
 					};
 					void s.whole.then((b) => b && !destroyed && arrived(b));
 				}
@@ -2001,10 +2037,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					for (const [start, bytes] of seeds) {
 						if (rangeXref) markKnownGranules(rangeXref.known, start, bytes.byteLength, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 						recordShared(start, bytes);
-						for (const w of rasterWorkers) {
-							const data = bytes.slice();
-							w().postMessage({ t: "block", start, data }, [data.buffer]);
-						}
+						broadcastBlock(start, bytes, true);
 					}
 				});
 			},
@@ -2214,7 +2247,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (rangeXref) markKnownGranules(rangeXref.known, ev.data.start, ev.data.data.length, rangeXref.length, rangeXref.pages, rangeXref.knownMax);
 			if (blob) return;
 			recordShared(ev.data.start, ev.data.data);
-			for (const w of rasterWorkers) if (w() !== ev.target) w().postMessage(ev.data);
+			broadcastBlock(ev.data.start, ev.data.data, true, ev.target);
 		};
 		let workerRequests = 0;
 		let workerBytes = 0;
@@ -2921,10 +2954,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					for (const [start, bytes] of runs) {
 						markKnownGranules(target.known, start, bytes.byteLength, target.length, target.pages, target.knownMax);
 						recordShared(start, bytes);
-						for (const w of rasterWorkers) {
-							const data = bytes.slice();
-							w().postMessage({ t: "block", start, data }, [data.buffer]);
-						}
+						broadcastBlock(start, bytes, true);
 					}
 				};
 				void (async () => {
@@ -2935,6 +2965,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						if (cancelled || destroyed || dead || blob || ac.signal.aborted) return;
 						if (!loaded) {
 							lazyXrefTailStart = null;
+							maybeClearSharedSeeds();
 							return;
 						}
 						loaded.rangeXref.knownMax = Math.max(1, Math.floor(urlCacheCap / RANGE_GRANULE));
@@ -2945,6 +2976,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						}
 						rangeXref = loaded.rangeXref;
 						lazyXrefTailStart = null;
+						maybeClearSharedSeeds();
 						activeXref = loaded.rangeXref;
 						broadcastRuns(activeXref, loaded.runs);
 					}

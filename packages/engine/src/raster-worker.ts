@@ -13,7 +13,7 @@ import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMas
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import { estimateSizes, resolveInitialPage } from "./layout";
 import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
-import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
+import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, hintedPageIndices, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { backoffMs, isNetworkError, ONLINE_WAIT_MS, retryableStatus, retryingSync, untilOnline, wait } from "./retry";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
@@ -240,12 +240,12 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 	const page = loadPage(msg.page);
 	const held = pinned.has(msg.page);
 	pinned.add(msg.page);
-	const bmp = P.FPDFBitmap_Create(sw, sh, 1);
+	let bmp = P.FPDFBitmap_Create(sw, sh, 1);
 	rendering = msg.id;
 	cancelled = false;
 	let notes = noteIcons.get(msg.page);
 	if (!notes) noteIcons.set(msg.page, (notes = noteIconIndices(P, page)));
-	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
+	let showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
 	let trapped = false;
 	let noted = false;
 	const finishMemory = () => {
@@ -278,6 +278,10 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (form) P.FPDF_FFLDraw(form, bmp, page, dx, dy, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
 		op = "readPixels";
 		const buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), sw, sh, w, h, r);
+		showNotes?.();
+		showNotes = null;
+		P.FPDFBitmap_Destroy(bmp);
+		bmp = 0;
 		if (msg.bake) {
 			const boxes: number[] = [];
 			if (msg.bake.tone) {
@@ -312,7 +316,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		if (!held) pinned.delete(msg.page);
 		if (!trapped) {
 			showNotes?.();
-			P.FPDFBitmap_Destroy(bmp);
+			if (bmp) P.FPDFBitmap_Destroy(bmp);
 			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
@@ -1085,10 +1089,10 @@ async function renderEagerTile(job: EagerJob) {
 	const page = loadPage(job.page);
 	const held = pinned.has(job.page);
 	pinned.add(job.page);
-	const bmp = P.FPDFBitmap_Create(w, h, 1);
+	let bmp = P.FPDFBitmap_Create(w, h, 1);
 	let notes = noteIcons.get(job.page);
 	if (!notes) noteIcons.set(job.page, (notes = noteIconIndices(P, page)));
-	const showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
+	let showNotes = notes.length ? hideNoteIcons(P, page, notes) : null;
 	let trapped = false;
 	let noted = false;
 	const finishMemory = () => {
@@ -1118,6 +1122,10 @@ async function renderEagerTile(job: EagerJob) {
 		if (form) P.FPDF_FFLDraw(form, bmp, page, 0, 0, pw, ph, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
 		op = "readPixels";
 		const buf = readPixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), w, h, w, h, 1);
+		showNotes?.();
+		showNotes = null;
+		P.FPDFBitmap_Destroy(bmp);
+		bmp = 0;
 		if (job.bake) {
 			const boxes: number[] = [];
 			if (job.bake.tone) {
@@ -1149,7 +1157,7 @@ async function renderEagerTile(job: EagerJob) {
 		if (!held) pinned.delete(job.page);
 		if (!trapped) {
 			showNotes?.();
-			P.FPDFBitmap_Destroy(bmp);
+			if (bmp) P.FPDFBitmap_Destroy(bmp);
 			if (runEpoch === activeEpoch) finishMemory();
 		}
 	}
@@ -1233,18 +1241,7 @@ async function recover(): Promise<boolean> {
 }
 
 function hintedPages(): number[] {
-	const hint = sizeHint;
-	if (!hint) return [];
-	if (hint.all || (hint.maxAll !== undefined && pageCount <= hint.maxAll)) return Array.from({ length: pageCount }, (_, i) => i);
-	const want = new Set<number>();
-	if (pageCount > 0) want.add(0);
-	const around = (p: number) => {
-		for (let i = p - 1; i <= p + 2; i++) if (i >= 0 && i < pageCount) want.add(i);
-	};
-	for (const p of hint.pages) around(Math.min(pageCount - 1, Math.max(0, Math.floor(p))));
-	// Pages of one size are the common case: the fraction maps to a page linearly.
-	if (hint.fraction !== undefined && Number.isFinite(hint.fraction)) around(Math.floor(Math.max(0, Math.min(1, hint.fraction)) * pageCount));
-	return [...want].sort((a, b) => a - b);
+	return hintedPageIndices(sizeHint, pageCount, rangeRead);
 }
 
 function readSizes(msg: Extract<ToRaster, { t: "sizes" }>) {
