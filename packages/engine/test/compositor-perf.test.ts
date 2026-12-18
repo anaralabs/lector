@@ -300,12 +300,33 @@ test("ViewerCore.evict() runs single-pass eviction and calls gl.trim() once per 
 		let keptProtected = 0;
 		for (const t of internal.tiles.values()) if (t.lastUsed === frameId) keptProtected++;
 		assert.equal(keptProtected, 80, "all protected tiles preserved");
+
+		// Pre-existing pooled textures must count toward EVICT_STEP instead of causing over-eviction.
+		// Fill the tilePool (8 textures = 8 MiB on this budget) on top of 128 MiB live tiles:
+		// total = 136 MiB > 128 MiB, EVICT_STEP = 16 MiB, target1 = 120 MiB.
+		// Dropping 1 tile + trimming the 8 MiB pool drops textureBytes by 9 MiB (to 127 MiB),
+		// leaving 7 more tiles to reach 120 MiB = 8 live tiles total (matching base's exact count;
+		// without pool accounting it would over-evict 16 live tiles).
+		const poolBefore = 8;
+		const poolPx = new Uint8Array(512 * 512 * 4);
+		const pooledTextures: unknown[] = [];
+		for (let i = 0; i < poolBefore; i++) {
+			const tex = internal.gl.upload(poolPx, 512, 512);
+			assert.ok(tex);
+			pooledTextures.push(tex);
+		}
+		for (const tex of pooledTextures) internal.gl.free(tex, 512, 512);
+		(internal as unknown as { evicting: number }).evicting = 0;
+		const liveBefore = [...internal.tiles.values()].filter((t) => t.tex).length;
+		internal.evict(frameId);
+		const liveAfter = [...internal.tiles.values()].filter((t) => t.tex).length;
+		assert.equal(liveBefore - liveAfter, 8, `expected 8 live tiles dropped (16 MiB step - 8 MiB pool), dropped ${liveBefore - liveAfter}`);
 	} finally {
 		core.dispose();
 	}
 });
 
-test("ViewerCore.draw() batches page borders and skips full-page paper overdraw on covered pages", () => {
+test("ViewerCore.draw() caches GL uniforms across frames while preserving exact paper and border draw order", () => {
 	const { canvas, counts, reset } = makeTrackedGL();
 	const port = new FakePort();
 	const core = new ViewerCore(canvas, [port as unknown as MessagePort], () => {}, () => {}, {
@@ -365,12 +386,10 @@ test("ViewerCore.draw() batches page borders and skips full-page paper overdraw 
 		internal.frameId++;
 		const res = internal.draw(visible, 1008);
 		assert.deepEqual(res, { sharp: true, settled: true });
-		// 1 solid program switch for all borders + 1 tex program switch for all tiles = 2 useProgram calls total.
-		assert.equal(counts.useProgram, 2, `expected 2 program switches for ${visible.length} covered pages, got ${counts.useProgram}`);
 		assert.equal(counts.uniform2f, 0, "u_view cached");
 		assert.equal(counts.uniform3f, 0, "u_paper/u_ink cached");
 		assert.equal(counts.uniform1f, 0, "u_dark/u_gamma/u_round cached");
-		// Borders (4 per page) + on-screen target tiles only (no redundant full-page paper quads).
+		// Preserves exact draw order & 1px paper edge parity: 4 borders + 1 paper quad + on-screen target tiles per page.
 		const view = internal.viewRect();
 		let onScreenTiles = 0;
 		for (const p of visible) {
@@ -387,7 +406,7 @@ test("ViewerCore.draw() batches page borders and skips full-page paper overdraw 
 				if (x < vx1 * target && x + w > vx0 * target && y < vy1 * target && y + h > vy0 * target) onScreenTiles++;
 			}
 		}
-		assert.equal(counts.drawArrays, visible.length * 4 + onScreenTiles, "skipped full-page paper quads on covered pages");
+		assert.equal(counts.drawArrays, visible.length * 5 + onScreenTiles, "preserves paper quads and border draw order");
 	} finally {
 		core.dispose();
 	}

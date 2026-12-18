@@ -3982,21 +3982,22 @@ export class ViewerCore {
 	 */
 	private evict(frameId: number) {
 		const budget = this.budgetBytes();
-		if (this.gl.textureBytes > budget || this.evicting > 0) this.gl.trim?.();
-		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
-		if (this.gl.textureBytes <= budget) {
+		const startBytes = this.gl.textureBytes;
+		if (startBytes <= this.evicting) this.evicting = 0;
+		if (startBytes <= budget) {
 			if (this.evicting === 0) return;
 		} else if (this.evicting === 0) this.evicting = budget * 0.85;
-		const floor = Math.max(this.evicting, this.gl.textureBytes - EVICT_STEP);
+		const floor = Math.max(this.evicting, startBytes - EVICT_STEP);
 		const target1 = Math.min(floor, budget);
 		// Tiles this frame drew or planned (look-ahead) stay: evicting a planned
 		// tile only makes the next plan request it again.
-		// `this.tiles` is kept in LRU order on draw, so one forward pass visits oldest first;
-		// free() may park 512x512 textures in the pool (counted in textureBytes) or free 2x bytes
-		// for toned 2D tiles, so track minimum freed bytes and trim once after the pass.
+		// Flush pre-existing pooled 512x512 textures once before iterating only when
+		// at least one tile would be dropped — matching base's exact trim-after-first-drop
+		// budget and never over-evicting live tiles by pre-existing pooledBytes.
 		const evictPass = (targetBytes: number, ahead: boolean) => {
 			if (this.gl.textureBytes <= targetBytes) return;
 			let bytes = this.gl.textureBytes;
+			let trimmedPool = false;
 			let dropped = 0;
 			for (const t of this.tiles.values()) {
 				if (bytes <= targetBytes) break;
@@ -4004,11 +4005,17 @@ export class ViewerCore {
 				const before = this.gl.textureBytes;
 				const tileBytes = t.w * t.h * 4;
 				this.dropTile(t);
-				const delta = before - this.gl.textureBytes;
-				bytes -= delta > tileBytes ? delta : tileBytes;
 				dropped++;
+				if (!trimmedPool) {
+					trimmedPool = true;
+					this.gl.trim?.();
+					bytes = this.gl.textureBytes;
+				} else {
+					const delta = before - this.gl.textureBytes;
+					bytes -= delta > tileBytes ? delta : tileBytes;
+				}
 			}
-			if (dropped > 0) this.gl.trim?.();
+			if (dropped > 1) this.gl.trim?.();
 		};
 		evictPass(target1, false);
 		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
@@ -4222,7 +4229,6 @@ export class ViewerCore {
 		const view = this.viewRect();
 		const bakeTag = this.bakeTag();
 		const paperColor: Color = dark ? [paper[0], paper[1], paper[2], 1] : WHITE;
-		// Draw all 1px page borders together before page tiles so WebGL stays on the solid program and alpha blend once per frame instead of toggling program & blend state twice per visible page.
 		for (const p of visible) {
 			const r = this.layout[p]!;
 			const sx = (r.x - this.cam.x) * S;
@@ -4234,13 +4240,7 @@ export class ViewerCore {
 			gl.drawRect(sx - 1, sy + ph, pw + 2, 1, PAGE_EDGE, "alpha");
 			gl.drawRect(sx - 1, sy, 1, ph, PAGE_EDGE, "alpha");
 			gl.drawRect(sx + pw, sy, 1, ph, PAGE_EDGE, "alpha");
-		}
-		for (const p of visible) {
-			const r = this.layout[p]!;
-			const sx = (r.x - this.cam.x) * S;
-			const sy = (r.y - this.cam.y) * S;
-			const pw = r.w * S;
-			const ph = r.h * S;
+			gl.drawRect(sx, sy, pw, ph, paperColor);
 
 			// Visible part of the page in page points, to skip off-screen tiles.
 			const vx0 = view.x0 - r.x;
@@ -4294,11 +4294,6 @@ export class ViewerCore {
 					!this.estimated[p] &&
 					(this.coveredByTarget(p, settledTiles, target, view) || (target <= base && settledTiles.some((t) => t.scale === base)));
 				if (!pageSettled) settled = false;
-			}
-			// Skip the full-page opaque paper quad when opaque target tiles cover the entire visible page area
-			// (avoiding a full-page solid overdraw on fill-bound GPUs and Canvas2D).
-			if (!(covered && start >= 0)) {
-				gl.drawRect(sx, sy, pw, ph, paperColor);
 			}
 			// 2D, at rest: the target tiles go down first and the fallbacks only fill the target's holes, so no pixel is blitted twice.
 			const holes = this.gl.kind === "canvas2d" && !covered && !zooming ? this.targetHoles(p, ready, target, sx, sy, S, view) : null;
@@ -4579,7 +4574,7 @@ export class ViewerCore {
 		const cols = tx1 - tx0;
 		const rows = ty1 - ty0;
 		const need = cols * rows;
-		if (need <= 32) {
+		if (need <= 30) {
 			let mask = 0;
 			for (let i = 0; i < ready.length; i++) {
 				const t = ready[i]!;
@@ -4588,8 +4583,7 @@ export class ViewerCore {
 				const ty = t.y / TILE - ty0;
 				if (tx >= 0 && tx < cols && ty >= 0 && ty < rows) mask |= 1 << (ty * cols + tx);
 			}
-			const full = need === 32 ? -1 : (1 << need) - 1;
-			return mask === full;
+			return mask === (1 << need) - 1;
 		}
 		const have = new Set<number>();
 		for (let i = 0; i < ready.length; i++) {
