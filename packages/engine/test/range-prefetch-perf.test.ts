@@ -29,7 +29,7 @@ export async function load(url, c, n) {
 }
 `;
 register(`data:text/javascript;base64,${Buffer.from(loader).toString("base64")}`);
-const { loadRangeXref, openUrl, prefetchPageFromXref } = (await import("../src/viewer.ts")) as typeof import("../src/viewer.ts");
+const { coalesceGranuleRuns, loadRangeXref, openUrl, prefetchPageFromXref } = (await import("../src/viewer.ts")) as typeof import("../src/viewer.ts");
 
 const MB = 1024 * 1024;
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -508,6 +508,17 @@ test("prefetchPageFromXref parses >256 KiB /ObjStm containers (MAX_OBJSTM_BYTES 
 		for (const [start, cached] of loaded.rangeXref.dictCache) {
 			assert.ok(cached.byteLength > 0, `dictCache granule at ${start} was detached by run buffer transfer`);
 		}
+
+		// Single full-buffer granule in `blocks` must also be copied by coalesceGranuleRuns
+		// so transferring the returned run buffer never detaches the caller's map entry.
+		const single = new Uint8Array(RANGE_GRANULE).fill(7);
+		const singleBlocks = new Map([[32768, single.subarray(0, RANGE_GRANULE)]]);
+		const singleRuns = coalesceGranuleRuns(singleBlocks, new Set(), new Set([32768]));
+		assert.equal(singleRuns.length, 1);
+		const [, singleRunBuf] = singleRuns[0]!;
+		assert.notEqual(singleRunBuf.buffer, single.buffer);
+		structuredClone(singleRunBuf, { transfer: [singleRunBuf.buffer] });
+		assert.equal(singleBlocks.get(32768)!.byteLength, RANGE_GRANULE);
 	} finally {
 		globalThis.fetch = origFetch;
 	}
