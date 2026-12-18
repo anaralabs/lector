@@ -88,14 +88,19 @@ function segmenter(granularity: "word" | "sentence"): SegmenterLike | null {
 }
 
 const median = (xs: number[]) => {
-	if (!xs.length) return 0;
-	const s = [...xs].sort((a, b) => a - b);
-	return s[s.length >> 1]!;
+	const n = xs.length;
+	if (!n) return 0;
+	if (n === 1) return xs[0]!;
+	if (n === 2) return xs[0]! > xs[1]! ? xs[0]! : xs[1]!;
+	const s = xs.slice().sort((a, b) => a - b);
+	return s[n >> 1]!;
 };
 const quantile = (xs: number[], q: number) => {
-	if (!xs.length) return 0;
-	const s = [...xs].sort((a, b) => a - b);
-	return s[Math.min(s.length - 1, Math.floor(q * s.length))]!;
+	const n = xs.length;
+	if (!n) return 0;
+	if (n === 1) return xs[0]!;
+	const s = xs.slice().sort((a, b) => a - b);
+	return s[Math.min(n - 1, Math.floor(q * n))]!;
 };
 const xOverlap = (a: Box, b: Box) => Math.min(a.r, b.r) - Math.max(a.l, b.l);
 
@@ -150,26 +155,62 @@ export class PageLayout {
 	/** Lines sharing a band (superscripts, split runs) form one visual row. */
 	private buildRows() {
 		const { lines, boxes } = this;
+		const heights = new Float64Array(256);
+		let hBuf = heights;
+		const rowHeights: number[] = [];
 		for (let li = 0; li < lines.length; li++) {
 			const L = lines[li]!;
-			const heights: number[] = [];
-			for (let i = L.start; i < L.end; i++) if (this.hasBox(i)) heights.push(boxes[i * 4 + 3]! - boxes[i * 4 + 1]!);
 			const vertical = L.dir === "ttb" || L.dir === "btt";
-			const h = vertical ? L.r - L.l : median(heights) || L.b - L.t;
+			let h: number;
+			if (vertical) {
+				h = L.r - L.l;
+			} else {
+				const span = L.end - L.start;
+				if (span > hBuf.length) {
+					let cap = hBuf.length * 2;
+					while (cap < span) cap *= 2;
+					hBuf = new Float64Array(cap);
+				}
+				let count = 0;
+				let allSame = true;
+				let firstH = 0;
+				for (let i = L.start; i < L.end; i++) {
+					const off = i * 4;
+					const bl = boxes[off]!;
+					const bt = boxes[off + 1]!;
+					const br = boxes[off + 2]!;
+					const bb = boxes[off + 3]!;
+					if (!(br > bl || bb > bt)) continue;
+					const gh = bb - bt;
+					if (count === 0) firstH = gh;
+					else if (gh !== firstH) allSame = false;
+					hBuf[count++] = gh;
+				}
+				if (count === 0) h = L.b - L.t;
+				else if (allSame) h = firstH || L.b - L.t;
+				else {
+					hBuf.subarray(0, count).sort();
+					h = hBuf[count >> 1]! || L.b - L.t;
+				}
+			}
 			const R = this.rows[this.rows.length - 1];
 			if (R && !vertical && !R.ttb && this.joins(R, L, h)) {
 				R.end = L.end;
-				R.l = Math.min(R.l, L.l);
-				R.t = Math.min(R.t, L.t);
-				R.r = Math.max(R.r, L.r);
-				R.b = Math.max(R.b, L.b);
-				if (L.end - L.start > 2) R.h = Math.max(R.h, h);
+				if (L.l < R.l) R.l = L.l;
+				if (L.t < R.t) R.t = L.t;
+				if (L.r > R.r) R.r = L.r;
+				if (L.b > R.b) R.b = L.b;
+				if (L.end - L.start > 2 && h > R.h) R.h = h;
 			} else {
 				this.rows.push({ start: L.start, end: L.end, l: L.l, t: L.t, r: L.r, b: L.b, h, ttb: vertical, rtl: L.dir === "rtl", margin: false, column: -1, para: -1 });
 			}
 			this.rowOfLine[li] = this.rows.length - 1;
 		}
-		this.unit = median(this.rows.filter((r) => !r.ttb && r.end - r.start > 3).map((r) => r.h)) || 10;
+		for (let i = 0; i < this.rows.length; i++) {
+			const r = this.rows[i]!;
+			if (!r.ttb && r.end - r.start > 3) rowHeights.push(r.h);
+		}
+		this.unit = median(rowHeights) || 10;
 	}
 
 	private joins(R: Row, L: LayoutLine, h: number) {
@@ -286,10 +327,89 @@ export class PageLayout {
 		const rows = this.rows;
 		for (let i = 0; i < rows.length; i++) if (!rows[i]!.ttb && !rows[i]!.margin) body.push(i);
 		const blocks: number[][] = [];
-		this.cut(body, blocks);
+		if (body.length > 0) {
+			const byX = body.slice().sort((a, b) => rows[a]!.l - rows[b]!.l);
+			const byY = body.slice().sort((a, b) => rows[a]!.t - rows[b]!.t);
+			const tag = new Int32Array(rows.length);
+			let tagGen = 0;
+			const xMin = this.unit * 0.8;
+			const yMin = this.unit * 0.5;
+			const cutPresorted = (ids: number[], sx: number[], sy: number[], depth: number) => {
+				const len = ids.length;
+				if (len <= 1 || depth > 64) {
+					if (len) blocks.push(ids);
+					return;
+				}
+				// Try vertical gutter split (by row.l / row.r), then horizontal gap split (by row.t / row.b).
+				let reach = -Infinity;
+				let best = -1;
+				let width = xMin;
+				for (let k = 0; k < len; k++) {
+					const r = rows[sx[k]!]!;
+					if (k > 0 && r.l - reach > width) {
+						width = r.l - reach;
+						best = k;
+					}
+					if (r.r > reach) reach = r.r;
+				}
+				let splitX = true;
+				if (best < 0) {
+					splitX = false;
+					reach = -Infinity;
+					width = yMin;
+					for (let k = 0; k < len; k++) {
+						const r = rows[sy[k]!]!;
+						if (k > 0 && r.t - reach > width) {
+							width = r.t - reach;
+							best = k;
+						}
+						if (r.b > reach) reach = r.b;
+					}
+				}
+				if (best < 0) {
+					blocks.push(ids);
+					return;
+				}
+				const src = splitX ? sx : sy;
+				const g = ++tagGen;
+				for (let k = 0; k < best; k++) tag[src[k]!] = g;
+				const leftIds: number[] = [];
+				const rightIds: number[] = [];
+				for (let k = 0; k < len; k++) {
+					const id = ids[k]!;
+					if (tag[id] === g) leftIds.push(id);
+					else rightIds.push(id);
+				}
+				const leftX: number[] = splitX ? sx.slice(0, best) : [];
+				const rightX: number[] = splitX ? sx.slice(best) : [];
+				if (!splitX) {
+					for (let k = 0; k < len; k++) {
+						const id = sx[k]!;
+						if (tag[id] === g) leftX.push(id);
+						else rightX.push(id);
+					}
+				}
+				const leftY: number[] = splitX ? [] : sy.slice(0, best);
+				const rightY: number[] = splitX ? [] : sy.slice(best);
+				if (splitX) {
+					for (let k = 0; k < len; k++) {
+						const id = sy[k]!;
+						if (tag[id] === g) leftY.push(id);
+						else rightY.push(id);
+					}
+				}
+				cutPresorted(leftIds, leftX, leftY, depth + 1);
+				cutPresorted(rightIds, rightX, rightY, depth + 1);
+			};
+			cutPresorted(body, byX, byY, 0);
+		}
 		const boxes = blocks.map((ids) => this.union(ids));
 		const n = boxes.length;
-		if (n > 0) {
+		if (n === 1) {
+			const g = boxes[0]!;
+			const c = this.columns.push({ l: g.l, t: g.t, r: g.r, b: g.b, margin: false }) - 1;
+			for (const id of blocks[0]!) rows[id]!.column = c;
+		} else if (n > 1) {
 			const same = (a: Box, b: Box) => {
 				const minW = Math.min(a.r - a.l, b.r - b.l);
 				return minW > 0 && xOverlap(a, b) >= 0.5 * minW;
@@ -574,10 +694,84 @@ export class PageLayout {
 			const assigned = makeMaxBTree();
 			const curTTree = makeMaxBTree();
 
+			// Maintain currently-open non-overlapping columns sorted by `l` in a simple treap (O(log C) range query/replace,
+			// avoiding O(C) `open.splice()` shifts on wide multi-column layouts).
+			// Pool capacity allows multiple re-insertions of kept boundary nodes across n steps (grows dynamically if needed).
+			let openCap = Math.max(16, n * 4 + 8);
+			let openL = new Int32Array(openCap);
+			let openR = new Int32Array(openCap);
+			let openPrio = new Uint32Array(openCap);
+			let openVal = new Int32Array(openCap);
+			let openRoot = 0;
+			let openPool = 0;
+			let rngState = 0x9e3779b9;
+			const allocOpen = (c: number) => {
+				const u = ++openPool;
+				if (u >= openCap) {
+					openCap *= 2;
+					const growI = (a: Int32Array) => {
+						const b = new Int32Array(openCap);
+						b.set(a);
+						return b;
+					};
+					openL = growI(openL);
+					openR = growI(openR);
+					openVal = growI(openVal);
+					const nextP = new Uint32Array(openCap);
+					nextP.set(openPrio);
+					openPrio = nextP;
+				}
+				openVal[u] = c;
+				openL[u] = 0;
+				openR[u] = 0;
+				rngState ^= rngState << 13;
+				rngState ^= rngState >>> 17;
+				rngState ^= rngState << 5;
+				openPrio[u] = rngState >>> 0;
+				return u;
+			};
+			const mergeTreap = (a: number, b: number): number => {
+				if (!a) return b;
+				if (!b) return a;
+				if (openPrio[a]! > openPrio[b]!) {
+					openR[a] = mergeTreap(openR[a]!, b);
+					return a;
+				}
+				openL[b] = mergeTreap(a, openL[b]!);
+				return b;
+			};
+			const splitByRightLE = (u: number, x: number): [number, number] => {
+				if (!u) return [0, 0];
+				if (cols[openVal[u]!]!.r <= x) {
+					const [a, b] = splitByRightLE(openR[u]!, x);
+					openR[u] = a;
+					return [u, b];
+				}
+				const [a, b] = splitByRightLE(openL[u]!, x);
+				openL[u] = b;
+				return [a, u];
+			};
+			const splitByLeftLT = (u: number, x: number): [number, number] => {
+				if (!u) return [0, 0];
+				if (cols[openVal[u]!]!.l < x) {
+					const [a, b] = splitByLeftLT(openR[u]!, x);
+					openR[u] = a;
+					return [u, b];
+				}
+				const [a, b] = splitByLeftLT(openL[u]!, x);
+				openL[u] = b;
+				return [a, u];
+			};
+			const collectTreap = (u: number, out: number[]) => {
+				if (!u) return;
+				collectTreap(openL[u]!, out);
+				out.push(openVal[u]!);
+				collectTreap(openR[u]!, out);
+			};
+
 			// Top-down assignment: stack each block onto the closest compatible open column above it,
 			// refusing merges whose combined box would swallow another column or an intervening future block.
 			const cols: { l: number; t: number; r: number; b: number; li: number; ri: number; span: number }[] = [];
-			const open: number[] = [];
 			const blockCol = new Int32Array(n).fill(-1);
 			let curT = -Infinity;
 			const sameTCols: number[] = [];
@@ -585,6 +779,8 @@ export class PageLayout {
 			let sameTGen = 1;
 			const hasOtherCol = (li: number, ri: number, minB: number, mb: number, excludeCol: number) =>
 				li < ri && (assigned.maxOther(li, ri, excludeCol) > minB || (mb > curT && curTTree.maxOther(li, ri, excludeCol) > minB));
+			const candCols: number[] = [];
+			const keptCols: number[] = [];
 
 			for (let p = 0; p < n; p++) {
 				const i = yOrder[p]!;
@@ -604,15 +800,16 @@ export class PageLayout {
 				}
 				if (bi.b > bi.t && bi.r > bi.l) popFuture(i, p);
 
-				const lo = lowerBound(open.length, (m) => cols[open[m]!]!.r <= bi.l);
-				let end = lo;
-				while (end < open.length && cols[open[end]!]!.l < bi.r) end++;
+				const [leftTree, geTree] = splitByRightLE(openRoot, bi.l);
+				const [midTree, rightTree] = splitByLeftLT(geTree, bi.r);
+				candCols.length = 0;
+				collectTreap(midTree, candCols);
 
 				let best = -1;
 				let bestGap = Infinity;
-				if (bi.b > bi.t || end - lo <= 2) {
-					for (let oi = lo; oi < end; oi++) {
-						const c = open[oi]!;
+				if (bi.b > bi.t || candCols.length <= 2) {
+					for (let oi = 0; oi < candCols.length; oi++) {
+						const c = candCols[oi]!;
 						const col = cols[c]!;
 						if (col.span !== sp || !same(col, bi) || (sp && !sameSpanWidth(col, bi)) || sideBySide(col, bi)) continue;
 						const mlLi = Math.min(col.li, biLi);
@@ -633,15 +830,19 @@ export class PageLayout {
 				if (best < 0) {
 					best = cols.push({ l: bi.l, t: bi.t, r: bi.r, b: bi.b, li: biLi, ri: biRi, span: sp }) - 1;
 					if (bi.b > bi.t) {
-						const kept: number[] = [];
-						for (let oi = lo; oi < end; oi++) {
-							const c = open[oi]!;
-							if (!(bi.r > cols[c]!.l && bi.l < cols[c]!.r)) kept.push(c);
+						keptCols.length = 0;
+						for (let oi = 0; oi < candCols.length; oi++) {
+							const c = candCols[oi]!;
+							if (!(bi.r > cols[c]!.l && bi.l < cols[c]!.r)) keptCols.push(c);
 						}
-						kept.splice(lowerBound(kept.length, (k) => cols[kept[k]!]!.l < bi.l), 0, best);
-						open.splice(lo, end - lo, ...kept);
-					} else if (lo === end) {
-						open.splice(lo, 0, best);
+						keptCols.splice(lowerBound(keptCols.length, (k) => cols[keptCols[k]!]!.l < bi.l), 0, best);
+						let rebuilt = 0;
+						for (let k = 0; k < keptCols.length; k++) rebuilt = mergeTreap(rebuilt, allocOpen(keptCols[k]!));
+						openRoot = mergeTreap(mergeTreap(leftTree, rebuilt), rightTree);
+					} else if (candCols.length === 0) {
+						openRoot = mergeTreap(mergeTreap(leftTree, allocOpen(best)), rightTree);
+					} else {
+						openRoot = mergeTreap(mergeTreap(leftTree, midTree), rightTree);
 					}
 				} else {
 					const col = cols[best]!;
@@ -653,17 +854,24 @@ export class PageLayout {
 					col.li = Math.min(col.li, biLi);
 					col.ri = Math.max(col.ri, biRi);
 					if (bi.b > bi.t || widened) {
-						let wEnd = end;
-						while (wEnd < open.length && cols[open[wEnd]!]!.l < col.r) wEnd++;
-						let wStart = lo;
-						while (wStart > 0 && cols[open[wStart - 1]!]!.r > col.l) wStart--;
-						const kept: number[] = [];
-						for (let oi = wStart; oi < wEnd; oi++) {
-							const c = open[oi]!;
-							if (c === best || !(col.r > cols[c]!.l && col.l < cols[c]!.r)) kept.push(c);
+						const [wLeft, extraL] = splitByRightLE(leftTree, col.l);
+						const [extraR, wRight] = splitByLeftLT(rightTree, col.r);
+						keptCols.length = 0;
+						collectTreap(extraL, keptCols);
+						for (let oi = 0; oi < candCols.length; oi++) keptCols.push(candCols[oi]!);
+						collectTreap(extraR, keptCols);
+						let write = 0;
+						for (let oi = 0; oi < keptCols.length; oi++) {
+							const c = keptCols[oi]!;
+							if (c === best || !(col.r > cols[c]!.l && col.l < cols[c]!.r)) keptCols[write++] = c;
 						}
-						kept.sort((a, b) => cols[a]!.l - cols[b]!.l);
-						open.splice(wStart, wEnd - wStart, ...kept);
+						keptCols.length = write;
+						if (keptCols.length > 1) keptCols.sort((a, b) => cols[a]!.l - cols[b]!.l);
+						let rebuilt = 0;
+						for (let k = 0; k < keptCols.length; k++) rebuilt = mergeTreap(rebuilt, allocOpen(keptCols[k]!));
+						openRoot = mergeTreap(mergeTreap(wLeft, rebuilt), wRight);
+					} else {
+						openRoot = mergeTreap(mergeTreap(leftTree, midTree), rightTree);
 					}
 				}
 				const finalCol = cols[best]!;
@@ -720,53 +928,55 @@ export class PageLayout {
 		return box;
 	}
 
-	/** Recursive XY-cut: split at the widest vertical gutter, else at the widest horizontal gap. */
-	private cut(ids: number[], out: number[][], depth = 0) {
-		if (ids.length <= 1 || depth > 64) {
-			if (ids.length) out.push(ids);
-			return;
-		}
-		const rows = this.rows;
-		const split = (lo: (r: Row) => number, hi: (r: Row) => number, min: number) => {
-			const sorted = [...ids].sort((a, b) => lo(rows[a]!) - lo(rows[b]!));
-			let reach = -Infinity;
-			let best = -1;
-			let width = min;
-			for (let k = 0; k < sorted.length; k++) {
-				const r = rows[sorted[k]!]!;
-				if (k > 0 && lo(r) - reach > width) {
-					width = lo(r) - reach;
-					best = k;
-				}
-				reach = Math.max(reach, hi(r));
-			}
-			return best < 0 ? null : [sorted.slice(0, best), sorted.slice(best)];
-		};
-		const parts =
-			split((r) => r.l, (r) => r.r, this.unit * 0.8) ?? split((r) => r.t, (r) => r.b, this.unit * 0.5);
-		if (!parts) {
-			out.push(ids);
-			return;
-		}
-		for (const part of parts) this.cut(part.sort((a, b) => a - b), out, depth + 1);
-	}
-
 	/** Paragraphs from line geometry (gaps, indents, short lines, size changes), never across columns. */
 	private buildParagraphs() {
 		const { rows } = this;
-		const stats = this.columns.map((_, c) => {
-			const own = rows.filter((r) => r.column === c && !r.ttb);
-			const pitches: number[] = [];
-			let prev: Row | null = null;
-			for (const r of own) {
-				if (prev && r.t > prev.t) pitches.push(r.t - prev.t);
-				prev = r;
+		const colCount = this.columns.length;
+		// Bucket rows by column in a single O(R) pass instead of O(C * R) repeated filters.
+		const colRows: Row[][] = Array.from({ length: colCount }, () => []);
+		for (let i = 0; i < rows.length; i++) {
+			const r = rows[i]!;
+			if (!r.ttb && r.column >= 0) colRows[r.column]!.push(r);
+		}
+		const stats: { left: number; right: number; pitch: number; justified: boolean }[] = new Array(colCount);
+		const fullTol = this.unit * 1.5;
+		for (let c = 0; c < colCount; c++) {
+			const own = colRows[c]!;
+			const len = own.length;
+			if (len === 0) {
+				stats[c] = { left: 0, right: 0, pitch: 0, justified: false };
+				continue;
 			}
-			const left = quantile(own.map((r) => r.l), 0.2);
-			const right = quantile(own.map((r) => r.r), 0.8);
-			const full = own.filter((r) => right - r.r < this.unit * 1.5).length;
-			return { left, right, pitch: pitches.length >= 3 ? median(pitches) : 0, justified: own.length >= 3 && full >= own.length * 0.6 };
-		});
+			if (len === 1) {
+				const r0 = own[0]!;
+				stats[c] = { left: r0.l, right: r0.r, pitch: 0, justified: false };
+				continue;
+			}
+			const pitches: number[] = [];
+			const ls = new Float64Array(len);
+			const rs = new Float64Array(len);
+			let prevT = own[0]!.t;
+			ls[0] = own[0]!.l;
+			rs[0] = own[0]!.r;
+			for (let k = 1; k < len; k++) {
+				const r = own[k]!;
+				if (r.t > prevT) pitches.push(r.t - prevT);
+				prevT = r.t;
+				ls[k] = r.l;
+				rs[k] = r.r;
+			}
+			ls.sort();
+			rs.sort();
+			const left = ls[Math.min(len - 1, Math.floor(0.2 * len))]!;
+			const right = rs[Math.min(len - 1, Math.floor(0.8 * len))]!;
+			let full = 0;
+			if (len >= 3) {
+				for (let k = 0; k < len; k++) {
+					if (right - own[k]!.r < fullTol) full++;
+				}
+			}
+			stats[c] = { left, right, pitch: pitches.length >= 3 ? median(pitches) : 0, justified: len >= 3 && full >= len * 0.6 };
+		}
 		let first = 0;
 		for (let k = 0; k < rows.length; k++) {
 			const B = rows[k]!;
@@ -1055,12 +1265,35 @@ export class PageLayout {
 
 type Span = { from: number; to: number; word: boolean };
 
+const isWsUnit = (c: number) =>
+	c === 0x20 ||
+	(c >= 0x09 && c <= 0x0d) ||
+	c === 0xa0 ||
+	c === 0xfeff ||
+	(c >= 0x2000 && c <= 0x200a) ||
+	c === 0x2028 ||
+	c === 0x2029 ||
+	c === 0x202f ||
+	c === 0x205f ||
+	c === 0x3000 ||
+	c === 0x1680;
+
+const LOWER_WORD_START = /^\p{Ll}+(?=[\s,;:]|$)/u;
+const PERIOD_END = /\.["'”’)\]]*$/u;
+const LEAD_PUNCT = /^[("'“‘[]+/u;
+const TRAIL_PUNCT = /["'”’)\]]+$/u;
+const MULTI_INITIAL = /^(?:\p{L}\.){2,}$/u;
+const SINGLE_INITIAL = /^\p{Lu}\.$/u;
+const INITIAL_OPT_COMMA = /^\p{Lu}\.,?$/u;
+const TITLE_WORD = /^\p{Lu}\p{Ll}/u;
+const UPPER_START = /^\p{Lu}/u;
+
 /** Unicode sentence breaks, repaired for scholarly prose. */
 function fixSentences(text: string, raw: Span[]) {
 	const merged: Span[] = [];
 	for (const s of raw) {
 		const prev = merged[merged.length - 1];
-		if (prev && joinsSentence(text.slice(prev.from, prev.to), text.slice(s.from, s.to))) prev.to = s.to;
+		if (prev && joinsSentenceRange(text, prev.from, prev.to, s.from, s.to)) prev.to = s.to;
 		else merged.push({ ...s });
 	}
 	const out: Span[] = [];
@@ -1069,10 +1302,11 @@ function fixSentences(text: string, raw: Span[]) {
 		// "growth. [12] Next": the citation belongs to the sentence before it
 		const m = prev ? CITATION.exec(text.slice(s.from, s.to)) : null;
 		if (prev && m) {
-			const rest = text.slice(s.from + m[0].length, s.to).trimStart();
-			if (!rest || /^\p{Lu}/u.test(rest)) {
+			let restStart = s.from + m[0].length;
+			while (restStart < s.to && isWsUnit(text.charCodeAt(restStart))) restStart++;
+			if (restStart >= s.to || UPPER_START.test(text.slice(restStart, Math.min(s.to, restStart + 4)))) {
 				prev.to = s.from + m[0].length;
-				if (rest) out.push({ from: prev.to, to: s.to, word: false });
+				if (restStart < s.to) out.push({ from: prev.to, to: s.to, word: false });
 				continue;
 			}
 		}
@@ -1090,7 +1324,7 @@ function splitMissed(text: string, s: Span): Span[] {
 	for (let m = re.exec(body); m; m = re.exec(body)) {
 		const cut = s.from + m.index + m[0].length;
 		const stop = s.from + m.index + m[0].search(/[.!?]/) + 1;
-		if (joinsSentence(text.slice(from, stop), text.slice(cut, s.to))) continue;
+		if (joinsSentenceRange(text, from, stop, cut, s.to)) continue;
 		out.push({ from, to: cut, word: false });
 		from = cut;
 	}
@@ -1098,27 +1332,59 @@ function splitMissed(text: string, s: Span): Span[] {
 	return out;
 }
 
-function joinsSentence(prev: string, next: string) {
-	const p = prev.trimEnd();
-	const n = next.trimStart();
-	if (!p || !n) return true;
-	if (!TERMINAL.test(p)) return true;
+const isTrailClose = (c: number) =>
+	isWsUnit(c) || c === 0x22 || c === 0x27 || c === 0x201d || c === 0x2019 || c === 0x00bb || c === 0x29 || c === 0x5d;
+const isTerminalChar = (c: number) =>
+	c === 0x2e || c === 0x21 || c === 0x3f || c === 0x2026 || c === 0x203d || c === 0x3002 || c === 0xff01 || c === 0xff1f;
+
+/** Checks whether `[pFrom, pTo)` and `[nFrom, nTo)` belong to the same sentence in O(1) slice length (last 2 words of prev, first word of next). */
+function joinsSentenceRange(text: string, pFrom: number, pTo: number, nFrom: number, nTo: number): boolean {
+	let pe = pTo;
+	while (pe > pFrom && isWsUnit(text.charCodeAt(pe - 1))) pe--;
+	let ns = nFrom;
+	while (ns < nTo && isWsUnit(text.charCodeAt(ns))) ns++;
+	if (pe <= pFrom || ns >= nTo) return true;
+
+	// Exact equivalent of `TERMINAL.test(p)` without slicing `p`: skip trailing `[\s"'”’»)\]]*`, require `[.!?…‽。！？]`.
+	let termIdx = pe - 1;
+	while (termIdx >= pFrom && isTrailClose(text.charCodeAt(termIdx))) termIdx--;
+	if (termIdx < pFrom || !isTerminalChar(text.charCodeAt(termIdx))) return true;
+
+	// Extract first whitespace-delimited token of `next`.
+	let nwEnd = ns;
+	while (nwEnd < nTo && !isWsUnit(text.charCodeAt(nwEnd))) nwEnd++;
+	const nextFirst = text.slice(ns, nwEnd);
 	// a plain lowercase word never starts a sentence (but "c-Myc", "p53", "mRNA" may)
-	if (/^\p{Ll}+(?=[\s,;:]|$)/u.test(n)) return true;
-	if (!/\.["'”’)\]]*$/u.test(p)) return false;
-	const words = p.split(/\s+/);
-	const token = words[words.length - 1]!.replace(/^[("'“‘[]+/u, "").replace(/["'”’)\]]+$/u, "");
+	if (LOWER_WORD_START.test(nextFirst)) return true;
+
+	// Extract last whitespace-delimited token of `prev`.
+	let w1s = pe;
+	while (w1s > pFrom && !isWsUnit(text.charCodeAt(w1s - 1))) w1s--;
+	const lastWord = text.slice(w1s, pe);
+	if (!PERIOD_END.test(lastWord)) return false;
+
+	const token = lastWord.replace(LEAD_PUNCT, "").replace(TRAIL_PUNCT, "");
 	const bare = token.slice(0, -1).toLowerCase();
 	if (ABBREVIATIONS.has(bare)) return true;
 	// i.e., e.g., U.S.
-	if (/^(?:\p{L}\.){2,}$/u.test(token)) return true;
+	if (MULTI_INITIAL.test(token)) return true;
 	// initials: "J. R. Tolkien", "A. Author and B. Writer", "Smith, J. Doe"
-	if (/^\p{Lu}\.$/u.test(token)) {
-		const before = words[words.length - 2];
-		const after = n.split(/\s+/);
-		const initial = (w = "") => /^\p{Lu}\.,?$/u.test(w);
-		if (initial(before) || initial(after[0])) return true;
-		if (/^\p{Lu}\p{Ll}/u.test(after[0] ?? "") && (before === undefined || before.endsWith(",") || before === "and" || before === "&")) return true;
+	if (SINGLE_INITIAL.test(token)) {
+		let before: string | undefined;
+		if (w1s > pFrom) {
+			let w2e = w1s;
+			while (w2e > pFrom && isWsUnit(text.charCodeAt(w2e - 1))) w2e--;
+			if (w2e === pFrom) {
+				before = "";
+			} else {
+				let w2s = w2e;
+				while (w2s > pFrom && !isWsUnit(text.charCodeAt(w2s - 1))) w2s--;
+				before = text.slice(w2s, w2e);
+			}
+		}
+		const initial = (w = "") => INITIAL_OPT_COMMA.test(w);
+		if (initial(before) || initial(nextFirst)) return true;
+		if (TITLE_WORD.test(nextFirst) && (before === undefined || before.endsWith(",") || before === "and" || before === "&")) return true;
 	}
 	return false;
 }

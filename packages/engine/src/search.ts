@@ -90,25 +90,56 @@ function foldChar(ch: string, matchDiacritics: boolean, prevFoldable: boolean): 
 	return ch.toLowerCase();
 }
 
-function foldCore(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation">, buildMap: boolean): Haystack {
+export interface FoldScratch {
+	map: Int32Array;
+	len: number;
+}
+
+const MAX_REUSABLE_OUT = 65536;
+let sharedOutCodes = new Uint16Array(8192);
+
+function foldCore(
+	codes: Uint32Array,
+	options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation">,
+	buildMap: boolean,
+	scratch?: FoldScratch,
+): Haystack {
 	const matchDiacritics = options.matchDiacritics !== false;
 	const ignoreHyphenation = !!options.ignoreHyphenation;
 	const n = codes.length;
 	let cap = n > 0 ? n : 0;
-	let outCodes = new Uint16Array(cap);
-	let map = buildMap ? new Int32Array(cap) : null;
+	let outCodes: Uint16Array;
+	if (cap <= sharedOutCodes.length) {
+		outCodes = sharedOutCodes;
+		cap = sharedOutCodes.length;
+	} else if (cap <= MAX_REUSABLE_OUT) {
+		let next = sharedOutCodes.length;
+		while (next < cap) next *= 2;
+		sharedOutCodes = new Uint16Array(Math.min(MAX_REUSABLE_OUT, next));
+		outCodes = sharedOutCodes;
+		cap = outCodes.length;
+	} else {
+		outCodes = new Uint16Array(cap);
+	}
+	let map: Int32Array | null;
+	if (scratch) {
+		if (scratch.map.length < cap) scratch.map = new Int32Array(cap);
+		map = scratch.map;
+	} else {
+		map = buildMap ? new Int32Array(cap) : null;
+	}
 	let outLen = 0;
-	const ensure = (extra: number) => {
-		const need = outLen + extra;
-		if (need <= cap) return;
+	const grow = (need: number) => {
 		const nextCap = Math.max(need, cap ? cap * 2 : 16);
 		const nextOut = new Uint16Array(nextCap);
 		nextOut.set(outCodes.subarray(0, outLen));
 		outCodes = nextOut;
+		if (nextCap <= MAX_REUSABLE_OUT) sharedOutCodes = nextOut;
 		if (map) {
 			const nextMap = new Int32Array(nextCap);
 			nextMap.set(map.subarray(0, outLen));
 			map = nextMap;
+			if (scratch) scratch.map = nextMap;
 		}
 		cap = nextCap;
 	};
@@ -117,76 +148,142 @@ function foldCore(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacrit
 	for (let i = 0; i < n; i++) {
 		const c = codes[i]!;
 		// Fast ASCII + Fullwidth ASCII (U+FF01..U+FF5E) path: avoids String.fromCodePoint, regexes, QUOTES lookup and toLowerCase().
-		const ac = c >= 0xff01 && c <= 0xff5e ? c - 0xfee0 : c;
+		const ac = c < 0x80 ? c : c >= 0xff01 && c <= 0xff5e ? c - 0xfee0 : c;
 		if (ac < 0x80) {
-			if (ac === 0x02) {
-				prevFoldable = false;
-				continue; // PDFium line-end hyphen marker
+			if (ac > 0x20) {
+				if (ignoreHyphenation && ac === 0x2d) {
+					const j = hyphenBreakNext(codes, i);
+					if (j >= 0) {
+						i = j - 1;
+						continue;
+					}
+				}
+				const mapped = ac >= 0x41 && ac <= 0x5a ? ac + 32 : ac === 0x60 ? 0x27 : ac;
+				prevFoldable = (ac >= 0x41 && ac <= 0x5a) || (ac >= 0x61 && ac <= 0x7a);
+				space = false;
+				if (outLen >= cap) grow(outLen + 1);
+				outCodes[outLen] = mapped;
+				if (map !== null) map[outLen] = i;
+				outLen++;
+				continue;
 			}
-			if (ac === 0 || ac === 0x20 || ac === 0x0a || ac === 0x0d || ac === 0x09 || ac === 0x0c || ac === 0x0b) {
+			if (ac === 0x20 || ac === 0x0a || ac === 0x0d || ac === 0 || ac === 0x09 || ac === 0x0c || ac === 0x0b) {
 				if (!space && outLen > 0) {
-					ensure(1);
+					if (outLen >= cap) grow(outLen + 1);
 					outCodes[outLen] = 0x20;
-					if (map) map[outLen] = i;
+					if (map !== null) map[outLen] = i;
 					outLen++;
 				}
 				space = true;
 				continue;
 			}
-			if (ignoreHyphenation && ac === 0x2d) {
+			if (ac === 0x02) {
+				prevFoldable = false;
+				continue; // PDFium line-end hyphen marker
+			}
+			prevFoldable = false;
+			space = false;
+			if (outLen >= cap) grow(outLen + 1);
+			outCodes[outLen] = ac;
+			if (map !== null) map[outLen] = i;
+			outLen++;
+			continue;
+		}
+		// Fast non-ASCII common PDF code points (NBSP, soft hyphen, ZWSP/BOM, typographic quotes/dashes, ligatures).
+		if (c === 0x00a0) {
+			if (!space && outLen > 0) {
+				if (outLen >= cap) grow(outLen + 1);
+				outCodes[outLen] = 0x20;
+				if (map !== null) map[outLen] = i;
+				outLen++;
+			}
+			space = true;
+			continue;
+		}
+		if (c === 0x00ad || c === 0x200b || c === 0xfeff) {
+			prevFoldable = false;
+			continue;
+		}
+		if (c >= 0x2010 && c <= 0x2014) {
+			if (ignoreHyphenation && c === 0x2010) {
 				const j = hyphenBreakNext(codes, i);
 				if (j >= 0) {
 					i = j - 1;
 					continue;
 				}
 			}
-			const mapped = ac === 0x60 ? 0x27 : ac >= 0x41 && ac <= 0x5a ? ac + 32 : ac;
-			prevFoldable = (ac >= 0x41 && ac <= 0x5a) || (ac >= 0x61 && ac <= 0x7a);
+			prevFoldable = false;
 			space = false;
-			ensure(1);
-			outCodes[outLen] = mapped;
-			if (map) map[outLen] = i;
+			if (outLen >= cap) grow(outLen + 1);
+			outCodes[outLen] = 0x2d;
+			if (map !== null) map[outLen] = i;
 			outLen++;
 			continue;
 		}
-		// Strip zero-width invisible format markers (ZWSP, BOM/ZWNBSP) before SPACE.test so U+FEFF never inserts a space mid-token.
-		if (isZeroWidth(c)) {
+		if (c === 0x2212) {
 			prevFoldable = false;
+			space = false;
+			if (outLen >= cap) grow(outLen + 1);
+			outCodes[outLen] = 0x2d;
+			if (map !== null) map[outLen] = i;
+			outLen++;
+			continue;
+		}
+		if (c >= 0x2018 && c <= 0x201f) {
+			prevFoldable = false;
+			space = false;
+			if (outLen >= cap) grow(outLen + 1);
+			outCodes[outLen] = c <= 0x201b ? 0x27 : 0x22;
+			if (map !== null) map[outLen] = i;
+			outLen++;
+			continue;
+		}
+		if (c >= 0xfb00 && c <= 0xfb06) {
+			const lig = LIGATURES[c - 0xfb00]!;
+			if (!matchDiacritics) prevFoldable = true;
+			space = false;
+			if (outLen + lig.length > cap) grow(outLen + lig.length);
+			for (let k = 0; k < lig.length; k++) {
+				outCodes[outLen] = lig.charCodeAt(k);
+				if (map !== null) map[outLen] = i;
+				outLen++;
+			}
 			continue;
 		}
 		const ch = String.fromCodePoint(c);
 		if (SPACE.test(ch)) {
 			if (!space && outLen > 0) {
-				ensure(1);
+				if (outLen >= cap) grow(outLen + 1);
 				outCodes[outLen] = 0x20;
-				if (map) map[outLen] = i;
+				if (map !== null) map[outLen] = i;
 				outLen++;
 			}
 			space = true;
 			continue;
 		}
-		if (ignoreHyphenation && c === 0x2010) {
-			const j = hyphenBreakNext(codes, i);
-			if (j >= 0) {
-				i = j - 1;
-				continue;
-			}
-		}
 		const folded = foldChar(ch, matchDiacritics, prevFoldable);
 		if (!matchDiacritics && !MARK.test(ch)) prevFoldable = FOLDABLE.test(ch);
 		if (!folded) continue;
 		space = false;
-		ensure(folded.length);
+		if (outLen + folded.length > cap) grow(outLen + folded.length);
 		for (let k = 0; k < folded.length; k++) {
 			outCodes[outLen] = folded.charCodeAt(k);
-			if (map) map[outLen] = i;
+			if (map !== null) map[outLen] = i;
 			outLen++;
 		}
 	}
 	// Chunked String.fromCharCode avoids call-stack limits on very dense pages.
 	let text = "";
-	for (let i = 0; i < outLen; i += 8192) {
-		text += String.fromCharCode.apply(null, outCodes.subarray(i, Math.min(outLen, i + 8192)) as unknown as number[]);
+	if (outLen <= 8192) {
+		if (outLen > 0) text = String.fromCharCode.apply(null, outCodes.subarray(0, outLen) as unknown as number[]);
+	} else {
+		for (let i = 0; i < outLen; i += 8192) {
+			text += String.fromCharCode.apply(null, outCodes.subarray(i, Math.min(outLen, i + 8192)) as unknown as number[]);
+		}
+	}
+	if (scratch) {
+		scratch.len = outLen;
+		return { text, map: scratch.map };
 	}
 	return { text, map: map ? (outLen === map.length ? map : map.slice(0, outLen)) : new Int32Array(0) };
 }
@@ -202,6 +299,15 @@ export function buildHaystack(codes: Uint32Array, options: Pick<SearchOptions, "
 /** Folded text only (skips allocating the UTF-16 -> char index map for non-matching search pre-scans). */
 export function foldCodes(codes: Uint32Array, options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation"> = {}): string {
 	return foldCore(codes, options, false).text;
+}
+
+/** Folds codes into a caller-reused scratch map so matching pages can slice `scratch.map` without re-folding. */
+export function foldCodesInto(
+	codes: Uint32Array,
+	options: Pick<SearchOptions, "matchDiacritics" | "ignoreHyphenation">,
+	scratch: FoldScratch,
+): string {
+	return foldCore(codes, options, true, scratch).text;
 }
 
 /** The query folded like page text. */
@@ -382,6 +488,9 @@ export function matchPage(text: string, pageEnd: number, query: string, maxDista
  * Extends page-local matches (`local = matchPage(pageText, pageEnd, ...)`) once
  * the next page's head has been appended into `combined`. Only the <= query.length - 1
  * character tail at the page boundary can differ, avoiding a second full-page scan.
+ * Passing `baseOffset` lets callers supply only a boundary slice starting at
+ * `baseOffset` (so `pageEnd` and returned match offsets stay in full-page coordinates
+ * without allocating a full-page string concatenation).
  */
 export function extendMatchPage(
 	local: { exact: RawMatch[]; fuzzy: RawMatch[] },
@@ -390,15 +499,30 @@ export function extendMatchPage(
 	query: string,
 	maxDistance: number,
 	distance: ReturnType<typeof boundedDistance> | null,
+	baseOffset = 0,
 ) {
 	const qLen = query.length;
-	if (pageEnd < qLen) return matchPage(combined, pageEnd, query, maxDistance, distance);
+	if (pageEnd < qLen) {
+		if (baseOffset === 0) return matchPage(combined, pageEnd, query, maxDistance, distance);
+		const m = matchPage(combined, pageEnd - baseOffset, query, maxDistance, distance);
+		for (const x of m.exact) {
+			x.start += baseOffset;
+			x.end += baseOffset;
+		}
+		for (const x of m.fuzzy) {
+			x.start += baseOffset;
+			x.end += baseOffset;
+		}
+		return m;
+	}
 	const safeEnd = pageEnd - qLen;
 	const exact = local.exact.slice();
 	const lastExactEnd = exact.length > 0 ? exact[exact.length - 1]!.end : 0;
 	const tailStarts: number[] = [];
-	for (let at = combined.indexOf(query, Math.max(safeEnd + 1, lastExactEnd)); at !== -1 && at < pageEnd; at = combined.indexOf(query, at + qLen)) {
-		exact.push({ start: at, end: at + qLen, score: 1 });
+	const relPageEnd = pageEnd - baseOffset;
+	const exactFrom = Math.max(safeEnd + 1, lastExactEnd) - baseOffset;
+	for (let at = combined.indexOf(query, exactFrom); at !== -1 && at < relPageEnd; at = combined.indexOf(query, at + qLen)) {
+		exact.push({ start: at + baseOffset, end: at + baseOffset + qLen, score: 1 });
 		tailStarts.push(at);
 	}
 	if (!distance || maxDistance <= 0) return { exact, fuzzy: [] as RawMatch[] };
@@ -406,7 +530,16 @@ export function extendMatchPage(
 	for (const m of local.fuzzy) if (m.start <= safeEnd) fuzzy.push(m);
 	const lastFuzzyEnd = fuzzy.length > 0 ? fuzzy[fuzzy.length - 1]!.start + qLen : 0;
 	const resume = Math.max(safeEnd + 1, lastExactEnd, lastFuzzyEnd);
-	if (resume < pageEnd) scanFuzzyRange(combined, resume, pageEnd - 1, query, maxDistance, distance, tailStarts, 0, fuzzy);
+	if (resume < pageEnd) {
+		const beforeLen = fuzzy.length;
+		scanFuzzyRange(combined, resume - baseOffset, relPageEnd - 1, query, maxDistance, distance, tailStarts, 0, fuzzy);
+		if (baseOffset !== 0) {
+			for (let k = beforeLen; k < fuzzy.length; k++) {
+				fuzzy[k]!.start += baseOffset;
+				fuzzy[k]!.end += baseOffset;
+			}
+		}
+	}
 	return { exact, fuzzy };
 }
 

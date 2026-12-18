@@ -5,8 +5,13 @@ import type { Pdfium } from "./pdfium/pdfium.js";
 
 export type Xf = (x: number, y: number) => [number, number];
 
-type Affine = readonly [number, number, number, number, number, number];
+export type Affine = readonly [number, number, number, number, number, number];
 const affineOf = new WeakMap<Xf, Affine>();
+
+/** Returns the cached affine matrix `[ox, oy, a, b, c, d]` for a transform created by `pageTransform`, if any. */
+export function getAffine(xf: Xf): Affine | undefined {
+	return affineOf.get(xf);
+}
 
 /**
  * PDF user space -> page points with a top-left origin, as displayed: applies
