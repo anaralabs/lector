@@ -148,7 +148,6 @@ export class GLCompositor implements Compositor {
 			premultipliedAlpha: false,
 			preserveDrawingBuffer: false,
 			powerPreference: "high-performance",
-			desynchronized: true,
 		}) as WebGL2RenderingContext | null;
 		if (!gl) throw new Error("WebGL2 is not available");
 		this.gl = gl;

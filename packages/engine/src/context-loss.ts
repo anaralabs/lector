@@ -10,7 +10,7 @@ const RESTORE_WAIT_MS = 1500;
 /** shorter than the visible wait hosts give a lost context before giving up on the viewer */
 export const SWITCH_WATCHDOG_MS = 3000;
 
-const GPU_2D: CanvasRenderingContext2DSettings = { alpha: false, desynchronized: true };
+const GPU_2D: CanvasRenderingContext2DSettings = { alpha: false };
 // willReadFrequently keeps the canvas in CPU memory: it draws even while the GPU process is gone.
 const CPU_2D: CanvasRenderingContext2DSettings = { alpha: false, willReadFrequently: true };
 

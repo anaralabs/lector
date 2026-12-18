@@ -635,6 +635,7 @@ export class ViewerCore {
 	private scrollDir = 0;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
 	private moveTimer: ReturnType<typeof setTimeout> | null = null;
+	private hidden = false;
 	private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
 	private recycleTimer: ReturnType<typeof setTimeout> | null = null;
 	private lastRecycleAt = -1e9;
@@ -829,8 +830,10 @@ export class ViewerCore {
 		this.emit({ type: "compositor", kind: "canvas2d", reason: "context-lost" });
 	}
 
-	/** The page was hidden or shown: a lost canvas is only replaced while visible, and offscreen memory is shed after 15s hidden. */
+	/** The page was hidden or shown: a lost canvas is only replaced while visible, offscreen memory is shed after 15s hidden, and returning repaints in case the compositor reclaimed the drawing buffer. */
 	setHidden(hidden: boolean) {
+		const wasHidden = this.hidden;
+		this.hidden = hidden;
 		this.recovery.setHidden(hidden);
 		if (this.hiddenTimer) {
 			clearTimeout(this.hiddenTimer);
@@ -841,6 +844,8 @@ export class ViewerCore {
 				this.hiddenTimer = null;
 				if (!this.disposed) this.shedHiddenMemory();
 			}, 15_000);
+		} else if (!hidden && wasHidden && !this.disposed && !this.gl.lost) {
+			this.requestFrame();
 		}
 	}
 

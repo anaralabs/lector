@@ -30,7 +30,8 @@ test("2D: a refused GPU context falls back to a CPU-backed one", () => {
 	}
 	const { canvas, asked } = fakeCanvas(() => "ok");
 	assert.equal(open2d(canvas, false).cpu, false);
-	assert.deepEqual(asked, [{ alpha: false, desynchronized: true }]);
+	assert.deepEqual(asked, [{ alpha: false }]);
+	assert.notEqual((asked[0] as { desynchronized?: boolean }).desynchronized, true);
 });
 
 test("2D: a CPU-backed request never asks for the GPU", () => {
