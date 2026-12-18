@@ -815,7 +815,9 @@ export function coalesceGranuleRuns(blocks: Map<number, Uint8Array>, skip?: Set<
 			j++;
 		}
 		if (j === i + 1) {
-			runs.push([runStart, detachGranule(blocks.get(runStart)!)]);
+			// Always return a fresh detached copy so callers transferring run buffers
+			// to workers can never detach granules retained in `blocks` or `dictCache`.
+			runs.push([runStart, blocks.get(runStart)!.slice()]);
 		} else {
 			const merged = new Uint8Array(runEnd - runStart);
 			let off = 0;
@@ -842,7 +844,9 @@ function putDictGranule(dictCache: Map<number, Uint8Array>, start: number, bytes
 		dictCache.set(start, existing);
 		return;
 	}
-	dictCache.set(start, detachGranule(bytes));
+	// Always store an independent copy so dictCache never aliases a store granule
+	// whose backing ArrayBuffer may later be transferred to a worker.
+	dictCache.set(start, bytes.slice());
 	if (dictCache.size > DICT_CACHE_MAX_GRANULES) {
 		const oldest = dictCache.keys().next().value;
 		if (oldest !== undefined) dictCache.delete(oldest);

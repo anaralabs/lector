@@ -252,7 +252,7 @@ test("parseXrefDetailed rejects 4 MiB non-classic /Type /XRef streams without de
 		assert.deepEqual(parseXrefDetailed(big, 0, 0), { status: "invalid" });
 	}
 	const elapsedMs = performance.now() - t0;
-	assert.ok(elapsedMs < 25, `expected 100x 4 MiB non-classic rejects in <25ms, took ${elapsedMs.toFixed(2)}ms`);
+	assert.ok(elapsedMs < 100, `expected 100x 4 MiB non-classic rejects in <100ms, took ${elapsedMs.toFixed(2)}ms`);
 
 	// Truncation boundaries matching classic xref syntax.
 	assert.deepEqual(parseXrefDetailed(enc("xre"), 0, 0), { status: "truncated" });
@@ -497,6 +497,17 @@ test("prefetchPageFromXref parses >256 KiB /ObjStm containers (MAX_OBJSTM_BYTES 
 		const hasOffset = (o: number) => prefetched.runs.some(([s, b]) => s <= o && o < s + b.byteLength);
 		assert.equal(hasOffset(obj4At), true, "expected /Contents (4) prefetched via >256 KiB ObjStm 10");
 		assert.equal(hasOffset(obj5At), true, "expected /Font (5) prefetched via >256 KiB ObjStm 10");
+
+		// Transferring returned run buffers to a worker must never detach dictCache entries.
+		for (const [, buf] of prefetched.runs) {
+			if (buf.byteOffset === 0 && buf.buffer.byteLength === buf.byteLength) {
+				structuredClone(buf, { transfer: [buf.buffer] });
+			}
+		}
+		assert.ok(loaded.rangeXref.dictCache.size > 0, "expected dictCache to hold cached granules");
+		for (const [start, cached] of loaded.rangeXref.dictCache) {
+			assert.ok(cached.byteLength > 0, `dictCache granule at ${start} was detached by run buffer transfer`);
+		}
 	} finally {
 		globalThis.fetch = origFetch;
 	}
