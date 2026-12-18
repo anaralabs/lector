@@ -301,12 +301,8 @@ test("ViewerCore.evict() runs single-pass eviction and calls gl.trim() once per 
 		for (const t of internal.tiles.values()) if (t.lastUsed === frameId) keptProtected++;
 		assert.equal(keptProtected, 80, "all protected tiles preserved");
 
-		// Pre-existing pooled textures must count toward EVICT_STEP instead of causing over-eviction.
-		// Fill the tilePool (8 textures = 8 MiB on this budget) on top of 128 MiB live tiles:
-		// total = 136 MiB > 128 MiB, EVICT_STEP = 16 MiB, target1 = 120 MiB.
-		// Dropping 1 tile + trimming the 8 MiB pool drops textureBytes by 9 MiB (to 127 MiB),
-		// leaving 7 more tiles to reach 120 MiB = 8 live tiles total (matching base's exact count;
-		// without pool accounting it would over-evict 16 live tiles).
+		// Pooled textures pushing usage over budget must be trimmed BEFORE the budget check,
+		// matching base so 0 live tiles are evicted when live tiles alone fit within 128 MiB.
 		const poolBefore = 8;
 		const poolPx = new Uint8Array(512 * 512 * 4);
 		const pooledTextures: unknown[] = [];
@@ -320,7 +316,7 @@ test("ViewerCore.evict() runs single-pass eviction and calls gl.trim() once per 
 		const liveBefore = [...internal.tiles.values()].filter((t) => t.tex).length;
 		internal.evict(frameId);
 		const liveAfter = [...internal.tiles.values()].filter((t) => t.tex).length;
-		assert.equal(liveBefore - liveAfter, 8, `expected 8 live tiles dropped (16 MiB step - 8 MiB pool), dropped ${liveBefore - liveAfter}`);
+		assert.equal(liveBefore - liveAfter, 0, `expected 0 live tiles dropped when trimming pool restores budget, dropped ${liveBefore - liveAfter}`);
 	} finally {
 		core.dispose();
 	}

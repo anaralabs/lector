@@ -3982,22 +3982,21 @@ export class ViewerCore {
 	 */
 	private evict(frameId: number) {
 		const budget = this.budgetBytes();
-		const startBytes = this.gl.textureBytes;
-		if (startBytes <= this.evicting) this.evicting = 0;
-		if (startBytes <= budget) {
+		if (this.gl.textureBytes > budget || this.evicting > 0) this.gl.trim?.();
+		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
+		if (this.gl.textureBytes <= budget) {
 			if (this.evicting === 0) return;
 		} else if (this.evicting === 0) this.evicting = budget * 0.85;
-		const floor = Math.max(this.evicting, startBytes - EVICT_STEP);
+		const floor = Math.max(this.evicting, this.gl.textureBytes - EVICT_STEP);
 		const target1 = Math.min(floor, budget);
 		// Tiles this frame drew or planned (look-ahead) stay: evicting a planned
 		// tile only makes the next plan request it again.
-		// Flush pre-existing pooled 512x512 textures once before iterating only when
-		// at least one tile would be dropped — matching base's exact trim-after-first-drop
-		// budget and never over-evicting live tiles by pre-existing pooledBytes.
+		// `this.tiles` is kept in LRU order on draw, so one forward pass visits oldest first;
+		// free() may park 512x512 textures in the pool (counted in textureBytes) or free 2x bytes
+		// for toned 2D tiles, so track minimum freed bytes and trim once after the pass.
 		const evictPass = (targetBytes: number, ahead: boolean) => {
 			if (this.gl.textureBytes <= targetBytes) return;
 			let bytes = this.gl.textureBytes;
-			let trimmedPool = false;
 			let dropped = 0;
 			for (const t of this.tiles.values()) {
 				if (bytes <= targetBytes) break;
@@ -4005,17 +4004,11 @@ export class ViewerCore {
 				const before = this.gl.textureBytes;
 				const tileBytes = t.w * t.h * 4;
 				this.dropTile(t);
+				const delta = before - this.gl.textureBytes;
+				bytes -= delta > tileBytes ? delta : tileBytes;
 				dropped++;
-				if (!trimmedPool) {
-					trimmedPool = true;
-					this.gl.trim?.();
-					bytes = this.gl.textureBytes;
-				} else {
-					const delta = before - this.gl.textureBytes;
-					bytes -= delta > tileBytes ? delta : tileBytes;
-				}
 			}
-			if (dropped > 1) this.gl.trim?.();
+			if (dropped > 0) this.gl.trim?.();
 		};
 		evictPass(target1, false);
 		if (this.gl.textureBytes <= this.evicting) this.evicting = 0;
