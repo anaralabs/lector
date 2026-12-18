@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { Annotation } from "../hooks/useAnnotations";
@@ -31,11 +31,90 @@ interface AnnotationTooltipProps {
 	}) => React.ReactNode;
 }
 
+interface TooltipPortalProps {
+	annotation: Annotation;
+	position?: "top" | "bottom" | "left" | "right";
+	isOpen?: boolean;
+	onOpenChange?: (open: boolean) => void;
+	className?: string;
+	kind: "click" | "hover";
+	zIndex: number;
+	triggerRef: React.RefObject<HTMLDivElement | null>;
+	onMouseEnter?: () => void;
+	onMouseLeave?: () => void;
+	renderContent: (onClose: () => void) => React.ReactNode;
+}
+
+const TooltipPortal = ({
+	annotation,
+	position,
+	isOpen,
+	onOpenChange,
+	className,
+	kind,
+	zIndex,
+	triggerRef,
+	onMouseEnter,
+	onMouseLeave,
+	renderContent,
+}: TooltipPortalProps) => {
+	const viewportRef = usePdf((state) => state.viewportRef);
+	const {
+		isOpen: effectiveIsOpen,
+		isPositioned,
+		setIsOpen,
+		refs,
+		floatingStyles,
+		getFloatingProps,
+	} = useAnnotationTooltip({
+		annotation,
+		onOpenChange,
+		position,
+		isOpen,
+	});
+
+	// Attach the trigger DOM element so Floating UI's useDismiss recognizes clicks
+	// on the highlight itself (and does not dismiss-before-click and immediately reopen).
+	useEffect(() => {
+		const el = triggerRef.current;
+		if (el) refs.setReference(el);
+	}, [refs, triggerRef]);
+
+	if (!effectiveIsOpen || !viewportRef.current) return null;
+	const content = renderContent(() => {
+		setIsOpen(false);
+		onOpenChange?.(false);
+	});
+	if (!content) return null;
+
+	return createPortal(
+		<div
+			ref={refs.setFloating}
+			className={className}
+			data-annotation-tooltip={kind}
+			style={{
+				...floatingStyles,
+				position: "absolute",
+				pointerEvents: isPositioned ? "auto" : "none",
+				visibility: isPositioned ? "visible" : "hidden",
+				zIndex,
+			}}
+			onMouseEnter={onMouseEnter}
+			onMouseLeave={onMouseLeave}
+			{...getFloatingProps()}
+		>
+			{content}
+		</div>,
+		viewportRef.current,
+	);
+};
+
 export const AnnotationTooltip = ({
 	annotation,
 	children,
 	renderTooltipContent,
 	hoverTooltipContent,
+	renderHoverTooltipContent,
 	onOpenChange,
 	className,
 	focusedOpenId,
@@ -44,81 +123,80 @@ export const AnnotationTooltip = ({
 	isOpen: controlledIsOpen,
 	hoverIsOpen: controlledHoverIsOpen,
 }: AnnotationTooltipProps) => {
-	const viewportRef = usePdf((state) => state.viewportRef);
+	const triggerRef = useRef<HTMLDivElement | null>(null);
 	const closeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 	const isMouseInTooltipRef = useRef(false);
 	const [triggeredPosition, setTriggeredPosition] = useState<
 		"top" | "bottom" | undefined
 	>();
+	const [uncontrolledIsOpen, setUncontrolledIsOpen] = useState(
+		() => Date.now() - new Date(annotation.createdAt).getTime() < 1000,
+	);
+	const [uncontrolledHoverIsOpen, setUncontrolledHoverIsOpen] = useState(false);
 
-	const {
-		isOpen: uncontrolledIsOpen,
-		setIsOpen,
-		refs,
-		floatingStyles,
-		getFloatingProps,
-		getReferenceProps,
-	} = useAnnotationTooltip({
-		annotation,
-		onOpenChange,
-		position: triggeredPosition,
-		isOpen: controlledIsOpen,
-	});
-
-	const {
-		isOpen: uncontrolledHoverIsOpen,
-		setIsOpen: setHoverIsOpen,
-		refs: hoverRefs,
-
-		floatingStyles: hoverFloatingStyles,
-		getFloatingProps: getHoverFloatingProps,
-		getReferenceProps: getHoverReferenceProps,
-	} = useAnnotationTooltip({
-		position: "bottom",
-		annotation,
-		isOpen: controlledHoverIsOpen,
-	});
+	useEffect(() => {
+		return () => {
+			if (closeTimeoutRef.current) {
+				clearTimeout(closeTimeoutRef.current);
+				closeTimeoutRef.current = null;
+			}
+		};
+	}, []);
 
 	const isOpen = controlledIsOpen ?? uncontrolledIsOpen;
-	const hoverIsOpen = controlledHoverIsOpen || uncontrolledHoverIsOpen;
+	const hoverIsOpen = Boolean(controlledHoverIsOpen || uncontrolledHoverIsOpen);
+	const hasHoverTooltip = Boolean(
+		hoverTooltipContent || renderHoverTooltipContent,
+	);
+
+	const handleClickOpenChange = useCallback(
+		(open: boolean) => {
+			setUncontrolledIsOpen(open);
+			setUncontrolledHoverIsOpen(false);
+			isMouseInTooltipRef.current = false;
+			onOpenChange?.(open);
+		},
+		[onOpenChange],
+	);
+
+	const handleHoverOpenChange = useCallback((open: boolean) => {
+		if (!open) {
+			isMouseInTooltipRef.current = false;
+		}
+		setUncontrolledHoverIsOpen(open);
+	}, []);
 
 	const handleClick = useCallback(() => {
 		if (controlledIsOpen === undefined) {
-			setIsOpen(!isOpen);
+			handleClickOpenChange(!isOpen);
 		}
-	}, [controlledIsOpen, isOpen, setIsOpen]);
+	}, [controlledIsOpen, isOpen, handleClickOpenChange]);
 
 	const handleMouseEnter = useCallback(() => {
 		if (focusedOpenId && focusedOpenId !== annotation.id) return;
 		if (focusedHoverOpenId && focusedHoverOpenId !== annotation.id) return;
 
-		if (hoverTooltipContent) {
+		if (hasHoverTooltip) {
 			if (closeTimeoutRef.current) {
 				clearTimeout(closeTimeoutRef.current);
 				closeTimeoutRef.current = null;
 			}
-			setHoverIsOpen(true);
+			setUncontrolledHoverIsOpen(true);
 		}
-	}, [
-		hoverTooltipContent,
-		setHoverIsOpen,
-		annotation.id,
-		focusedHoverOpenId,
-		focusedOpenId,
-	]);
+	}, [hasHoverTooltip, annotation.id, focusedHoverOpenId, focusedOpenId]);
 
 	const closeTooltip = useCallback(() => {
 		if (!isMouseInTooltipRef.current) {
-			setHoverIsOpen(false);
+			setUncontrolledHoverIsOpen(false);
 		}
-	}, [setHoverIsOpen]);
+	}, []);
 
 	const handleMouseLeave = useCallback(() => {
-		if (!hoverTooltipContent) return;
+		if (!hasHoverTooltip) return;
 
 		// Set a timeout to close the tooltip, giving time to move to it
 		closeTimeoutRef.current = setTimeout(closeTooltip, 100);
-	}, [hoverTooltipContent, closeTooltip]);
+	}, [hasHoverTooltip, closeTooltip]);
 
 	const handleTooltipMouseEnter = useCallback(() => {
 		if (focusedOpenId && focusedOpenId !== annotation.id) return;
@@ -133,74 +211,61 @@ export const AnnotationTooltip = ({
 
 	const handleTooltipMouseLeave = useCallback(() => {
 		isMouseInTooltipRef.current = false;
-		setHoverIsOpen(false);
-	}, [setHoverIsOpen]);
+		setUncontrolledHoverIsOpen(false);
+	}, []);
 
 	return (
 		<>
 			<div
-				ref={(node) => {
-					refs.setReference(node);
-					hoverRefs.setReference(node);
-				}}
+				ref={triggerRef}
 				onClick={handleClick}
 				onMouseEnter={handleMouseEnter}
 				onMouseLeave={handleMouseLeave}
-				{...getReferenceProps()}
-				{...getHoverReferenceProps()}
 			>
 				{children}
 			</div>
-			{/* Click tooltip */}
-			{isOpen &&
-				viewportRef.current &&
-				createPortal(
-					<div
-						ref={refs.setFloating}
-						className={className}
-						data-annotation-tooltip="click"
-						style={{
-							...floatingStyles,
-							position: "absolute",
-							pointerEvents: "auto",
-							zIndex: 50,
-						}}
-						{...getFloatingProps()}
-					>
-						{renderTooltipContent({
+			{/* Click tooltip — mounts floating-ui only while open */}
+			{isOpen && (
+				<TooltipPortal
+					annotation={annotation}
+					position={triggeredPosition}
+					isOpen={isOpen}
+					onOpenChange={handleClickOpenChange}
+					className={className}
+					kind="click"
+					zIndex={50}
+					triggerRef={triggerRef}
+					renderContent={(onClose) =>
+						renderTooltipContent({
 							annotation,
-							onClose: () => setIsOpen(false),
-							setPosition: (position: "top" | "bottom" | undefined) =>
-								setTriggeredPosition(position),
-						})}
-					</div>,
-					viewportRef.current,
-				)}
-			{/* Hover tooltip */}
-			{!isOpen &&
-				hoverIsOpen &&
-				annotation.comment &&
-				hoverTooltipContent &&
-				viewportRef.current &&
-				createPortal(
-					<div
-						ref={hoverRefs.setFloating}
-						className={hoverClassName}
-						data-annotation-tooltip="hover"
-						style={{
-							...hoverFloatingStyles,
-							position: "absolute",
-							pointerEvents: "auto",
-							zIndex: 51,
-						}}
-						onMouseEnter={handleTooltipMouseEnter}
-						onMouseLeave={handleTooltipMouseLeave}
-						{...getHoverFloatingProps()}
-					>
-						{hoverTooltipContent}
-					</div>,
-					viewportRef.current,
-				)}
+							onClose,
+							setPosition: setTriggeredPosition,
+						})
+					}
+				/>
+			)}
+			{/* Hover tooltip — mounts floating-ui only while hovered */}
+			{!isOpen && hoverIsOpen && annotation.comment && hasHoverTooltip && (
+				<TooltipPortal
+					annotation={annotation}
+					position="bottom"
+					isOpen={hoverIsOpen}
+					onOpenChange={handleHoverOpenChange}
+					className={hoverClassName}
+					kind="hover"
+					zIndex={51}
+					triggerRef={triggerRef}
+					onMouseEnter={handleTooltipMouseEnter}
+					onMouseLeave={handleTooltipMouseLeave}
+					renderContent={(onClose) =>
+						hoverTooltipContent ??
+						renderHoverTooltipContent?.({
+							annotation,
+							onClose,
+						})
+					}
+				/>
+			)}
 		</>
 	);
 };

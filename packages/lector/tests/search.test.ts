@@ -157,3 +157,105 @@ test.each([true, false])(
 		}
 	},
 );
+
+test("fuzzy search stops early once exact and best-possible fuzzy slots are saturated", () => {
+	const pages = [
+		{
+			pageNumber: 1,
+			text: `${"document ".repeat(6)}${"documant ".repeat(6)}`,
+		},
+		{
+			pageNumber: 2,
+			get text(): string {
+				throw new Error("Unneeded page was indexed");
+			},
+		},
+	];
+	const result = searchDocument(pages, "document", {
+		threshold: 0.7,
+		limit: 10,
+	});
+	expect(result.exactMatches).toHaveLength(5);
+	expect(result.fuzzyMatches).toHaveLength(5);
+	expect(result.fuzzyMatches.every((m) => m.score === 1 - 1 / 8)).toBe(true);
+	expect(result.hasMoreResults).toBe(true);
+});
+
+test("searchDocumentAsync reuses a single MessageChannel across yields", async () => {
+	const OriginalMC = globalThis.MessageChannel;
+	let created = 0;
+	class CountingMessageChannel extends OriginalMC {
+		constructor() {
+			super();
+			created++;
+		}
+	}
+	vi.stubGlobal("MessageChannel", CountingMessageChannel);
+	let clock = 0;
+	const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+	const pages = Array.from({ length: 24 }, (_, index) => ({
+		pageNumber: index + 1,
+		get text() {
+			clock += 3;
+			return "ordinary academic text without target phrase";
+		},
+	}));
+	try {
+		const res = await searchDocumentAsync(pages, "missing", {
+			threshold: 1,
+			timeSliceMs: 4,
+		});
+		expect(res.exactMatches).toEqual([]);
+		expect(created).toBe(1);
+	} finally {
+		now.mockRestore();
+		vi.unstubAllGlobals();
+	}
+});
+
+test("prefiltered fuzzy search matches full Levenshtein across >32-char and Unicode queries", () => {
+	const longQuery =
+		"efficient page navigation through scholarly documents with unicode é";
+	const nearLong =
+		"efficient page navigatoin through scholary documents with unicode é";
+	const padding = "z".repeat(40);
+	const pages = [
+		{ pageNumber: 1, text: `${padding}${nearLong}${padding}` },
+		{ pageNumber: 2, text: `${padding}${longQuery}${padding}` },
+		{ pageNumber: 3, text: "a".repeat(16_384) },
+	];
+	const result = searchDocument(pages, longQuery, { threshold: 0.7 });
+	expect(result.exactMatches).toHaveLength(1);
+	expect(result.exactMatches[0]?.pageNumber).toBe(2);
+	expect(result.fuzzyMatches.some((m) => m.pageNumber === 1)).toBe(true);
+	const expectedDist = referenceDistance(longQuery, nearLong);
+	expect(expectedDist).toBe(3);
+	expect(createBoundedDistance(longQuery, 20)(nearLong, 0)).toBe(expectedDist);
+
+	// Adversarial 16k repeated-char input stays well under budget and exact.
+	const t0 = performance.now();
+	const repeated = searchDocument(
+		[{ pageNumber: 1, text: "a".repeat(16_384) }],
+		"b".repeat(40),
+		{ threshold: 0.7 },
+	);
+	expect(repeated.exactMatches).toEqual([]);
+	expect(repeated.fuzzyMatches).toEqual([]);
+	expect(performance.now() - t0).toBeLessThan(250);
+
+	// >255 distinct non-ASCII code units before ASCII characters must not wrap
+	// the ASCII id lookup table (Uint16Array vs Uint8Array).
+	const distinctWide = Array.from({ length: 300 }, (_, i) =>
+		String.fromCharCode(0x4e00 + i),
+	).join("");
+	const wideQuery = `${distinctWide}ab`;
+	const mutated = [...wideQuery];
+	for (let i = 0; i < 29; i++) mutated[100 + i * 3] = "\u3042";
+	const wideRes = searchDocument(
+		[{ pageNumber: 1, text: `lead ${mutated.join("")} tail` }],
+		wideQuery,
+		{ threshold: 0.9, limit: 10 },
+	);
+	expect(wideRes.fuzzyMatches).toHaveLength(1);
+	expect(wideRes.fuzzyMatches[0]?.pageNumber).toBe(1);
+});

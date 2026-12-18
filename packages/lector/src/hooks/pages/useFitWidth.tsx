@@ -11,9 +11,6 @@ interface UseFitWidth {
 const RESIZE_QUIET_MS = 200;
 
 export const useFitWidth = ({ viewportRef }: UseFitWidth) => {
-	const viewports = usePdf((state) => state.viewports);
-	const zoomOptions = usePdf((state) => state.zoomOptions);
-
 	const updateZoom = usePdf((state) => state.updateZoom);
 	const setIsResizing = usePdf((state) => state.setIsResizing);
 	const store = PDFStore.useContext();
@@ -56,11 +53,12 @@ export const useFitWidth = ({ viewportRef }: UseFitWidth) => {
 					pendingFrameRef.current = null;
 					const containerWidth = latestWidthRef.current;
 					if (containerWidth === null) return;
-					if (!store.getState().isZoomFitWidth) return;
+					const state = store.getState();
+					if (!state.isZoomFitWidth || state.viewports.length === 0) return;
 					const newZoom = getFitWidthZoom(
 						containerWidth,
-						viewports,
-						zoomOptions,
+						state.viewports,
+						state.zoomOptions,
 					);
 					updateZoom(newZoom, true);
 				});
@@ -69,7 +67,37 @@ export const useFitWidth = ({ viewportRef }: UseFitWidth) => {
 
 		resizeObserver.observe(viewportRef.current);
 
+		// Recompute fit-width zoom if progressive page batches or zoom options
+		// update while fit-width is active, without recreating the ResizeObserver.
+		let prevViewports = store.getState().viewports;
+		let prevZoomOptions = store.getState().zoomOptions;
+		const unsubscribe = store.subscribe((state) => {
+			if (
+				state.viewports === prevViewports &&
+				state.zoomOptions === prevZoomOptions
+			) {
+				return;
+			}
+			prevViewports = state.viewports;
+			prevZoomOptions = state.zoomOptions;
+			const containerWidth = latestWidthRef.current;
+			if (
+				containerWidth === null ||
+				!state.isZoomFitWidth ||
+				state.viewports.length === 0
+			) {
+				return;
+			}
+			const newZoom = getFitWidthZoom(
+				containerWidth,
+				state.viewports,
+				state.zoomOptions,
+			);
+			updateZoom(newZoom, true);
+		});
+
 		return () => {
+			unsubscribe();
 			if (quietTimer) clearTimeout(quietTimer);
 			resizeObserver.disconnect();
 			if (pendingFrameRef.current !== null) {
@@ -81,7 +109,7 @@ export const useFitWidth = ({ viewportRef }: UseFitWidth) => {
 			// keeps skipping render() for pages that already have a bitmap.
 			if (store.getState().isResizing) setIsResizing(false);
 		};
-	}, [store, updateZoom, setIsResizing, viewportRef, viewports, zoomOptions]);
+	}, [store, updateZoom, setIsResizing, viewportRef]);
 
 	return null;
 };

@@ -256,4 +256,129 @@ describe("applyContextRecolor", () => {
 		expect(pixel(ctx)).toBe(DARK);
 		expect(ctx.fillStyle).toBe(saved);
 	});
+
+	it("avoids per-draw native fillStyle writes while preserving save/restore and invalid-color semantics", () => {
+		const proto = Object.getPrototypeOf(makeCtx());
+		const origDesc = Object.getOwnPropertyDescriptor(proto, "fillStyle")!;
+		let nativeSetCount = 0;
+		Object.defineProperty(proto, "fillStyle", {
+			...origDesc,
+			set(value) {
+				nativeSetCount++;
+				return origDesc.set!.call(this, value);
+			},
+		});
+		try {
+			const ctx = makeCtx();
+			const cleanup = applyContextRecolor(ctx, testMap);
+			nativeSetCount = 0;
+
+			ctx.fillStyle = "#000000";
+			for (let i = 0; i < 100; i++) {
+				ctx.fillRect(0, 0, 8, 8);
+			}
+			// Style shadowing writes the mapped color once instead of 2x per draw (200x).
+			expect(nativeSetCount).toBeLessThanOrEqual(2);
+			expect(pixel(ctx)).toBe(LIGHT);
+			expect(ctx.fillStyle).toBe("#000000");
+
+			// Invalid CSS string leaves logical fillStyle unchanged (Canvas 2D spec).
+			ctx.fillStyle = "not-a-valid-css-color";
+			expect(ctx.fillStyle).toBe("#000000");
+
+			// save()/restore() keeps logical and painted styles isolated.
+			ctx.save();
+			ctx.fillStyle = "#ffffff";
+			ctx.fillRect(0, 0, 8, 8);
+			expect(pixel(ctx)).toBe(DARK);
+			expect(ctx.fillStyle).toBe("#ffffff");
+			ctx.restore();
+			expect(ctx.fillStyle).toBe("#000000");
+			ctx.fillRect(0, 0, 8, 8);
+			expect(pixel(ctx)).toBe(LIGHT);
+
+			cleanup();
+			expect(ctx.fillStyle).toBe("#000000");
+		} finally {
+			Object.defineProperty(proto, "fillStyle", origDesc);
+		}
+	});
+
+	it("resyncs shadowed styles if the canvas backing store is resized mid-install", () => {
+		const ctx = makeCtx(16);
+		const cleanup = applyContextRecolor(ctx, testMap);
+		ctx.fillStyle = "#ffffff";
+		ctx.fillRect(0, 0, 16, 16);
+		expect(pixel(ctx)).toBe(DARK);
+
+		// Resizing canvas resets native 2D context state back to #000000.
+		ctx.canvas.width = 24;
+		expect(ctx.fillStyle).toBe("#000000");
+		ctx.fillRect(0, 0, 24, 16);
+		expect(pixel(ctx)).toBe(LIGHT);
+
+		// Same-dimension reset before cleanup must not restore the stale pre-reset style.
+		ctx.fillStyle = "#ffffff";
+		ctx.fillRect(0, 0, 24, 16);
+		ctx.canvas.width = 24;
+		cleanup();
+		expect(ctx.fillStyle).toBe("#000000");
+	});
+
+	it("releases temporary canvas backing store after luminosity soft-mask correction", () => {
+		const svgNS = "http://www.w3.org/2000/svg";
+		const svg = document.createElementNS(svgNS, "svg");
+		svg.setAttribute("width", "0");
+		svg.setAttribute("height", "0");
+		const filter = document.createElementNS(svgNS, "filter");
+		filter.setAttribute("id", "g_test_luminosity_map_release");
+		filter.setAttribute("color-interpolation-filters", "sRGB");
+		const matrix = document.createElementNS(svgNS, "feColorMatrix");
+		matrix.setAttribute("type", "matrix");
+		matrix.setAttribute(
+			"values",
+			"0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0.3 0.59 0.11 0 0",
+		);
+		filter.append(matrix);
+		svg.append(filter);
+		document.body.append(svg);
+
+		const createdCanvases: HTMLCanvasElement[] = [];
+		const origCreate = document.createElement.bind(document);
+		document.createElement = ((tag: string, ...args: unknown[]) => {
+			const el = (origCreate as (t: string, ...a: unknown[]) => HTMLElement)(
+				tag,
+				...args,
+			);
+			if (tag === "canvas") createdCanvases.push(el as HTMLCanvasElement);
+			return el;
+		}) as typeof document.createElement;
+
+		try {
+			const layer = makeCtx(16);
+			applyContextRecolor(layer, testMap);
+			layer.fillStyle = "#ff0000";
+			layer.fillRect(0, 0, 16, 16);
+
+			const mask = makeCtx(16);
+			applyContextRecolor(mask, testMap);
+			mask.fillStyle = "#ffffff";
+			mask.fillRect(0, 0, 16, 16);
+
+			const beforeCount = createdCanvases.length;
+			layer.save();
+			layer.filter = "url(#g_test_luminosity_map_release)";
+			layer.globalCompositeOperation = "destination-in";
+			layer.drawImage(mask.canvas, 0, 0);
+			layer.restore();
+
+			const tmpCanvases = createdCanvases.slice(beforeCount);
+			expect(tmpCanvases.length).toBe(1);
+			expect(tmpCanvases[0]!.width).toBe(0);
+			expect(tmpCanvases[0]!.height).toBe(0);
+		} finally {
+			document.createElement = origCreate;
+			svg.remove();
+		}
+	});
 });

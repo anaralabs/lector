@@ -22,6 +22,7 @@ interface UseAnnotationTooltipProps {
 
 interface UseAnnotationTooltipReturn {
 	isOpen: boolean;
+	isPositioned: boolean;
 	setIsOpen: (open: boolean) => void;
 	refs: ReturnType<typeof useFloating>["refs"];
 	floatingStyles: ReturnType<typeof useFloating>["floatingStyles"];
@@ -39,15 +40,16 @@ export const useAnnotationTooltip = ({
 	const isNewAnnotation =
 		Date.now() - new Date(annotation.createdAt).getTime() < 1000;
 	const [isPositionCalculated, setIsPositionCalculated] = useState(false);
-	const [isOpen, setIsOpen] = useState(false);
+	const [isOpen, setIsOpen] = useState(isNewAnnotation);
 	const viewportRef = usePdf((state) => state.viewportRef);
-	const scale = usePdf((state) => state.zoom);
+	const isActive = isOpen || controlledIsOpen === true;
+	const scale = usePdf((state) => (isActive ? state.zoom : 1));
 
 	// Only show if position is calculated or externally controlled
 	const effectiveIsOpen =
 		((isOpen && isPositionCalculated) || controlledIsOpen) ?? false;
 
-	const { refs, floatingStyles, context } = useFloating({
+	const { refs, floatingStyles, context, isPositioned } = useFloating({
 		placement: position,
 		open: effectiveIsOpen,
 		onOpenChange: (open) => {
@@ -76,11 +78,6 @@ export const useAnnotationTooltip = ({
 		}
 
 		const highlightRects = annotation.highlights;
-		let minLeft = Infinity;
-		let maxRight = -Infinity;
-		let minTop = Infinity;
-		let maxBottom = -Infinity;
-
 		const viewportElement = viewportRef.current;
 		if (!viewportElement) {
 			setIsPositionCalculated(false);
@@ -95,9 +92,13 @@ export const useAnnotationTooltip = ({
 			return;
 		}
 
-		refs.setReference({
+		refs.setPositionReference({
 			getBoundingClientRect() {
 				const pageRect = pageElement.getBoundingClientRect();
+				let minLeft = Infinity;
+				let maxRight = -Infinity;
+				let minTop = Infinity;
+				let maxBottom = -Infinity;
 
 				// Calculate the bounding box in viewport coordinates using the PDF scale
 				highlightRects.forEach((highlight) => {
@@ -157,42 +158,44 @@ export const useAnnotationTooltip = ({
 	]);
 
 	useEffect(() => {
+		if (!isActive) return;
 		const viewport = viewportRef.current;
+		let frameId: number | null = null;
 
-		// Reset position calculated state when scale changes
+		const scheduleUpdate = () => {
+			if (frameId !== null) return;
+			frameId = requestAnimationFrame(() => {
+				frameId = null;
+				updateTooltipPosition();
+			});
+		};
+
+		// Reset position calculated state when scale or anchor changes
 		setIsPositionCalculated(false);
 
 		// Update position with RAF to ensure DOM is ready
-		requestAnimationFrame(() => {
-			updateTooltipPosition();
-		});
-
-		const handleScroll = () => {
-			requestAnimationFrame(updateTooltipPosition);
-		};
-
-		const handleResize = () => {
-			requestAnimationFrame(updateTooltipPosition);
-		};
+		scheduleUpdate();
 
 		if (viewport) {
-			viewport.addEventListener("scroll", handleScroll, {
+			viewport.addEventListener("scroll", scheduleUpdate, {
 				passive: true,
 			});
 		}
 
-		window.addEventListener("resize", handleResize, { passive: true });
+		window.addEventListener("resize", scheduleUpdate, { passive: true });
 
 		return () => {
+			if (frameId !== null) cancelAnimationFrame(frameId);
 			if (viewport) {
-				viewport.removeEventListener("scroll", handleScroll);
+				viewport.removeEventListener("scroll", scheduleUpdate);
 			}
-			window.removeEventListener("resize", handleResize);
+			window.removeEventListener("resize", scheduleUpdate);
 		};
-	}, [updateTooltipPosition, viewportRef]);
+	}, [isActive, updateTooltipPosition, viewportRef]);
 
 	return {
 		isOpen: effectiveIsOpen,
+		isPositioned: isPositionCalculated && isPositioned,
 		setIsOpen,
 		refs,
 		floatingStyles,

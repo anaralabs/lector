@@ -72,16 +72,29 @@ const bitmapVerdicts = new WeakMap<ImageBitmap, ScanPaperClass | null>();
 // One reusable scratch canvas: sampling is synchronous and strip-encoded
 // pages can classify many draws per render — no per-draw allocations.
 let scratchCanvas: HTMLCanvasElement | null = null;
+let scratchCtx: CanvasRenderingContext2D | null = null;
 function getScratchContext(
 	width: number,
 	height: number,
 ): CanvasRenderingContext2D | null {
 	if (typeof document === "undefined") return null;
-	scratchCanvas ??= document.createElement("canvas");
-	// Resizing also clears the previous sample.
-	scratchCanvas.width = width;
-	scratchCanvas.height = height;
-	return scratchCanvas.getContext("2d", { willReadFrequently: true });
+	if (!scratchCanvas) {
+		scratchCanvas = document.createElement("canvas");
+		scratchCanvas.width = width;
+		scratchCanvas.height = height;
+		scratchCtx = scratchCanvas.getContext("2d", { willReadFrequently: true });
+		return scratchCtx;
+	}
+	if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+		// Resizing clears the canvas and allocates the new backing store.
+		scratchCanvas.width = width;
+		scratchCanvas.height = height;
+	} else if (scratchCtx) {
+		// Same dimensions: clear in-place instead of reallocating the backing buffer.
+		scratchCtx.clearRect(0, 0, width, height);
+	}
+	scratchCtx ??= scratchCanvas.getContext("2d", { willReadFrequently: true });
+	return scratchCtx;
 }
 
 export function sourceSize(
