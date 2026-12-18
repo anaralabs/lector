@@ -1,4 +1,5 @@
 import { act, cleanup, render } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { AnnotationTooltip } from "../src/components/annotation-tooltip";
@@ -328,4 +329,154 @@ test("uncontrolled AnnotationTooltip opens on first click and closes on second c
 		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
 	});
 	expect(vp.querySelector('[data-annotation-tooltip="click"]')).toBeNull();
+});
+
+test("closing a just-created annotation tooltip does not pop up the hover tooltip", async () => {
+	let pdf!: ReturnType<typeof PDFStore.useContext>;
+	const createdAt = new Date();
+	const annotation: Annotation = {
+		id: "new-1",
+		pageNumber: 1,
+		comment: "fresh note",
+		highlights: [{ pageNumber: 1, top: 20, left: 20, width: 100, height: 14 }],
+		color: "yellow",
+		borderColor: "orange",
+		createdAt,
+		updatedAt: createdAt,
+	};
+
+	function Host() {
+		pdf = PDFStore.useContext();
+		const [focused, setFocused] = useState(true);
+		return (
+			<div
+				ref={(el) => {
+					pdf.getState().viewportRef.current = el;
+				}}
+				data-testid="vp-new"
+				style={{ width: 600, height: 400, position: "relative" }}
+			>
+				<div
+					data-page-number="1"
+					style={{
+						position: "relative",
+						width: 600,
+						height: 800,
+						paddingTop: 220,
+					}}
+				>
+					<AnnotationTooltip
+						annotation={annotation}
+						isOpen={focused}
+						onOpenChange={(open) => setFocused(open)}
+						renderTooltipContent={({ onClose }) => (
+							<button type="button" data-testid="close-click" onClick={onClose}>
+								close
+							</button>
+						)}
+						renderHoverTooltipContent={() => <span>hover-tip</span>}
+					>
+						<span>highlight</span>
+					</AnnotationTooltip>
+				</div>
+			</div>
+		);
+	}
+
+	const Wrapper = wrapperFor();
+	const view = render(
+		<Wrapper>
+			<Host />
+		</Wrapper>,
+	);
+	const vp = view.getByTestId("vp-new");
+	await act(async () => {
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+	});
+	expect(vp.querySelector('[data-annotation-tooltip="click"]')).not.toBeNull();
+	expect(vp.querySelector('[data-annotation-tooltip="hover"]')).toBeNull();
+
+	// Closing the click tooltip via its button must leave no stale hover tooltip open
+	act(() => {
+		view.getByTestId("close-click").click();
+	});
+	await act(async () => {
+		await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+	});
+	expect(vp.querySelector('[data-annotation-tooltip="click"]')).toBeNull();
+	expect(vp.querySelector('[data-annotation-tooltip="hover"]')).toBeNull();
+});
+
+test("hover tooltip still closes on mouse leave after being closed from inside via onClose", async () => {
+	let pdf!: ReturnType<typeof PDFStore.useContext>;
+	const annotation: Annotation = {
+		id: "hover-close-1",
+		pageNumber: 1,
+		comment: "note",
+		highlights: [{ pageNumber: 1, top: 20, left: 20, width: 100, height: 14 }],
+		color: "yellow",
+		borderColor: "orange",
+		createdAt: new Date(0),
+		updatedAt: new Date(0),
+	};
+
+	function Host() {
+		pdf = PDFStore.useContext();
+		return (
+			<div
+				ref={(el) => {
+					pdf.getState().viewportRef.current = el;
+				}}
+				data-testid="vp-hover-close"
+				style={{ width: 600, height: 400, position: "relative" }}
+			>
+				<div
+					data-page-number="1"
+					style={{ position: "relative", width: 600, height: 800 }}
+				>
+					<AnnotationTooltip
+						annotation={annotation}
+						isOpen={false}
+						renderTooltipContent={() => <span>click-tip</span>}
+						renderHoverTooltipContent={({ onClose }) => (
+							<button type="button" data-testid="close-hover" onClick={onClose}>
+								cancel
+							</button>
+						)}
+					>
+						<span data-testid="hover-trigger">highlight</span>
+					</AnnotationTooltip>
+				</div>
+			</div>
+		);
+	}
+
+	const Wrapper = wrapperFor();
+	const view = render(
+		<Wrapper>
+			<Host />
+		</Wrapper>,
+	);
+	const vp = view.getByTestId("vp-hover-close");
+	const trigger = view.getByTestId("hover-trigger");
+
+	// Open hover tooltip, enter it, and close from inside (unmounts without mouseleave)
+	await userEvent.hover(trigger);
+	const hoverPortal = vp.querySelector(
+		'[data-annotation-tooltip="hover"]',
+	) as HTMLElement;
+	expect(hoverPortal).not.toBeNull();
+	await userEvent.hover(hoverPortal);
+	await userEvent.click(view.getByTestId("close-hover"));
+	expect(vp.querySelector('[data-annotation-tooltip="hover"]')).toBeNull();
+
+	// Hover again and move pointer away: tooltip must close after the 100ms grace period
+	await userEvent.hover(trigger);
+	expect(vp.querySelector('[data-annotation-tooltip="hover"]')).not.toBeNull();
+	await userEvent.unhover(trigger);
+	await act(async () => {
+		await new Promise((r) => setTimeout(r, 180));
+	});
+	expect(vp.querySelector('[data-annotation-tooltip="hover"]')).toBeNull();
 });

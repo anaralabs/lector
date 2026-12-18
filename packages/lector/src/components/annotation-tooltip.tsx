@@ -132,9 +132,7 @@ export const AnnotationTooltip = ({
 	const [uncontrolledIsOpen, setUncontrolledIsOpen] = useState(
 		() => Date.now() - new Date(annotation.createdAt).getTime() < 1000,
 	);
-	const [uncontrolledHoverIsOpen, setUncontrolledHoverIsOpen] = useState(
-		() => Date.now() - new Date(annotation.createdAt).getTime() < 1000,
-	);
+	const [uncontrolledHoverIsOpen, setUncontrolledHoverIsOpen] = useState(false);
 
 	useEffect(() => {
 		return () => {
@@ -154,10 +152,19 @@ export const AnnotationTooltip = ({
 	const handleClickOpenChange = useCallback(
 		(open: boolean) => {
 			setUncontrolledIsOpen(open);
+			setUncontrolledHoverIsOpen(false);
+			isMouseInTooltipRef.current = false;
 			onOpenChange?.(open);
 		},
 		[onOpenChange],
 	);
+
+	const handleHoverOpenChange = useCallback((open: boolean) => {
+		if (!open) {
+			isMouseInTooltipRef.current = false;
+		}
+		setUncontrolledHoverIsOpen(open);
+	}, []);
 
 	const handleClick = useCallback(() => {
 		if (controlledIsOpen === undefined) {
@@ -243,7 +250,7 @@ export const AnnotationTooltip = ({
 					annotation={annotation}
 					position="bottom"
 					isOpen={hoverIsOpen}
-					onOpenChange={setUncontrolledHoverIsOpen}
+					onOpenChange={handleHoverOpenChange}
 					className={hoverClassName}
 					kind="hover"
 					zIndex={51}
