@@ -83,7 +83,7 @@ export type ToRaster =
 			lowMemory?: boolean;
 			/** per-worker URL range block cache ceiling (bytes), bounded by pool worker count */
 			cacheMaxBytes?: number;
-			eagerTile?: { page: number; view?: InitialViewHint; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string };
+			eagerTile?: { page: number; view?: InitialViewHint; bake?: { gamma: number; tone: number[] | null }; bakeTag?: string; images?: boolean };
 	  }
 	/** sent to the worker itself: close the current document and reset per-doc state while keeping PDFium warm */
 	| { t: "reset"; token: number }
@@ -106,6 +106,8 @@ export type ToRaster =
 			h: number;
 			/** 2D compositor: apply gamma and the dark tone here (photos keep their colours) and answer with an ImageBitmap */
 			bake?: { gamma: number; tone: number[] | null };
+			/** WebGL dark mode: also answer with the page's photo boxes, so they arrive with its first tiles */
+			images?: boolean;
 			/** render at 1/reduce of the resolution and scale it up (a retry after running out of memory) */
 			reduce?: number;
 	  }
@@ -229,8 +231,9 @@ export type FromRaster =
 			trap?: TrapKind;
 	  }
 	/** heap: the worker's WASM heap plus its block cache, in bytes */
-	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
-	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	/** images: the page's photo boxes (l, t, r, b in page points), when the request asked for them */
+	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; images?: Float32Array; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; images?: Float32Array; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| {
 			t: "text";
 			id: number;

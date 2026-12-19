@@ -1068,6 +1068,7 @@ export class ViewerCore {
 			if (!this.disposed) this.requestFrame();
 			return;
 		}
+		if (res.images) this.imagesArrived(res.page, res.images);
 		const targetKey = key ?? this.tileKey(res.page, res.scale, 0, 0);
 		let tile = this.tiles.get(targetKey);
 		if (!tile) {
@@ -3222,14 +3223,18 @@ export class ViewerCore {
 				return;
 			}
 			if (res.t !== "images") return;
-			const r = res as ImagesResult;
-			this.imagesLoaded.add(page);
-			if (r.images.length) {
-				this.images.set(page, r.images);
-				if (this.opts.dark) this.requestFrame();
-			}
+			this.imagesArrived(page, (res as ImagesResult).images);
 		});
 		this.pool.pump();
+	}
+
+	/** A page's photo boxes, from an images, text or tile job. */
+	private imagesArrived(page: number, images: Float32Array) {
+		this.imagesLoaded.add(page);
+		if (images.length) {
+			this.images.set(page, images);
+			if (this.opts.dark) this.requestFrame();
+		}
 	}
 
 	private requestText(page: number, priority: number) {
@@ -3293,11 +3298,7 @@ export class ViewerCore {
 				this.requestFrame();
 			}
 			if (wantImages || r.images.length) {
-				this.imagesLoaded.add(page);
-				if (r.images.length) {
-					this.images.set(page, r.images);
-					if (this.opts.dark) this.requestFrame();
-				}
+				this.imagesArrived(page, r.images);
 			} else if (this.opts.dark && !this.imagesLoaded.has(page) && this.canAim() && this.pagesIn(this.viewRect()).includes(page)) {
 				// Dark mode was toggled on while a light-mode or search text job was in flight: trigger plan() to fetch images for this visible page.
 				this.requestFrame();
@@ -3757,7 +3758,9 @@ export class ViewerCore {
 		const frac = (w * h) / Math.max(1, Math.round(size.w * scale) * Math.round(size.h * scale));
 		const bake = this.bake();
 		const tag = this.bakeTag();
-		this.pool.request(key, priority, { t: "tile", page, scale, x, y, w, h, ...(bake && { bake }) }, (res) => {
+		// WebGL dark mode untones photos at draw time from their boxes: ask for them with the page's tiles until they are known.
+		const images = !bake && this.opts.dark && !this.imagesLoaded.has(page);
+		this.pool.request(key, priority, { t: "tile", page, scale, x, y, w, h, ...(bake && { bake }), ...(images && { images }) }, (res) => {
 			if (res.t === "error") {
 				const cur = this.tiles.get(key) ?? tile;
 				cur.failed = true;
@@ -3767,6 +3770,7 @@ export class ViewerCore {
 			}
 			if (res.t !== "tile") return;
 			const r = res as TileResult;
+			if (r.images) this.imagesArrived(page, r.images);
 			this.tileMs.push(r.ms);
 			if (!this.firstTileAt && (!this.canAim() || this.pagesIn(this.viewRect()).includes(page))) {
 				this.firstTileAt = epochNow();

@@ -305,8 +305,11 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			send({ t: "tile", id: msg.id, buf, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
+		// WebGL dark mode untones photos at draw time: their boxes ride with the tile so its first frame already has them.
+		op = "readImages";
+		const images = msg.images ? pageImages(page, msg.page).slice() : undefined;
 		finishMemory();
-		send({ t: "tile", id: msg.id, buf, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "tile", id: msg.id, buf, w, h, ...(images && { images }), ms: performance.now() - t0, ...heapStats() }, images ? [buf, images.buffer] : [buf]);
 	} catch (err) {
 		// the trapped instance is discarded whole: calling into it again could trap over the original error
 		trapped = !!trapKind(err);
@@ -1075,7 +1078,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 }
 
 const EAGER_BASE_MAX = 1024;
-type EagerJob = { t: "eager"; page: number; scale: number; w: number; h: number; bake?: { gamma: number; tone: number[] | null }; bakeTag: string };
+type EagerJob = { t: "eager"; page: number; scale: number; w: number; h: number; bake?: { gamma: number; tone: number[] | null }; bakeTag: string; images?: boolean };
 let eagerConfig: Extract<ToRaster, { t: "init" }>["eagerTile"];
 let enqueueEager: ((job: EagerJob) => void) | null = null;
 
@@ -1148,8 +1151,10 @@ async function renderEagerTile(job: EagerJob) {
 			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
+		op = "readImages";
+		const images = job.images ? pageImages(page, job.page).slice() : undefined;
 		finishMemory();
-		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "eager-tile", page: job.page, scale, w, h, buf, ...(images && { images }), bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, images ? [buf, images.buffer] : [buf]);
 	} catch (err) {
 		trapped = !!trapKind(err);
 		throw err;
@@ -1203,7 +1208,7 @@ async function loadDocument(password: string | undefined, waitedOnline = false) 
 	send({ t: "opened", pageCount: result.pageCount, sizes: result.sizes, info: result.info, ...(eager && { eager }), wasmMs, wasmShared, openMs: performance.now() - t0, sizesMs: result.sizesMs, ...stats });
 	// The main thread starts the other workers now, so they parse from the blocks this one shared.
 	self.postMessage({ t: "opened", wasmBytes: stats.wasmBytes, hasForm: !!form });
-	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag });
+	if (eager && enqueueEager) enqueueEager({ t: "eager", page: eager.page, scale: eager.scale, w: eager.w, h: eager.h, bake: eagerConfig?.bake, bakeTag: eager.bakeTag, images: eagerConfig?.images });
 }
 
 /** Drops every handle into the trapped instance, starts a fresh PDFium and reopens the document with its form edits. */

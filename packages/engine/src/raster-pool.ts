@@ -415,6 +415,7 @@ export class RasterPool {
 				if (msg.meta !== false) queued.msg.meta = true;
 				if (msg.images) queued.msg.images = true;
 			}
+			if (queued.msg.t === "tile" && msg.t === "tile" && msg.images) queued.msg.images = true;
 			return;
 		}
 		for (const job of this.inflight.values()) {
