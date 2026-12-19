@@ -1,6 +1,6 @@
 // Dark-mode photo flip on the WebGL2 path: counts the frames that draw a page's tiles before its photo boxes are
 // known (photos show tone-mapped, then flip to their original colours once the boxes land).
-// Usage: node bench/dark-flip.mjs [url]   (vite demo on :5199; FILE=/x.pdf PAGE=2 WORKERS=1,2 RUNS=10)
+// Usage: node bench/dark-flip.mjs [url]   (vite demo on :5199; FILE=/x.pdf PAGE=2 WORKERS=1,2 RUNS=10 ZOOM=fit-page COMP=webgl2 DARK=1)
 // Reports per worker count: dark frames and ms between the page's first drawn frame and its boxes, plus first paint.
 import { chromium } from "playwright-core";
 
@@ -53,7 +53,7 @@ for (const workers of workerCounts) {
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: 2 });
 		const page = await ctx.newPage();
 		await page.addInitScript(probe, target);
-		await page.goto(`${url}?file=${file}&compositor=${process.env.COMP ?? "webgl2"}&dark=${process.env.DARK ?? 1}&offscreen=0&workers=${workers}&page=${target}`);
+		await page.goto(`${url}?file=${file}&compositor=${process.env.COMP ?? "webgl2"}&dark=${process.env.DARK ?? 1}&offscreen=0&workers=${workers}&page=${target}&zoom=${process.env.ZOOM ?? "fit-page"}`);
 		await page.waitForFunction(() => window.__paintedMs !== undefined, null, { timeout: 60000 });
 		await page.waitForFunction(() => window.__flipLog.some((f) => f.loaded), null, { timeout: 20000 }).catch(() => {});
 		const r = await page.evaluate(() => {
