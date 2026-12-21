@@ -649,19 +649,28 @@ class SeedBlocks {
 		const stream = this.stream;
 		const reach = stream ? Math.min(e, STREAM_SEED_MAX, Math.ceil(stream.reach(this.waitMs) / RANGE_GRANULE) * RANGE_GRANULE) : 0;
 		if (!stream || s >= reach) return void (await request(s, e));
-		const rest = reach < e ? request(reach, e) : null;
+		// Once the stream reaches the start of a contiguous span within one RTT, let it deliver
+		// through a bounded multi-RTT window (`min(e, STREAM_SEED_MAX, reach(3*waitMs))`) instead
+		// of splitting at 1 RTT into a competing Range request that downloads the same bytes twice.
+		const streamWindow = Math.ceil(stream.reach(Math.max(this.waitMs * 3, 300)) / RANGE_GRANULE) * RANGE_GRANULE;
+		const streamEnd = Math.min(e, STREAM_SEED_MAX, Math.max(reach, streamWindow));
+		const rest = streamEnd < e ? request(streamEnd, e) : null;
 		const head = (async () => {
 			try {
-				if (await stream.until(reach)) this.add(s, stream.buf.slice(s, reach));
+				if (await stream.until(streamEnd)) this.add(s, stream.buf.slice(s, streamEnd));
 				else {
-					const b = await rangeBytes(this.url, s, reach, this.net, this.signal, this.expectedLength, this.credentials);
-					if (b) this.add(s, b);
+					const got = Math.min(streamEnd, Math.max(s, Math.floor(Math.min(stream.received, stream.buf.length) / RANGE_GRANULE) * RANGE_GRANULE));
+					if (got > s) this.add(s, stream.buf.slice(s, got));
+					if (got < streamEnd) {
+						const b = await rangeBytes(this.url, got, streamEnd, this.net, this.signal, this.expectedLength, this.credentials);
+						if (b) this.add(got, b);
+					}
 				}
 			} finally {
-				for (let g = s; g < reach; g += RANGE_GRANULE) this.pending.delete(g);
+				for (let g = s; g < streamEnd; g += RANGE_GRANULE) this.pending.delete(g);
 			}
 		})();
-		for (let g = s; g < reach; g += RANGE_GRANULE) this.pending.set(g, head);
+		for (let g = s; g < streamEnd; g += RANGE_GRANULE) this.pending.set(g, head);
 		await Promise.all([head, rest]);
 	}
 
@@ -1273,6 +1282,14 @@ function imageMasks(store: SeedBlocks, rangeXref: RangeXref, path: PagePathResou
 	);
 }
 
+/** Pre-started tail range request fired at t=0 alongside the probe when `fileSize` is known in (EAGER_RACE_MIN, RACE_FILE_MAX]. */
+interface SpeculativeTail {
+	start: number;
+	end: number;
+	promise: Promise<Uint8Array | null>;
+	abort: () => void;
+}
+
 // Small files come back whole from the probe (one request beats a round trip per block); larger ones open from range reads.
 export async function openUrl(
 	url: string,
@@ -1324,24 +1341,64 @@ export async function openUrl(
 	}
 	const askedAt = epochNow();
 	// A server that refuses the ranged request (e.g. a CORS preflight for `Range`) still serves the plain one, so the probe is not retried.
-	const res = await fetchPdf(url, { credentials, headers: { Range: `bytes=0-${RACE_FILE_MAX - 1}` }, signal }).then(answered, () => null);
-	if (!res) return download();
+	const probePromise = fetchPdf(url, { credentials, headers: { Range: `bytes=0-${RACE_FILE_MAX - 1}` }, signal }).then(answered, () => null);
+	// Known mid-size file (2-32 MiB): fire the tail range read right after the probe at t=0
+	// so `race()` starts xref parsing immediately when probe headers land instead of waiting a second RTT.
+	let specTail: SpeculativeTail | undefined;
+	let cleanupSpecTail: (() => void) | undefined;
+	if (fileSize !== undefined && Number.isSafeInteger(fileSize) && fileSize > EAGER_RACE_MIN && fileSize <= RACE_FILE_MAX) {
+		const specAc = new AbortController();
+		const onAbort = () => specAc.abort();
+		if (signal.aborted) specAc.abort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		cleanupSpecTail = () => signal.removeEventListener("abort", onAbort);
+		const specStart = Math.floor(Math.max(0, fileSize - TAIL_BYTES) / RANGE_GRANULE) * RANGE_GRANULE;
+		const specPromise = rangeBytes(url, specStart, fileSize, net, specAc.signal, fileSize, credentials);
+		void specPromise.finally(cleanupSpecTail);
+		specTail = {
+			start: specStart,
+			end: fileSize,
+			promise: specPromise,
+			abort: () => {
+				cleanupSpecTail?.();
+				specAc.abort();
+			},
+		};
+	}
+	const res = await probePromise;
+	if (!res) {
+		specTail?.abort();
+		return download();
+	}
 	const rttMs = epochNow() - askedAt;
 	const header = (name: string) => res.headers.get(name);
 	const verdict = probeVerdict({ status: res.status, contentRange: header("Content-Range"), contentEncoding: header("Content-Encoding"), contentLength: header("Content-Length") }, RACE_FILE_MAX);
-	if (verdict.kind === "full-body") return { blob: await res.blob().catch(() => downloadPdf(url, { credentials, signal }, answered)), mode: "download" };
+	if (verdict.kind === "full-body") {
+		specTail?.abort();
+		return { blob: await res.blob().catch(() => downloadPdf(url, { credentials, signal }, answered)), mode: "download" };
+	}
 	let length = verdict.kind === "range" || verdict.kind === "whole" ? verdict.length : 0;
 	if (verdict.kind === "need-length") {
+		specTail?.abort();
+		specTail = undefined;
 		net.requests++;
 		const head = await fetchRetrying(url, { method: "HEAD", credentials, signal }).catch(() => null);
 		length = Number(head?.ok ? head.headers.get("Content-Length") : 0) || 0;
 	}
 	if (!length || verdict.kind === "download") {
+		specTail?.abort();
 		void res.body?.cancel().catch(() => {});
 		return download();
 	}
-	if (length > RACE_FILE_MAX) return openRanges(url, length, res, firstPage, target, signal, net, 0, false, credentials);
-	return race(url, res, length, rttMs, firstPage, target, signal, net, credentials);
+	if (specTail && length !== specTail.end) {
+		specTail.abort();
+		specTail = undefined;
+	}
+	if (length > RACE_FILE_MAX) {
+		specTail?.abort();
+		return openRanges(url, length, res, firstPage, target, signal, net, 0, false, credentials);
+	}
+	return race(url, res, length, rttMs, firstPage, target, signal, net, credentials, specTail);
 }
 
 /**
@@ -1359,21 +1416,20 @@ async function race(
 	signal: AbortSignal,
 	net: NetCount,
 	credentials: RequestCredentials = "same-origin",
+	specTail?: SpeculativeTail,
 ): Promise<Opened> {
 	const stream = new FileStream(res, length, rttMs, net);
 	const ranging = new AbortController();
-	signal.addEventListener(
-		"abort",
-		() => {
-			stream.stop();
-			ranging.abort();
-		},
-		{ once: true },
-	);
+	const onSignalAbort = () => {
+		stream.stop();
+		ranging.abort();
+		specTail?.abort();
+	};
+	signal.addEventListener("abort", onSignalAbort, { once: true });
 	const eager = length > EAGER_RACE_MIN;
 	const farTail = length > WHOLE_FILE_MAX;
 	let viaRanges: Promise<Opened> | null = null;
-	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, farTail, credentials));
+	const ranges = () => (viaRanges ??= openRanges(url, length, stream, firstPage, target, ranging.signal, net, rttMs, farTail, credentials, specTail));
 	const slow = eager
 		? Promise.resolve()
 		: new Promise<void>((resolve) => {
@@ -1390,8 +1446,20 @@ async function race(
 				}
 			});
 	const viaWhole = stream.whole.then((blob): Opened | Promise<Opened> => (blob ? { blob, mode: "whole" } : ranges()));
-	const opened = await Promise.race([slow.then(ranges).catch(() => viaWhole), viaWhole]);
-	if ("blob" in opened) ranging.abort();
+	let opened: Opened;
+	try {
+		opened = await Promise.race([slow.then(ranges).catch(() => viaWhole), viaWhole]);
+	} catch (err) {
+		signal.removeEventListener("abort", onSignalAbort);
+		ranging.abort();
+		specTail?.abort();
+		throw err;
+	}
+	if ("blob" in opened) {
+		signal.removeEventListener("abort", onSignalAbort);
+		ranging.abort();
+		specTail?.abort();
+	}
 	if (!("seeds" in opened) && opened.mode !== "whole") stream.stop();
 	return opened;
 }
@@ -1415,6 +1483,7 @@ async function openRanges(
 	rttMs = 0,
 	farTail = false,
 	credentials: RequestCredentials = "same-origin",
+	specTail?: SpeculativeTail,
 ): Promise<Opened> {
 	const store = new SeedBlocks(url, length, net, signal, undefined, credentials);
 	if (head instanceof FileStream) {
@@ -1422,7 +1491,13 @@ async function openRanges(
 		store.waitMs = rttMs;
 	}
 	const tailStart = Math.floor(Math.max(0, length - TAIL_BYTES) / RANGE_GRANULE) * RANGE_GRANULE;
-	const tail = store.ensure([[tailStart, length]]);
+	const tail =
+		specTail && specTail.start === tailStart && specTail.end === length
+			? specTail.promise.then((bytes) => {
+					if (bytes) store.add(tailStart, bytes);
+					else if (!signal.aborted) return store.ensure([[tailStart, length]]);
+				})
+			: store.ensure([[tailStart, length]]);
 	const farStart = Math.floor(Math.max(0, length - RACE_TAIL_BYTES) / RANGE_GRANULE) * RANGE_GRANULE;
 	const far = farTail && head instanceof FileStream && farStart < tailStart ? farTailWorthIt(head, rttMs, tailStart - farStart).then((yes) => (yes ? store.ensure([[farStart, tailStart]]) : undefined)) : null;
 	const headBytes =
