@@ -1507,7 +1507,7 @@ export interface WarmupWorkersOptions {
 	offscreen?: boolean;
 	/** compositor mode (default: `"auto"`), used to check whether OffscreenCanvas compositing will be used */
 	compositor?: CoreOptions["compositor"];
-	/** evict unclaimed standby workers after this many ms (default: 60_000) */
+	/** evict unclaimed standby workers after this many ms (default: 300_000) */
 	idleMs?: number;
 }
 
@@ -1608,7 +1608,7 @@ export function preloadPdfium(wasmUrl: string, options?: Omit<WarmupWorkersOptio
  * Pre-spawns at most one clean, never-used standby raster worker (with PDFium
  * pre-instantiated) and one standby compositor worker so the next `createViewer`
  * claims them without waiting for worker boot. Unclaimed workers are terminated
- * automatically after `idleMs` (default 60s).
+ * automatically after `idleMs` (default 5 min).
  */
 export function warmupWorkers(options: WarmupWorkersOptions): void {
 	if (typeof Worker === "undefined" || typeof location === "undefined") return;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sameStandbyKey, type StandbyKey, StandbyWorkerPool } from "../src/worker-pool.ts";
+import { DEFAULT_STANDBY_IDLE_MS, sameStandbyKey, type StandbyKey, StandbyWorkerPool } from "../src/worker-pool.ts";
 import { startWorker } from "../src/worker-start.ts";
 
 type Listener = (ev: { data?: unknown; message?: string }) => void;
@@ -391,6 +391,29 @@ test("idleMs handles Infinity, NaN, and >2^31-1 without immediate 0ms eviction",
 		assert.equal(w2.terminated, false);
 		assert.equal(pool.has("raster", key), true);
 		pool.dispose();
+	} finally {
+		clock.restore();
+	}
+});
+
+test("default standby idle TTL survives multi-minute reading gaps before evicting", () => {
+	const clock = fakeClock();
+	try {
+		assert.equal(DEFAULT_STANDBY_IDLE_MS, 300_000);
+		const pool = new StandbyWorkerPool();
+		const key = rasterKey();
+		const w = new FakeWorker();
+		pool.warm(key, () => w as unknown as Worker);
+
+		// Still warm after 4 minutes of reading (previously evicted at 60s).
+		clock.advance(240_000);
+		assert.equal(w.terminated, false);
+		assert.equal(pool.has("raster", key), true);
+
+		// Evicts cleanly once the 5-minute idle window elapses.
+		clock.advance(60_000);
+		assert.equal(w.terminated, true);
+		assert.equal(pool.has("raster"), false);
 	} finally {
 		clock.restore();
 	}
