@@ -1743,3 +1743,202 @@ test("downloadPdf attaches HTTP status code to EngineError on non-OK responses",
 		},
 	);
 });
+
+test("openUrl fires speculative tail at t=0 alongside probe for known mid-size PDFs and reuses it without duplicate fetch", async () => {
+	const midSize = 6 * 1024 * 1024;
+	const tailStart = Math.floor((midSize - 256 * 1024) / (16 * 1024)) * (16 * 1024);
+	const expectedTailRange = `bytes=${tailStart}-${midSize - 1}`;
+	let probeResolved = false;
+	let tailStartedBeforeProbeResolved = false;
+	let releaseProbe!: () => void;
+	const probeGate = new Promise<void>((r) => {
+		releaseProbe = r;
+	});
+	const probeTimeout = setTimeout(releaseProbe, 100);
+	const calls: { range: string | null }[] = [];
+
+	await withMockFetch(
+		async (_url, init) => {
+			const range = new Headers(init?.headers).get("Range");
+			calls.push({ range });
+			if (range === `bytes=0-${RACE_FILE_MAX - 1}`) {
+				await probeGate;
+				clearTimeout(probeTimeout);
+				probeResolved = true;
+				const headChunk = new Uint8Array(HEAD_BYTES);
+				headChunk.set(new TextEncoder().encode("%PDF-1.7\n"), 0);
+				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(headChunk);
+					},
+				});
+				return new Response(stream, {
+					status: 206,
+					headers: {
+						"Content-Length": String(midSize),
+						"Content-Range": `bytes 0-${midSize - 1}/${midSize}`,
+					},
+				});
+			}
+			if (range === expectedTailRange) {
+				if (!probeResolved) tailStartedBeforeProbeResolved = true;
+				releaseProbe();
+				return makeRangeResponse(tailStart, midSize - 1, midSize);
+			}
+			const parsed = parseRange(range);
+			assert.ok(parsed, `unexpected non-range call: ${range}`);
+			return makeRangeResponse(parsed[0], parsed[1], midSize);
+		},
+		async () => {
+			const ac = new AbortController();
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/mid.pdf", true, true, 0, ac.signal, net, midSize);
+			ac.abort();
+			assert.ok("length" in opened, "opened via ranges");
+			assert.equal(opened.length, midSize);
+			assert.equal(tailStartedBeforeProbeResolved, true, "speculative tail must fire at t=0 before probe headers arrive");
+			const tailCalls = calls.filter((c) => c.range === expectedTailRange);
+			assert.equal(tailCalls.length, 1, "speculative tail must be reused without issuing a duplicate tail request");
+		},
+	);
+});
+
+test("openUrl aborts stale speculative tail and falls back cleanly when actual Content-Range length disagrees with fileSize", async () => {
+	const hintSize = 6 * 1024 * 1024;
+	const actualSize = 7 * 1024 * 1024;
+	const staleTailStart = Math.floor((hintSize - 256 * 1024) / (16 * 1024)) * (16 * 1024);
+	const actualTailStart = Math.floor((actualSize - 256 * 1024) / (16 * 1024)) * (16 * 1024);
+	let staleTailAborted = false;
+	const rangesSeen: (string | null)[] = [];
+	await withMockFetch(
+		async (_url, init) => {
+			const range = new Headers(init?.headers).get("Range");
+			rangesSeen.push(range);
+			if (range === `bytes=${staleTailStart}-${hintSize - 1}`) {
+				return new Promise<Response>((_res, rej) => {
+					init?.signal?.addEventListener("abort", () => {
+						staleTailAborted = true;
+						rej(new DOMException("Aborted", "AbortError"));
+					});
+				});
+			}
+			if (range === `bytes=0-${RACE_FILE_MAX - 1}`) {
+				const headChunk = new Uint8Array(HEAD_BYTES);
+				headChunk.set(new TextEncoder().encode("%PDF-1.7\n"), 0);
+				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(headChunk);
+					},
+				});
+				return new Response(stream, {
+					status: 206,
+					headers: {
+						"Content-Length": String(actualSize),
+						"Content-Range": `bytes 0-${actualSize - 1}/${actualSize}`,
+					},
+				});
+			}
+			const parsed = parseRange(range);
+			assert.ok(parsed);
+			return makeRangeResponse(parsed[0], parsed[1], actualSize);
+		},
+		async () => {
+			const ac = new AbortController();
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/grew-mid.pdf", true, true, 0, ac.signal, net, hintSize);
+			ac.abort();
+			assert.ok("length" in opened);
+			assert.equal(opened.length, actualSize);
+			assert.equal(staleTailAborted, true, "stale speculative tail must be aborted when Content-Range disagrees");
+			assert.ok(rangesSeen.includes(`bytes=${actualTailStart}-${actualSize - 1}`), "must fetch authoritative tail at actualSize");
+		},
+	);
+});
+
+test("openUrl aborts speculative tail when server returns 200 full-body", async () => {
+	const midSize = 3 * 1024 * 1024;
+	const tailStart = Math.floor((midSize - 256 * 1024) / (16 * 1024)) * (16 * 1024);
+	let tailAborted = false;
+	await withMockFetch(
+		async (_url, init) => {
+			const range = new Headers(init?.headers).get("Range");
+			if (range === `bytes=${tailStart}-${midSize - 1}`) {
+				return new Promise<Response>((_res, rej) => {
+					init?.signal?.addEventListener("abort", () => {
+						tailAborted = true;
+						rej(new DOMException("Aborted", "AbortError"));
+					});
+				});
+			}
+			return new Response(new Uint8Array(1024), { status: 200, headers: { "Content-Length": "1024" } });
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/no-range.pdf", true, true, 0, new AbortController().signal, net, midSize);
+			assert.ok("blob" in opened);
+			assert.equal(opened.mode, "download");
+			assert.equal(tailAborted, true, "speculative tail must be aborted when server replies 200 full-body");
+		},
+	);
+});
+
+test("openUrl lets a racing FileStream deliver contiguous prefix spans without issuing competing Range reads", async () => {
+	const midSize = 8 * 1024 * 1024;
+	const firstPageEnd = 900 * 1024;
+	const tailStart = Math.floor((midSize - 256 * 1024) / (16 * 1024)) * (16 * 1024);
+	const expectedTailRange = `bytes=${tailStart}-${midSize - 1}`;
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const linHeader = enc(`%PDF-1.7\n1 0 obj\n<< /Linearized 1 /L ${midSize} /H [ 500 100 ] /O 3 /E ${firstPageEnd} /N 10 /T ${midSize - 500} >>\nendobj\n`);
+	const extraRanges: string[] = [];
+
+	await withMockFetch(
+		async (_url, init) => {
+			const range = new Headers(init?.headers).get("Range");
+			if (range === `bytes=0-${RACE_FILE_MAX - 1}`) {
+				await new Promise((r) => setTimeout(r, 60));
+				let sent = 0;
+				const stream = new ReadableStream<Uint8Array>({
+					async pull(controller) {
+						if (init?.signal?.aborted) {
+							controller.close();
+							return;
+						}
+						if (sent >= 1024 * 1024) return;
+						const chunk = new Uint8Array(64 * 1024);
+						if (sent === 0) chunk.set(linHeader, 0);
+						if (sent > 0) await new Promise((r) => setTimeout(r, 15));
+						if (init?.signal?.aborted) {
+							controller.close();
+							return;
+						}
+						sent += chunk.length;
+						controller.enqueue(chunk);
+					},
+				});
+				return new Response(stream, {
+					status: 206,
+					headers: {
+						"Content-Length": String(midSize),
+						"Content-Range": `bytes 0-${midSize - 1}/${midSize}`,
+					},
+				});
+			}
+			if (range === expectedTailRange) {
+				await new Promise((r) => setTimeout(r, 60));
+				return makeRangeResponse(tailStart, midSize - 1, midSize);
+			}
+			if (range) extraRanges.push(range);
+			const parsed = parseRange(range);
+			assert.ok(parsed);
+			return makeRangeResponse(parsed[0], parsed[1], midSize);
+		},
+		async () => {
+			const ac = new AbortController();
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const opened = await openUrl("https://example.test/lin-stream.pdf", true, true, 0, ac.signal, net, midSize);
+			ac.abort();
+			assert.ok("seeds" in opened, "opened via ranges");
+			assert.deepEqual(extraRanges, [], "contiguous prefix within STREAM_SEED_MAX must come from the stream without a competing Range split");
+		},
+	);
+});
