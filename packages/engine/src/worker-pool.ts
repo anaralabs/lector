@@ -5,8 +5,8 @@ import type { CreateWorker, WorkerType } from "./worker-start";
 
 export type WorkerKind = "raster" | "core";
 
-/** Unclaimed standby workers are terminated after this long so idle tabs hold no extra threads or WASM heaps. */
-export const DEFAULT_STANDBY_IDLE_MS = 60_000;
+/** Unclaimed standby workers are terminated after this long so idle tabs hold no extra threads or WASM heaps while surviving typical multi-minute reading pauses. */
+export const DEFAULT_STANDBY_IDLE_MS = 300_000;
 
 /** Short defer after first paint before replenishing so background warmup never competes with initial frames. */
 export const DEFAULT_REPLENISH_DELAY_MS = 100;
