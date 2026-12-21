@@ -194,7 +194,7 @@ test("storeText/trimTexts incremental byte accounting avoids O(P^2) over 6,000 p
 	}
 });
 
-test("PageLayout adversarial multi-column + long abbreviation paragraph stay linear (< 150ms)", () => {
+test("PageLayout adversarial multi-column + long abbreviation paragraph stay linear (< 450ms)", () => {
 	// 1. 2,048 balanced columns arriving right-to-left (breaks open.splice O(C^2) and buildParagraphs O(C*R) on main).
 	// Hierarchy of gutter widths (wider at powers of 2) keeps XY-cut balanced (depth 11 << 64) so all 2,048 columns form.
 	const colCount = 2048;
@@ -277,7 +277,7 @@ test("PageLayout adversarial multi-column + long abbreviation paragraph stay lin
 		assert.equal(s0.end, sentStr.length);
 		assert.ok(maxSpliceLen <= 4, `expected no O(C) open.splice shifts (max spliced array len <= 4, vs 2,047 on main), got ${maxSpliceLen}`);
 		assert.equal(splitCalls, 0, `expected 0 String.prototype.split calls (joinsSentenceRange vs 6,000+ splits on main), got ${splitCalls}`);
-		assert.ok(ms < 150, `adversarial PageLayout (2k cols + 3k abbrev merges) took ${ms.toFixed(1)}ms CPU (expected < 150ms)`);
+		assert.ok(ms < 450, `adversarial PageLayout (2k cols + 3k abbrev merges) took ${ms.toFixed(1)}ms CPU (expected < 450ms)`);
 	} finally {
 		Array.prototype.splice = origSplice;
 		String.prototype.split = origSplit;

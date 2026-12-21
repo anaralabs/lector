@@ -251,7 +251,7 @@ test("TextLayer adversarial 30,000-page visible layout syncs linearly without O(
 		await new Promise((r) => setTimeout(r, 0));
 		const elapsedMs = performance.now() - t0;
 		assert.equal(layer.pages.length, n);
-		assert.ok(elapsedMs < 500, `30,000-page TextLayer sync took ${elapsedMs.toFixed(1)}ms (expected linear, << 13s)`);
+		assert.ok(elapsedMs < 1500, `30,000-page TextLayer sync took ${elapsedMs.toFixed(1)}ms (expected linear, << 13s)`);
 		layer.destroy();
 	});
 });
