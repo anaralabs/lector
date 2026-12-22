@@ -66,7 +66,14 @@ export interface Compositor {
 	/** cause: the restored context could not be rebuilt */
 	onLost: (cause?: unknown) => void;
 	onRestored: () => void;
+	/** Frees programs and buffers and releases the context (textures are the owner's). */
 	dispose(): void;
+	/** Reset transient bindings/pool and shrink the backing buffer when parking a compositor for reuse. */
+	park?(): boolean;
+	/** True when a parked compositor's underlying GPU context is still live and safe to adopt. */
+	isHealthy?(): boolean;
+	/** Update the recycled 512x512 tile texture pool cap when a parked compositor is reused. */
+	setTilePoolMax?(max: number): void;
 	resize(w: number, h: number): void;
 	/** gamma is baked in by backends that cannot apply it per draw */
 	upload(pixels: Uint8Array | ImageBitmap, w: number, h: number, gamma: number, baked?: boolean): unknown;
@@ -121,7 +128,7 @@ export class GLCompositor implements Compositor {
 	private tilePoolSet = new Set<WebGLTexture>();
 	private static readonly TILE_POOL_MAX = 32;
 	private static readonly TILE_SIZE = 512;
-	private readonly tilePoolMax: number;
+	private tilePoolMax: number;
 	private activeBytes = 0;
 	private pooledBytes = 0;
 	private maxTexSize = 0;
@@ -377,6 +384,49 @@ export class GLCompositor implements Compositor {
 		this.tilePool = [];
 		this.tilePoolSet.clear();
 		this.pooledBytes = 0;
+	}
+
+	/** Frees pooled textures and shrinks the drawing buffer to 1x1 so a parked WebGL2 context holds minimal VRAM while keeping shaders alive. */
+	park(): boolean {
+		this.onLost = () => {};
+		this.onRestored = () => {};
+		if (this.lost || this.gl.isContextLost()) {
+			this.dispose();
+			return false;
+		}
+		this.trim();
+		this.activeBytes = 0;
+		this.tone = null;
+		this.resize(1, 1);
+		this.resetState();
+		const gl = this.gl;
+		gl.bindTexture(gl.TEXTURE_2D, null);
+		gl.disable(gl.SCISSOR_TEST);
+		gl.disable(gl.BLEND);
+		gl.viewport(0, 0, 1, 1);
+		gl.clearColor(0, 0, 0, 1);
+		gl.clear(gl.COLOR_BUFFER_BIT);
+		if (gl.isContextLost()) {
+			this.lost = true;
+			this.dispose();
+			return false;
+		}
+		return true;
+	}
+
+	isHealthy(): boolean {
+		return !this.lost && !this.gl.isContextLost();
+	}
+
+	setTilePoolMax(max: number) {
+		this.tilePoolMax = Math.max(0, Math.floor(max));
+		while (this.tilePool.length > this.tilePoolMax) {
+			const tex = this.tilePool.pop()!;
+			this.tilePoolSet.delete(tex);
+			const bytes = GLCompositor.TILE_SIZE * GLCompositor.TILE_SIZE * 4;
+			this.pooledBytes = Math.max(0, this.pooledBytes - bytes);
+			if (!this.lost && !this.gl.isContextLost()) this.gl.deleteTexture(tex);
+		}
 	}
 
 	begin(clear: [number, number, number]) {

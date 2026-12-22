@@ -418,3 +418,47 @@ test("default standby idle TTL survives multi-minute reading gaps before evictin
 		clock.restore();
 	}
 });
+
+test("StandbyWorkerPool tracks warmed/parked core canvas, clears it on gl-lost, and disposes cleanly on eviction", () => {
+	const clock = fakeClock();
+	try {
+		const pool = new StandbyWorkerPool({ defaultIdleMs: 5000 });
+		const key = coreKey();
+		const w1 = new FakeWorker();
+		const w2 = new FakeWorker();
+		const canvasA = { tag: "canvas-a" } as unknown as HTMLCanvasElement;
+		const canvasB = { tag: "canvas-b" } as unknown as HTMLCanvasElement;
+
+		// 1. Fresh core warmed with a detached canvas returns it on claim.
+		pool.warm(key, () => w1 as unknown as Worker, {
+			onBooted: (worker) => {
+				assert.equal(pool.attachCanvas("core", worker, canvasA), true);
+			},
+		});
+		w1.boot();
+		const claimed1 = pool.claim(key);
+		assert.equal(claimed1?.worker, w1);
+		assert.equal(claimed1?.canvas, canvasA);
+
+		// 2. gl-lost while parked clears the canvas without killing the worker.
+		assert.equal(pool.park(key, w1 as unknown as Worker, { resetToken: 1, canvas: canvasA }), true);
+		for (const l of [...(w1.listeners.get("message") ?? [])]) l({ data: { t: "gl-lost" } });
+		const claimedAfterLoss = pool.claim(key);
+		assert.equal(claimedAfterLoss?.worker, w1);
+		assert.equal(claimedAfterLoss?.canvas, undefined);
+
+		// 3. Recycled core carrying a live GL canvas displaces a fresh non-GL core worker.
+		pool.warm(key, () => w2 as unknown as Worker);
+		assert.equal(pool.park(key, w1 as unknown as Worker, { resetToken: 2, canvas: canvasB }), true);
+		assert.equal(w2.terminated, true, "unwarmed fresh core worker replaced by GL-warm recycled worker");
+
+		// 4. Idle eviction sends { t: "dispose" } before terminating so WebGL2 context releases immediately.
+		clock.advance(5000);
+		assert.ok(w1.posted.some((m) => (m as { t?: string }).t === "dispose"), "sends dispose before terminating GL-warm core worker");
+		assert.equal(w1.terminated, false, "gives worker brief grace period to loseContext before terminate");
+		clock.advance(250);
+		assert.equal(w1.terminated, true);
+	} finally {
+		clock.restore();
+	}
+});

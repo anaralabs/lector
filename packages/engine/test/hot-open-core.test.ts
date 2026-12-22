@@ -264,3 +264,144 @@ test("offscreen eager-tile never stamps firstTileAt or firstTileRasterMs before 
 		core.dispose();
 	}
 });
+
+test("ViewerCore.dispose(true) parks a live WebGL2 compositor at 1x1 and reuses it without recreating context or shaders", () => {
+	let getContextCalls = 0;
+	let compileCalls = 0;
+	let deletedTextures = 0;
+	let lostContextCalls = 0;
+	const gl = new Proxy(
+		{
+			COLOR_BUFFER_BIT: 0x4000,
+			TEXTURE_2D: 0x0de1,
+			RGBA: 0x1908,
+			RGBA8: 0x8058,
+			UNSIGNED_BYTE: 0x1401,
+			TEXTURE0: 0x84c0,
+			TRIANGLE_STRIP: 0x0005,
+			ARRAY_BUFFER: 0x8892,
+			STATIC_DRAW: 0x88e4,
+			FLOAT: 0x1406,
+			VERTEX_SHADER: 0x8b31,
+			FRAGMENT_SHADER: 0x8b30,
+			COMPILE_STATUS: 0x8b81,
+			LINK_STATUS: 0x8b82,
+			BLEND: 0x0be2,
+			SCISSOR_TEST: 0x0c11,
+			SRC_ALPHA: 0x0302,
+			ONE_MINUS_SRC_ALPHA: 0x0303,
+			DST_COLOR: 0x0306,
+			ZERO: 0,
+			ONE: 1,
+			MAX: 0x8008,
+			FUNC_ADD: 0x8006,
+			TEXTURE_MIN_FILTER: 0x2801,
+			TEXTURE_MAG_FILTER: 0x2800,
+			TEXTURE_WRAP_S: 0x2802,
+			TEXTURE_WRAP_T: 0x2802,
+			CLAMP_TO_EDGE: 0x812f,
+			MAX_TEXTURE_SIZE: 0x0d33,
+			MAX_VIEWPORT_DIMS: 0x0d3a,
+			isContextLost: () => false,
+			getShaderParameter: () => true,
+			getProgramParameter: () => true,
+			getUniformLocation: () => ({}),
+			getAttribLocation: () => 0,
+			getParameter: (p: number) => (p === 0x0d3a ? [4096, 4096] : 4096),
+			createShader: () => ({}),
+			compileShader: () => {
+				compileCalls++;
+			},
+			createProgram: () => ({}),
+			createVertexArray: () => ({}),
+			createBuffer: () => ({}),
+			createTexture: () => ({}),
+			deleteTexture: () => {
+				deletedTextures++;
+			},
+			createSampler: () => ({}),
+			getExtension: (name: string) =>
+				name === "WEBGL_lose_context"
+					? {
+							loseContext: () => {
+								lostContextCalls++;
+							},
+						}
+					: null,
+		} as Record<string, unknown>,
+		{
+			get(target, key) {
+				if (key in target) return target[key as string];
+				return () => {};
+			},
+		},
+	);
+	const canvas = {
+		width: 800,
+		height: 600,
+		addEventListener() {},
+		removeEventListener() {},
+		getContext(kind: string) {
+			if (kind !== "webgl2") return null;
+			getContextCalls++;
+			return gl;
+		},
+	};
+
+	const port1 = new FakePort();
+	const rafs1: ((t: number) => void)[] = [];
+	const events1: { type: string; page?: number }[] = [];
+	const core1 = new ViewerCore(
+		canvas as unknown as HTMLCanvasElement,
+		[port1 as unknown as MessagePort],
+		(e) => events1.push(e as { type: string; page?: number }),
+		(cb) => rafs1.push(cb),
+		{ compositor: "webgl2", initialZoom: 2 },
+	);
+	core1.handle({ type: "resize", w: 800, h: 600, dpr: 1 });
+	port1.reply({ t: "opened", pageCount: 1, sizes: [[0, 612, 792]], info: { pageCount: 1, encrypted: false, hasForm: false }, eager: { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" } });
+	port1.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(612 * 792 * 4), ms: 4, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
+	while (rafs1.length) rafs1.shift()!(16);
+	const sharp512 = port1.sent.find((m) => m.t === "tile" && m.w === 512 && m.h === 512);
+	assert.ok(sharp512, "zoom=2 should request at least one 512x512 sharp tile");
+	port1.reply({ t: "tile", id: sharp512.id!, buf: new ArrayBuffer(512 * 512 * 4), w: 512, h: 512, ms: 3, heap: 1000 });
+	while (rafs1.length) rafs1.shift()!(32);
+	assert.equal(events1.some((e) => e.type === "painted" && e.page === 0), true, "core1 should paint page 0");
+	assert.equal(getContextCalls, 1);
+	assert.equal(compileCalls, 4, "compiles 2 vertex + 2 fragment shaders once");
+
+	const parked = core1.dispose(true);
+	assert.ok(parked, "dispose(true) returns live WebGL2 compositor");
+	assert.equal(lostContextCalls, 0, "parking must not call loseContext");
+	assert.equal(canvas.width, 1, "parking shrinks backbuffer width to 1");
+	assert.equal(canvas.height, 1, "parking shrinks backbuffer height to 1");
+	assert.ok(deletedTextures >= 2, "parking frees the base tile and trims pooled 512x512 textures so VRAM drops to 0");
+	assert.equal(parked.textureBytes, 0);
+
+	const port2 = new FakePort();
+	const rafs2: ((t: number) => void)[] = [];
+	const events2: { type: string; page?: number }[] = [];
+	const core2 = new ViewerCore(
+		canvas as unknown as HTMLCanvasElement,
+		[port2 as unknown as MessagePort],
+		(e) => events2.push(e as { type: string; page?: number }),
+		(cb) => rafs2.push(cb),
+		{ compositor: "webgl2", initialZoom: 1 },
+		false,
+		parked,
+	);
+	try {
+		assert.equal(getContextCalls, 1, "reusing parked compositor must not call getContext again");
+		assert.equal(compileCalls, 4, "reusing parked compositor must not recompile shaders");
+		core2.handle({ type: "resize", w: 640, h: 480, dpr: 1 });
+		assert.equal(canvas.width, 640);
+		assert.equal(canvas.height, 480);
+		port2.reply({ t: "opened", pageCount: 1, sizes: [[0, 612, 792]], info: { pageCount: 1, encrypted: false, hasForm: false }, eager: { page: 0, scale: 1, w: 612, h: 792, baked: false, bakeTag: "" } });
+		port2.reply({ t: "eager-tile", page: 0, scale: 1, w: 612, h: 792, buf: new ArrayBuffer(612 * 792 * 4), ms: 5, heap: 1000, wasmBytes: 1000, cacheBytes: 0 });
+		while (rafs2.length) rafs2.shift()!(16);
+		assert.equal(events2.some((e) => e.type === "painted" && e.page === 0), true);
+	} finally {
+		core2.dispose();
+	}
+	assert.equal(lostContextCalls, 1, "final non-parked dispose releases the WebGL2 context");
+});

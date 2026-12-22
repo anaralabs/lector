@@ -1567,6 +1567,10 @@ const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Pa
 const compiled = new Map<string, Promise<WebAssembly.Module | undefined>>();
 /** raster workers of every open viewer in this page */
 let livePdfiumWorkers = 0;
+/** offscreen WebGL2 compositor workers of every open viewer in this page */
+let liveWebglCores = 0;
+/** cap standby WebGL2 pre-warming when the page already holds many live GPU contexts */
+const MAX_WARM_GL_CORES = 6;
 const standbyPool = new StandbyWorkerPool();
 
 export interface WarmupWorkersOptions {
@@ -1643,6 +1647,22 @@ function warmRasterWorker(worker: Worker, wasmUrl: string, pdfiumJsUrl: string |
 	});
 }
 
+function warmCoreWorker(worker: Worker, compositor: CompositorKind, isActive: () => boolean): void {
+	if (compositor !== "webgl2" || liveWebglCores >= MAX_WARM_GL_CORES || typeof document === "undefined") return;
+	if (!isActive()) return;
+	try {
+		const canvas = document.createElement("canvas");
+		canvas.width = 1;
+		canvas.height = 1;
+		if (typeof canvas.transferControlToOffscreen !== "function") return;
+		const offscreen = canvas.transferControlToOffscreen();
+		worker.postMessage({ t: "warmup-gl", canvas: offscreen }, [offscreen]);
+		standbyPool.attachCanvas("core", worker, canvas);
+	} catch {
+		// Best-effort GPU warmup: standby worker still stays warm even if OffscreenCanvas transfer fails.
+	}
+}
+
 function compilePdfium(wasmUrl: string): Promise<WebAssembly.Module | undefined> {
 	if (typeof WebAssembly !== "object" || typeof location === "undefined") return Promise.resolve(undefined);
 	const url = new URL(wasmUrl, location.href).href;
@@ -1711,7 +1731,10 @@ export function warmupWorkers(options: WarmupWorkersOptions): void {
 		standbyPool.warm(
 			key,
 			() => createEngineWorker("core", "lector-compositor", workerType, options.workerUrls?.core, options.createWorker),
-			{ idleMs: options.idleMs },
+			{
+				idleMs: options.idleMs,
+				onBooted: (worker, isActive) => warmCoreWorker(worker, compositor, isActive),
+			},
 		);
 	}
 }
@@ -1909,10 +1932,39 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
 		const rasterKey = standbyKey("raster", workerType, workerUrls?.raster, createWorker, wasmUrl, pdfiumJsUrl);
 		const coreKey = standbyKey("core", workerType, workerUrls?.core, createWorker);
-		const spawn = (kind: WorkerKind, name: string, onmessage: (ev: MessageEvent) => void, onLoadFailed: (ev: ErrorEvent) => void, allowStandby = false) => {
+		// Probed, not just feature-tested: Safari 16.4-16.x can transfer a canvas
+		// but has no WebGL on OffscreenCanvas, so it composites on the main thread.
+		let offscreenNow = (wantOffscreen ?? true) && support.offscreenBy[compositor];
+		const preclaimedCore = offscreenNow ? standbyPool.claim(coreKey) : null;
+		let preclaimedCoreAdopted = false;
+		if (preclaimedCore) {
+			cleanups.push(() => {
+				if (preclaimedCoreAdopted) return;
+				try {
+					preclaimedCore.worker.postMessage({ t: "dispose" });
+				} catch {}
+				setTimeout(() => {
+					try {
+						preclaimedCore.worker.terminate();
+					} catch {}
+				}, 250);
+			});
+		}
+		const canReuseCoreCanvas = offscreenNow && compositor === "webgl2" && !!preclaimedCore?.canvas;
+		const spawn = (
+			kind: WorkerKind,
+			name: string,
+			onmessage: (ev: MessageEvent) => void,
+			onLoadFailed: (ev: ErrorEvent) => void,
+			allowStandby = false,
+			preclaimed?: { worker: Worker; booted: boolean; pendingResetToken: number } | null,
+		) => {
 			let adopted: { worker: Worker; booted: boolean } | undefined;
 			let waitReset = 0;
-			if (allowStandby) {
+			if (preclaimed) {
+				adopted = { worker: preclaimed.worker, booted: preclaimed.booted };
+				waitReset = preclaimed.pendingResetToken;
+			} else if (allowStandby) {
 				const key = kind === "raster" ? rasterKey : coreKey;
 				const claimed = standbyPool.claim(key);
 				if (claimed) {
@@ -2119,11 +2171,13 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			() => {},
 		);
 
-		const canvas = document.createElement("canvas");
+		const canvas = canReuseCoreCanvas ? preclaimedCore!.canvas! : document.createElement("canvas");
 		let display = canvas;
 		// Sized in px from `resized` events, so the browser never stretches a stale
 		// buffer while a resize is in flight (the "jelly" look).
-		canvas.style.cssText = "position:absolute;left:0;top:0;display:block;touch-action:none;";
+		canvas.style.cssText = canReuseCoreCanvas
+			? "position:absolute;left:0;top:0;display:block;touch-action:none;width:0;height:0;"
+			: "position:absolute;left:0;top:0;display:block;touch-action:none;";
 		const style = container.style;
 		const saved = [style.position, style.overflow, style.touchAction, style.userSelect, style.getPropertyValue("-webkit-user-select"), style.getPropertyValue("-webkit-touch-callout")];
 		const tabIndex = container.getAttribute("tabindex");
@@ -2144,7 +2198,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		if (container.tabIndex < 0) container.tabIndex = 0;
 		canvas.setAttribute("aria-hidden", "true");
 		container.appendChild(canvas);
-		cleanups.push(() => canvas.remove());
+		cleanups.push(() => {
+			if (canvas.parentElement === container) canvas.remove();
+		});
 		container.dataset.compositor = compositorNow;
 		cleanups.push(() => delete container.dataset.compositor);
 		/** A new canvas under the first one, which stays on top, transparent, so input listeners and pointer capture keep working. */
@@ -2157,7 +2213,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			canvas.before(fresh);
 			canvas.style.opacity = "0";
 			display = fresh;
-			cleanups.push(() => fresh.remove());
+			cleanups.push(() => {
+				if (fresh.parentElement === container) fresh.remove();
+			});
 			return fresh;
 		};
 		const overlay = document.createElement("div");
@@ -2539,8 +2597,10 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		};
 		const progressFns = new Map<number, (r: SearchResults) => void>();
 		const flights = new Map<number, (landed: boolean) => void>();
+		let handedOverCanvas = false;
 		const handOverCanvas = () => {
 			if (destroyed) return;
+			handedOverCanvas = true;
 			try {
 				const fresh = freshCanvas();
 				if (offscreenNow) {
@@ -2723,6 +2783,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 							{
 								idleMs: replenishCore.idleMs,
 								canWarm: () => standbyPool.shouldReplenish(coreKey) !== null,
+								onBooted: (worker, isActive) => warmCoreWorker(worker, compositor, isActive),
 							},
 						);
 					}
@@ -2764,9 +2825,6 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			if (onEvent) host(() => onEvent(e));
 		};
 
-		// Probed, not just feature-tested: Safari 16.4-16.x can transfer a canvas
-		// but has no WebGL on OffscreenCanvas, so it composites on the main thread.
-		let offscreenNow = (wantOffscreen ?? true) && support.offscreenBy[compositor];
 		let postToCore: (msg: CoreInput, transfer?: Transferable[]) => void = () => {};
 		let core: ViewerCore | null = null;
 		const debug = !!(globalThis as { __lectorEngineDebug?: boolean }).__lectorEngineDebug;
@@ -2807,10 +2865,17 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			}
 		};
 		if (offscreenNow) {
-			const offscreen = canvas.transferControlToOffscreen();
+			if (compositor === "webgl2") {
+				liveWebglCores++;
+				cleanups.push(() => {
+					liveWebglCores = Math.max(0, liveWebglCores - 1);
+				});
+			}
+			const offscreen = canReuseCoreCanvas ? null : canvas.transferControlToOffscreen();
 			let worker: Worker | null = null;
 			let coreStarted = false;
 			let coreErrored = false;
+			let reusedCanvasRetried = false;
 			/** messages the worker's core has not confirmed starting with, replayed into a main-thread core if it could not */
 			let unconfirmed: CoreInput[] | null = [];
 			const coreFailed = (ports: MessagePort[], reason: string) => {
@@ -2839,8 +2904,24 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						coreStarted = true;
 						unconfirmed = null;
 						glInitMs = data.glInitMs;
-					}
-					else if (data.t === "core-failed" && !destroyed) coreFailed(data.ports, data.reason);
+					} else if (data.t === "core-need-canvas" && !destroyed) {
+						// Parked WebGL2 context died in the brief window around claim: supply a fresh OffscreenCanvas on the same worker once.
+						if (reusedCanvasRetried || !worker) {
+							coreFailed(data.ports, "parked WebGL2 context unavailable");
+							return;
+						}
+						reusedCanvasRetried = true;
+						let freshOff: OffscreenCanvas;
+						try {
+							freshOff = freshCanvas().transferControlToOffscreen();
+						} catch (err) {
+							coreFailed(data.ports, String((err as Error)?.message ?? err));
+							return;
+						}
+						const sent = unconfirmed ? [...unconfirmed] : [];
+						worker.postMessage({ t: "init", canvas: freshOff, ports: data.ports, options: coreOptions, debug, software }, [freshOff, ...data.ports]);
+						for (const msg of sent) worker.postMessage(msg);
+					} else if (data.t === "core-failed" && !destroyed) coreFailed(data.ports, data.reason);
 				},
 				(ev) => {
 					coreErrored = true;
@@ -2853,7 +2934,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					for (const msg of pendingInput.splice(0)) replayInput(core!, msg);
 				},
 				true,
+				preclaimedCore,
 			);
+			preclaimedCoreAdopted = true;
 			cleanups.push(() => {
 				if (!offscreenNow) return;
 				const w = spawned.current();
@@ -2861,9 +2944,15 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					const token = nextResetToken++;
 					spawned.detach();
 					w.onmessage = null;
-					if (standbyPool.park(coreKey, w, { resetToken: token })) {
+					const canKeepGl = compositorNow === "webgl2" && !handedOverCanvas && liveWebglCores - 1 < MAX_WARM_GL_CORES;
+					const parkCanvas = display;
+					if (canKeepGl) {
+						if (parkCanvas.parentElement === container) parkCanvas.remove();
+						parkCanvas.style.cssText = "position:absolute;left:0;top:0;display:block;touch-action:none;width:0;height:0;";
+					}
+					if (standbyPool.park(coreKey, w, { resetToken: token, ...(canKeepGl && { canvas: parkCanvas }) })) {
 						try {
-							w.postMessage({ t: "reset", token });
+							w.postMessage({ t: "reset", token, ...(canKeepGl && { keepCompositor: true }) });
 							return;
 						} catch {
 							standbyPool.claim(coreKey);
@@ -2882,7 +2971,11 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				if (destroyed) return;
 				coreBootMs = Math.max(0, epochNow() - buildAt);
 				worker = w;
-				w.postMessage({ t: "init", canvas: offscreen, ports: corePorts, options: coreOptions, debug, software }, [offscreen, ...corePorts]);
+				if (canReuseCoreCanvas) {
+					w.postMessage({ t: "init", reuseCompositor: true, ports: corePorts, options: coreOptions, debug, software }, [...corePorts]);
+				} else {
+					w.postMessage({ t: "init", canvas: offscreen!, ports: corePorts, options: coreOptions, debug, software }, [offscreen!, ...corePorts]);
+				}
 				for (const msg of pendingInput.splice(0)) toWorker(msg);
 				postToCore = toWorker;
 			});
