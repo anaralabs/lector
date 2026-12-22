@@ -2450,6 +2450,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 								}),
 								bakeTag: initialBakeTag,
 								...(compositor === "canvas2d" && { bake: { gamma: initialOpts.gamma, tone: initialOpts.dark ? [...initialOpts.paper, ...initialOpts.ink] : null } }),
+								...(compositor !== "canvas2d" && initialOpts.dark && { images: true }),
 							}
 						: undefined;
 				// the racing download finished first: the document opens from it
