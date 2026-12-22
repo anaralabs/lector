@@ -50,6 +50,8 @@ export interface ClaimedWorker {
 	idleMs: number;
 	/** non-zero when a recycled worker is still finishing its `{ t: "reset", token }` barrier */
 	pendingResetToken: number;
+	/** core only: detached `<canvas>` whose `OffscreenCanvas` already holds a live WebGL2 compositor in `worker` */
+	canvas?: HTMLCanvasElement;
 }
 
 export interface WarmOptions {
@@ -67,6 +69,7 @@ interface StandbyEntry {
 	disposed: boolean;
 	recycled: boolean;
 	pendingResetToken: number;
+	canvas?: HTMLCanvasElement;
 	idleMs: number;
 	timer: ReturnType<typeof setTimeout> | undefined;
 	detach: () => void;
@@ -110,17 +113,33 @@ export class StandbyWorkerPool {
 	}
 
 	/** Parks a clean, already-booted worker from a destroyed viewer for instant reuse by the next viewer. */
-	park(key: StandbyKey, worker: Worker, options?: { idleMs?: number; resetToken?: number }): boolean {
+	park(key: StandbyKey, worker: Worker, options?: { idleMs?: number; resetToken?: number; canvas?: HTMLCanvasElement }): boolean {
 		const idleMs = normalizeIdleMs(options?.idleMs, this.defaultIdleMs);
 		const existing = this.slots[key.kind];
-		// Never displace a fresh never-used standby worker with a recycled one.
-		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key)) return false;
+		// Never displace a fresh never-used standby worker with a recycled one unless the recycled core carries a pre-warmed GPU canvas and the existing one does not.
+		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key) && !(options?.canvas && !existing.canvas)) return false;
 		if (existing) this.evict(existing);
-		this.install(key, worker, idleMs, true, options?.resetToken ?? 0);
+		this.install(key, worker, idleMs, true, options?.resetToken ?? 0, undefined, options?.canvas);
 		return true;
 	}
 
-	private install(key: StandbyKey, worker: Worker, idleMs: number, recycled: boolean, pendingResetToken: number, onBooted?: WarmOptions["onBooted"]): StandbyEntry {
+	/** Attaches a pre-warmed detached `<canvas>` to the currently parked standby worker for `kind`, if still active. */
+	attachCanvas(kind: WorkerKind, worker: Worker, canvas: HTMLCanvasElement): boolean {
+		const entry = this.slots[kind];
+		if (!entry || entry.worker !== worker || entry.claimed || entry.failed || entry.disposed) return false;
+		entry.canvas = canvas;
+		return true;
+	}
+
+	private install(
+		key: StandbyKey,
+		worker: Worker,
+		idleMs: number,
+		recycled: boolean,
+		pendingResetToken: number,
+		onBooted?: WarmOptions["onBooted"],
+		canvas?: HTMLCanvasElement,
+	): StandbyEntry {
 		const entry: StandbyEntry = {
 			key,
 			worker,
@@ -130,6 +149,7 @@ export class StandbyWorkerPool {
 			disposed: false,
 			recycled,
 			pendingResetToken,
+			canvas,
 			idleMs,
 			timer: undefined,
 			detach: () => {},
@@ -138,17 +158,21 @@ export class StandbyWorkerPool {
 		const onMessage = (ev: MessageEvent) => {
 			if (!isActive()) return;
 			const d = ev.data as { t?: string; token?: number } | null;
+			if (d?.t === "gl-lost") {
+				entry.canvas = undefined;
+				return;
+			}
 			if (recycled) {
 				if (entry.pendingResetToken && d?.t === "reset-done" && d.token === entry.pendingResetToken) {
 					entry.pendingResetToken = 0;
-					worker.removeEventListener("message", onMessage);
+					if (!entry.canvas) worker.removeEventListener("message", onMessage);
 				}
 				return;
 			}
 			if (d?.t !== "boot") return;
-			worker.removeEventListener("message", onMessage);
 			entry.booted = true;
 			onBooted?.(worker, isActive);
+			if (!entry.canvas) worker.removeEventListener("message", onMessage);
 		};
 		const onError = () => {
 			if (!isActive()) return;
@@ -159,7 +183,7 @@ export class StandbyWorkerPool {
 			worker.removeEventListener("message", onMessage);
 			worker.removeEventListener("error", onError);
 		};
-		if (!recycled || pendingResetToken) worker.addEventListener("message", onMessage);
+		if (!recycled || pendingResetToken || canvas) worker.addEventListener("message", onMessage);
 		worker.addEventListener("error", onError);
 		this.slots[key.kind] = entry;
 		this.armIdleTimer(entry);
@@ -177,7 +201,13 @@ export class StandbyWorkerPool {
 			entry.timer = undefined;
 		}
 		entry.detach();
-		return { worker: entry.worker, booted: entry.booted, idleMs: entry.idleMs, pendingResetToken: entry.pendingResetToken };
+		return {
+			worker: entry.worker,
+			booted: entry.booted,
+			idleMs: entry.idleMs,
+			pendingResetToken: entry.pendingResetToken,
+			...(entry.canvas && { canvas: entry.canvas }),
+		};
 	}
 
 	/** Returns the saved warmup config if `key` was previously warmed (even if idle-evicted). */
@@ -250,10 +280,29 @@ export class StandbyWorkerPool {
 			entry.timer = undefined;
 		}
 		entry.detach();
+		const hadCanvas = !!entry.canvas;
+		entry.canvas = undefined;
 		try {
-			entry.worker.terminate();
+			if (hadCanvas) {
+				// Ask core-worker to release its WebGL2 context via WEBGL_lose_context before termination.
+				entry.worker.postMessage({ t: "dispose" });
+				const t = setTimeout(() => {
+					try {
+						entry.worker.terminate();
+					} catch {
+						// ignore termination errors on already-dead workers
+					}
+				}, 250);
+				(t as { unref?: () => void })?.unref?.();
+			} else {
+				entry.worker.terminate();
+			}
 		} catch {
-			// ignore termination errors on already-dead workers
+			try {
+				entry.worker.terminate();
+			} catch {
+				// ignore termination errors on already-dead workers
+			}
 		}
 	}
 }

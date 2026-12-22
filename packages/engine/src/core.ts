@@ -768,6 +768,8 @@ export class ViewerCore {
 		options: Partial<CoreOptions> = {},
 		/** no GPU behind the browser (software GL or no WebGL2): `adaptive: "auto"` starts at low-resolution motion */
 		software = false,
+		/** an already-warmed WebGL2/2D compositor to adopt instead of creating a new GPU context */
+		existingCompositor?: Compositor | null,
 	) {
 		this.emit = emit;
 		this.raf = raf;
@@ -775,7 +777,15 @@ export class ViewerCore {
 		this.opts = { ...defaultOptions, ...options };
 		this.motion = new MotionPolicy(this.opts.adaptive, software);
 		this.uploadPacer = new UploadPacer({ mainThread: typeof document !== "undefined" });
-		this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback, defaultTilePoolMax(this.opts.textureBudgetMB));
+		const tilePoolMax = defaultTilePoolMax(this.opts.textureBudgetMB);
+		if (existingCompositor && !existingCompositor.lost) {
+			existingCompositor.setTilePoolMax?.(tilePoolMax);
+			existingCompositor.resetState();
+			this.gl = existingCompositor;
+		} else {
+			existingCompositor?.dispose();
+			this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback, tilePoolMax);
+		}
 		this.syncTone();
 		this.pool = new RasterPool(ports);
 		this.pool.onOpened = (pageCount, sizes, info, timing, eager) => this.opened(pageCount, sizes, info, timing, eager);
@@ -949,10 +959,12 @@ export class ViewerCore {
 
 	/**
 	 * Stops the frame loop and timers, closes the worker ports and frees GPU
-	 * resources. The core is unusable afterwards; requests in flight never answer.
+	 * resources. When `keepCompositor` is true, detaches and returns the live
+	 * WebGL2 compositor (shrunk to 1x1 with textures freed) for reuse by the next
+	 * viewer on the same canvas instead of losing the GPU context.
 	 */
-	dispose() {
-		if (this.disposed) return;
+	dispose(keepCompositor = false): Compositor | null {
+		if (this.disposed) return null;
 		this.disposed = true;
 		this.flight = null;
 		this.pending = null;
@@ -985,8 +997,14 @@ export class ViewerCore {
 		this.textWaiters.clear();
 		this.annotations.clear();
 		this.figures.clear();
-		this.gl.dispose();
+		let kept: Compositor | null = null;
+		if (keepCompositor && this.gl.kind === "webgl2" && this.gl.park?.()) {
+			kept = this.gl;
+		} else {
+			this.gl.dispose();
+		}
 		this.emit = () => {};
+		return kept;
 	}
 
 	/** Every texture died with the old context: tiles are fetched again; pixels waiting for upload are kept. */

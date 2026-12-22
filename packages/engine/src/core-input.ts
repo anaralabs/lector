@@ -17,6 +17,10 @@ export type CoreReply =
 	| { t: "core-started"; glInitMs: number }
 	/** clean reset completed before the worker is reused by the next viewer */
 	| { t: "reset-done"; token: number }
+	/** a parked/warmed WebGL2 context was lost while idle in the standby pool */
+	| { t: "gl-lost" }
+	/** a reused compositor had no healthy parked WebGL2 context; return ports so the viewer can supply a fresh OffscreenCanvas */
+	| { t: "core-need-canvas"; ports: MessagePort[] }
 	/** the compositor could not start in the worker; its unused raster ports come back */
 	| { t: "core-failed"; reason: string; ports: MessagePort[] };
 
