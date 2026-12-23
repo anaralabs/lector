@@ -19,7 +19,7 @@ for (const key of PDFIUM_MODERN_ASSETS) {
 // The same PDFium as plain JS (Binaryen wasm2js) for browsers with WebAssembly off, e.g. Safari's Lockdown Mode.
 // The raster worker imports it and calls asmFunc with the glue's imports, as instantiating the wasm would.
 const wasm2js = join(dirname(require.resolve("binaryen/package.json")), "bin/wasm2js");
-const asm = execFileSync(process.execPath, [wasm2js, "dist/pdfium.wasm", "--mvp-features", "--enable-sign-ext", "--enable-mutable-globals", "-O2"], { maxBuffer: 1 << 30 }).toString();
+const asm = execFileSync(process.execPath, [wasm2js, "dist/pdfium.wasm", "--mvp-features", "--enable-sign-ext", "--enable-mutable-globals", "--enable-bulk-memory", "-O2"], { maxBuffer: 1 << 30 }).toString();
 const tail = asm.indexOf("\nvar retasmFunc = asmFunc(");
 if (tail < 0 || !asm.includes("function asmFunc(imports)")) throw new Error("postbuild: unexpected wasm2js output");
 await writeFile("dist/pdfium.asm.js", `${asm.slice(0, tail).replace(/^import \* as \w+ from '[\w-]+';\n/gm, "")}\nexport { asmFunc };\n`);

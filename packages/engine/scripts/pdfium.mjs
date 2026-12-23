@@ -86,7 +86,30 @@ function edit(source, pattern, replace, what, min = 1) {
 	return result;
 }
 
-function main() {
+// Keep the original internal name so Binaryen rewrites all call indices, including
+// the function table, when the import becomes a local (i32, i32, i32) -> void.
+async function nativeMemcpy(bytes) {
+	const { default: bin } = await import("binaryen");
+	const mod = bin.readBinary(bytes);
+	try {
+		for (let i = 0; i < mod.getNumFunctions(); i++) {
+			const fn = bin.getFunctionInfo(mod.getFunctionByIndex(i));
+			if (fn.module !== "env" || fn.base !== "_emscripten_memcpy_js") continue;
+			if (fn.params !== bin.createType([bin.i32, bin.i32, bin.i32]) || fn.results !== bin.none) break;
+			mod.removeFunction(fn.name);
+			const arg = (index) => mod.local.get(index, bin.i32);
+			mod.addFunction(fn.name, fn.params, fn.results, [], mod.memory.copy(arg(0), arg(1), arg(2)));
+			const wasm = mod.emitBinary();
+			if (!WebAssembly.validate(wasm)) throw new Error("scripts/pdfium.mjs: invalid patched wasm");
+			return wasm;
+		}
+		throw new Error("scripts/pdfium.mjs: unexpected or missing env._emscripten_memcpy_js import");
+	} finally {
+		mod.dispose();
+	}
+}
+
+async function main() {
 	const pkgDir = dirname(dirname(require.resolve("@embedpdf/pdfium/pdfium.wasm")));
 	const pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
 	const binaryenDir = dirname(require.resolve("binaryen/package.json"));
@@ -107,7 +130,8 @@ function main() {
 		// The input needs only sign-ext and mutable-globals; enabling no more keeps
 		// Binaryen from emitting newer instructions than the original.
 		const features = ["--mvp-features", "--enable-sign-ext", "--enable-mutable-globals"];
-		execFileSync(process.execPath, [join(binaryenDir, "bin/wasm-metadce"), join(pkgDir, "dist/pdfium.wasm"), ...features, "--graph-file", join(tmp, "graph.json"), "-o", join(out, "pdfium.wasm")], { stdio: ["ignore", "ignore", "inherit"] });
+		execFileSync(process.execPath, [join(binaryenDir, "bin/wasm-metadce"), join(pkgDir, "dist/pdfium.wasm"), ...features, "--graph-file", join(tmp, "graph.json"), "-o", join(tmp, "trimmed.wasm")], { stdio: ["ignore", "ignore", "inherit"] });
+		writeFileSync(join(out, "pdfium.wasm"), await nativeMemcpy(readFileSync(join(tmp, "trimmed.wasm"))));
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
 	}
@@ -115,7 +139,8 @@ function main() {
 	const outExports = wasmExports(wasm);
 	if (outExports.length !== keep.length || keep.some((name) => !outExports.includes(name))) throw new Error("scripts/pdfium.mjs: output exports do not match the kept set");
 
-	// glue
+	// glue — keep `_emscripten_memcpy_js` in `wasmImports` so stock `@embedpdf/pdfium`
+	// and older self-hosted `pdfium.wasm` binaries still instantiate without a LinkError.
 	let glue = readFileSync(join(pkgDir, "dist/index.browser.js"), "utf8");
 	glue = edit(glue, /^Module\['_(\w+)'\] = createExportWrapper\('\w+', \d+\);\n/gm, (line, name) => (API.test(name) && !keepSet.has(name) ? "" : line), "export wrappers", 100);
 	glue = edit(glue, /"_(\w+)",/g, (item, name) => (API.test(name) && !keepSet.has(name) ? "" : item), "unexported-symbol list", 100);
@@ -180,4 +205,4 @@ export declare function init(moduleOverrides: Partial<PdfiumModule>): Promise<Pd
 	console.info(`pdfium: ${exports.length} → ${keep.length} exports, ${input.length} → ${wasm.length} bytes`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

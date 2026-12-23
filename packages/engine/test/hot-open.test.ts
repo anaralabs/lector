@@ -129,6 +129,7 @@ function spawnBuiltRasterWorker(
 		ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
 		/** pass `undefined` for a worker without FileReaderSync (Safari Lockdown Mode) */
 		FileReaderSync?: unknown;
+		wrapExports?: (exports: WebAssembly.Exports) => WebAssembly.Exports;
 	},
 ) {
 	const workerSource = readFileSync(new URL("../dist/raster-worker.js", import.meta.url), "utf8");
@@ -179,7 +180,11 @@ function spawnBuiltRasterWorker(
 		compile: WebAssembly.compile.bind(WebAssembly),
 		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) => {
 			instantiations++;
-			return WebAssembly.instantiate(src as BufferSource, imports);
+			return WebAssembly.instantiate(src as BufferSource, imports).then((result) => {
+				if (!hooks?.wrapExports) return result;
+				const instance = { exports: hooks.wrapExports(result.instance.exports) };
+				return { ...result, instance };
+			});
 		},
 	};
 	const fakeSelf: Record<string, unknown> = {
@@ -807,5 +812,67 @@ test("built raster-worker buffers unlock arriving during async blob read on fres
 	} finally {
 		for (const p of portsToClose) p.close();
 		worker.dispose();
+	}
+});
+
+test("standby primes only an idle worker and releases the dummy render before opening a real PDF", { timeout: 10000 }, async () => {
+	const bytes = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdf = await makePdf(2, "Standby");
+	const wasmUrl = "https://example.test/pdfium.wasm";
+	let coldHeap = 0;
+	for (const mode of ["claimed", "idle", "trap"]) {
+		const calls: string[] = [];
+		const initialized = Promise.withResolvers<void>();
+		const worker = spawnBuiltRasterWorker(bytes, {
+			wrapExports(exports) {
+				const wrapped = { ...exports };
+				for (const name of ["PDFiumExt_Init", "FPDF_LoadCustomDocument", "FPDF_LoadPage", "FPDFBitmap_Create", "FPDF_RenderPageBitmap_Start",
+					"FPDF_RenderPage_Close", "FPDFBitmap_Destroy", "FPDF_ClosePage", "FPDF_CloseDocument"]) {
+					wrapped[name] = (...args: number[]) => {
+						calls.push(name);
+						if (name === "PDFiumExt_Init") setImmediate(initialized.resolve);
+						if (name === "FPDFBitmap_Create") calls.push(args.slice(0, 2).join("x"));
+						if (mode === "trap" && name === "FPDF_RenderPageBitmap_Start" && args[4] === 64) throw new WebAssembly.RuntimeError("unreachable");
+						const result = (exports[name] as Function)(...args);
+						if (name === "FPDF_RenderPageBitmap_Start") calls.push(String(result));
+						return result;
+					};
+				}
+				return wrapped;
+			},
+		});
+		const ch = new MessageChannel();
+		try {
+			worker.send({ t: "warmup", wasmUrl });
+			if (mode !== "claimed") await initialized.promise;
+			const tile = Promise.withResolvers<ArrayBuffer>();
+			let opened: { pageCount: number; openPages: number[]; cacheBytes: number; wasmBytes: number } | undefined;
+			ch.port2.onmessage = ({ data }) => {
+				if (data.t === "error" || data.failed) tile.reject(new Error(data.message ?? "render failed"));
+				if (data.t === "opened") opened = data;
+				if (data.t === "eager-tile") tile.resolve(data.buf);
+			};
+			worker.send({ t: "init", wasmUrl, source: { kind: "blob", blob: worker.blob(pdf) }, port: ch.port1, eagerTile: { page: 0 } });
+			const pixels = await tile.promise;
+			assert.ok(opened);
+			assert.equal(opened.pageCount, 2);
+			assert.deepEqual(opened.openPages, []);
+			assert.equal(opened.cacheBytes, pdf.length);
+			if (mode === "claimed") coldHeap = opened.wasmBytes;
+			assert.equal(opened.wasmBytes, coldHeap);
+			assert.equal(worker.instantiations, mode === "trap" ? 2 : 1);
+			// Frozen eager RGBA output from 0960cd2.
+			assert.equal(createHash("sha256").update(new Uint8Array(pixels)).digest("hex"), "885a639978183234900cb5397868f35bde2c62147fe597d6ff1a9c76c657582b");
+			const beforeOpen = calls.slice(0, calls.lastIndexOf("FPDF_LoadCustomDocument"));
+			if (mode === "claimed") assert.deepEqual(beforeOpen, ["PDFiumExt_Init"]);
+			if (mode === "idle") {
+				assert.deepEqual(beforeOpen, ["PDFiumExt_Init", "FPDF_LoadCustomDocument", "FPDF_LoadPage", "FPDFBitmap_Create", "64x64",
+					"FPDF_RenderPageBitmap_Start", "2", "FPDF_RenderPage_Close", "FPDFBitmap_Destroy", "FPDF_ClosePage", "FPDF_CloseDocument"]);
+			}
+		} finally {
+			ch.port1.close();
+			ch.port2.close();
+			worker.dispose();
+		}
 	}
 });
