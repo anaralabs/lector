@@ -65,7 +65,7 @@ export type SizeHint =
 
 export type ToRaster =
 	/** pre-instantiate PDFium in an idle standby worker before any document arrives */
-	| { t: "warmup"; wasmUrl: string; pdfiumJsUrl?: string; module?: WebAssembly.Module }
+	| { t: "warmup"; wasmUrl: string; wasmColdUrl?: string; pdfiumJsUrl?: string; module?: WebAssembly.Module }
 	/** sizes: omitted for all but one worker (sizes are read as pages are used there) */
 	/** lowMemory: cap PDFium's memory lower (a retry after the browser could not reserve it) */
 	/** eagerTile: render this page's base tile immediately after `opened` without waiting for a core round-trip */
@@ -74,6 +74,8 @@ export type ToRaster =
 			source: DocSource;
 			port: MessagePort;
 			wasmUrl: string;
+			/** optional cold companion for split pdfium-primary.wasm, loaded on demand in the worker */
+			wasmColdUrl?: string;
 			pdfiumJsUrl?: string;
 			/** optional plain-JS PDFium fallback used only if a `lowMemory` worker exhausts every WASM cap with OOM */
 			pdfiumFallbackJsUrl?: string;

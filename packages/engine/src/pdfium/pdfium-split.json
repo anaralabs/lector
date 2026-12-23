@@ -1,0 +1,10 @@
+{
+	"sourceSha256": "124c9b50017c554dc4f648537eca9d8f2ec3dbc69b86ce2a7519559d0f3fdd64",
+	"primarySha256": "55341a2a8571ab60bd2dde53124d1c7e7fdf6babd08f5eb266ec50faee3f1a8e",
+	"coldSha256": "ea3376c142303b5e8f274cdfaa9ee5f1d090a93abc756a3bc9551fe97015f230",
+	"origBytes": 4182850,
+	"primaryBytes": 2484769,
+	"coldBytes": 1667122,
+	"hotFuncs": 2770,
+	"coldFuncs": 6019
+}

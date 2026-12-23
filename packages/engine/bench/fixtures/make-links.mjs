@@ -65,6 +65,7 @@ annots.push(
 contents.node.set(PDFName.of("Annots"), doc.context.obj(annots));
 contents.drawImage(image, { x: 380, y: 80, width: 160, height: 120 });
 
+const out = process.argv[2] ? process.argv[2] : new URL("../../demo/public/links.pdf", import.meta.url);
 const bytes = await doc.save();
-writeFileSync(new URL("../../demo/public/links.pdf", import.meta.url), bytes);
+writeFileSync(out, bytes);
 console.log(`links.pdf: ${bytes.length} bytes`);

@@ -32,6 +32,8 @@
 		"./raster-worker": "./dist/raster-worker.js",
 		"./core-worker": "./dist/core-worker.js",
 		"./pdfium.wasm": "./dist/pdfium.wasm",
+		"./pdfium-primary.wasm": "./dist/pdfium-primary.wasm",
+		"./pdfium-cold.wasm": "./dist/pdfium-cold.wasm",
 		"./pdfium.asm.js": "./dist/pdfium.asm.js",
 		"./package.json": "./package.json"
 	},

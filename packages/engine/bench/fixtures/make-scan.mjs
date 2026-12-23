@@ -82,7 +82,7 @@ p2.drawText("Vector text below the photo", { x: 72, y: 250, size: 14, font, colo
 const p3 = doc.addPage([W, H]);
 p3.drawImage(photo, { x: 0, y: 0, width: W, height: H });
 
-const out = new URL("../../demo/public/scan.pdf", import.meta.url);
+const out = process.argv[2] ? process.argv[2] : new URL("../../demo/public/scan.pdf", import.meta.url);
 const bytes = await doc.save();
 writeFileSync(out, bytes);
-console.log(`wrote ${out.pathname} (${(bytes.length / 1024).toFixed(0)} KB)`);
+console.log(`wrote ${typeof out === "string" ? out : out.pathname} (${(bytes.length / 1024).toFixed(0)} KB)`);

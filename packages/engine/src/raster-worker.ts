@@ -17,6 +17,7 @@ import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, hintedPage
 import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { backoffMs, isNetworkError, ONLINE_WAIT_MS, retryableStatus, retryingSync, untilOnline, wait } from "./retry";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
+import { instantiateMaybeSplit, isSplitPrimaryModule, syncFetchColdModule } from "./wasm-split";
 import { retryUrl } from "./worker-start";
 
 const FPDF_ANNOT = 0x01;
@@ -1316,12 +1317,19 @@ async function instantiatePdfium(
 	imports: WebAssembly.Imports,
 	compiled?: WebAssembly.Module,
 	fetchOpts: WasmFetchOptions = {},
+	coldUrl?: string,
 ): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+	const loadCold = coldUrl
+		? () => {
+				wasmColdModule ??= syncFetchColdModule(coldUrl, retryingSync);
+				return wasmColdModule;
+			}
+		: undefined;
 	if (compiled) {
 		try {
-			const instance = await WebAssembly.instantiate(compiled, imports);
+			const res = await instantiateMaybeSplit(compiled, imports, loadCold);
 			sharedModuleUsed = true;
-			return { instance, module: compiled };
+			return { instance: res.instance, module: compiled };
 		} catch (err) {
 			// out of memory will not improve by compiling again (Firefox can throw a bare string, not RangeError)
 			if (isOutOfMemory(err)) throw err;
@@ -1359,11 +1367,33 @@ async function instantiatePdfium(
 			});
 			if (!res.ok) throw retryableStatus(res.status) ? new RetryableHttpError(`HTTP ${res.status}`) : new Error(`HTTP ${res.status}`);
 			if (memoryCap) {
-				const { source, cap } = await instantiateCappedWasm(new Uint8Array(await res.arrayBuffer()), imports, memoryCap);
+				const { source, cap } = await instantiateCappedWasm(
+					new Uint8Array(await res.arrayBuffer()),
+					imports,
+					memoryCap,
+					async (buf, imp) => {
+						const mod = await WebAssembly.compile(buf);
+						const out = await instantiateMaybeSplit(mod, imp, loadCold);
+						return { instance: out.instance, module: out.module };
+					},
+				);
 				memoryCap = cap;
 				return source;
 			}
-			const streaming = typeof WebAssembly.instantiateStreaming === "function" && res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
+			const isWasmType = res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
+			if (loadCold) {
+				const mod =
+					typeof WebAssembly.compileStreaming === "function" && isWasmType
+						? await WebAssembly.compileStreaming(res)
+						: await WebAssembly.compile(await res.arrayBuffer());
+				if (isSplitPrimaryModule(mod)) {
+					const out = await instantiateMaybeSplit(mod, imports, loadCold);
+					return { instance: out.instance, module: out.module };
+				}
+				const instance = await WebAssembly.instantiate(mod, imports);
+				return { instance, module: mod };
+			}
+			const streaming = typeof WebAssembly.instantiateStreaming === "function" && isWasmType;
 			return streaming ? await WebAssembly.instantiateStreaming(res, imports) : await WebAssembly.instantiate(await res.arrayBuffer(), imports);
 		} catch (err) {
 			if (fetchOpts.signal?.aborted || budget.attemptsLeft <= 0 || !isRetryable(err)) throw err;
@@ -1374,12 +1404,15 @@ async function instantiatePdfium(
 }
 
 let wasmUrl = "";
+let wasmColdUrl: string | undefined;
 /** wasm pages PDFium's memory may grow to, below what the binary declares (`lowMemory` workers) */
 let memoryCap = 0;
 /** 1GB starting ceiling for `lowMemory` workers; `instantiateCappedWasm` steps down on OOM */
 const LOW_MEMORY_PAGES = LOW_MEMORY_CAPS[0]!;
 /** the compiled module, so a fresh instance after a trap needs no download */
 let wasmModule: WebAssembly.Module | undefined;
+/** compiled cold companion cached across trap recoveries */
+let wasmColdModule: WebAssembly.Module | undefined;
 let wasmMs: number | undefined;
 let wasmShared = false;
 let sharedModuleUsed = false;
@@ -1396,6 +1429,7 @@ function newWasmFetchSignal(): AbortSignal {
 let pdfiumJsUrl: string | undefined;
 interface WarmedPdfium {
 	wasmUrl: string;
+	wasmColdUrl: string | undefined;
 	pdfiumJsUrl: string | undefined;
 	ready: Promise<Pdfium>;
 	budget: WasmFetchBudget;
@@ -1417,6 +1451,7 @@ function loadPdfium(
 	jsUrl: string | undefined = pdfiumJsUrl,
 	fetchOpts?: WasmFetchOptions,
 	fallbackJsUrl?: string,
+	coldUrl: string | undefined = wasmColdUrl,
 ): Promise<Pdfium> {
 	return new Promise<Pdfium>((resolve, reject) => {
 		init({
@@ -1427,7 +1462,7 @@ function loadPdfium(
 						return;
 					}
 					try {
-						const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled, fetchOpts);
+						const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled, fetchOpts, coldUrl);
 						wasmModule = module;
 						receive(instance, module);
 					} catch (err) {
@@ -1548,11 +1583,22 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 		void run();
 	};
 	wasmUrl = msg.wasmUrl;
+	if (wasmColdUrl !== msg.wasmColdUrl) {
+		wasmColdUrl = msg.wasmColdUrl;
+		wasmColdModule = undefined;
+	}
 	pdfiumJsUrl = msg.pdfiumJsUrl;
 	try {
 		const t0 = performance.now();
 		if (msg.lowMemory) memoryCap = LOW_MEMORY_PAGES;
-		const prewarmed = warmed && !memoryCap && warmed.wasmUrl === msg.wasmUrl && warmed.pdfiumJsUrl === msg.pdfiumJsUrl ? warmed : null;
+		const prewarmed =
+			warmed &&
+			!memoryCap &&
+			warmed.wasmUrl === msg.wasmUrl &&
+			warmed.wasmColdUrl === msg.wasmColdUrl &&
+			warmed.pdfiumJsUrl === msg.pdfiumJsUrl
+				? warmed
+				: null;
 		warmed = null;
 		if (prewarmed) {
 			try {
@@ -1568,10 +1614,17 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 						: { onlineWaitMs: 0, attemptsLeft: online ? 1 : 0 };
 				pause = fileAccess = sizeBuf = destBuf = 0;
 				reportedBloat = false;
-				P = await loadPdfium(msg.wasmUrl, compiled, msg.pdfiumJsUrl, {
-					signal: newWasmFetchSignal(),
-					budget,
-				});
+				P = await loadPdfium(
+					msg.wasmUrl,
+					compiled,
+					msg.pdfiumJsUrl,
+					{
+						signal: newWasmFetchSignal(),
+						budget,
+					},
+					undefined,
+					msg.wasmColdUrl,
+				);
 				P.PDFiumExt_Init();
 			}
 		} else {
@@ -1583,6 +1636,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 				msg.pdfiumJsUrl,
 				{ signal: newWasmFetchSignal() },
 				memoryCap ? msg.pdfiumFallbackJsUrl : undefined,
+				msg.wasmColdUrl,
 			);
 			P.PDFiumExt_Init();
 		}
@@ -1688,7 +1742,7 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			rangeRead = cancelled = false;
 			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
 			if (P && !memoryCap)
-				warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
+				warmed = { wasmUrl, wasmColdUrl, pdfiumJsUrl, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
 			resetDepth--;
 			self.postMessage({ t: "reset-done", token });
 		});
@@ -1741,16 +1795,21 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 	if (m.t === "warmup") {
 		if (port || warmed) return;
 		const url = m.wasmUrl;
+		const coldUrl = m.wasmColdUrl;
 		const jsUrl = m.pdfiumJsUrl;
 		wasmUrl = url;
+		if (wasmColdUrl !== coldUrl) {
+			wasmColdUrl = coldUrl;
+			wasmColdModule = undefined;
+		}
 		pdfiumJsUrl = jsUrl;
 		const budget: WasmFetchBudget = { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
-		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }).then((instance) => {
+		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }, undefined, coldUrl).then((instance) => {
 			instance.PDFiumExt_Init();
 			return instance;
 		});
 		ready.catch(() => {});
-		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready, budget };
+		warmed = { wasmUrl: url, wasmColdUrl: coldUrl, pdfiumJsUrl: jsUrl, ready, budget };
 		return;
 	}
 };

@@ -34,6 +34,7 @@ const visual = (logical) => [...logical].reverse().join("");
 for (const [i, logical] of ["abcd ecbd", "ecbd abcd abcd"].entries()) {
 	page.pushOperators(beginText(), setFontAndSize("FH", 24), moveText(320 - i * 60, 640 - i * 50), showText(PDFString.of(visual(logical))), endText());
 }
+const out = process.argv[2] ? process.argv[2] : new URL("../../demo/public/rtl.pdf", import.meta.url);
 const bytes = await doc.save();
-writeFileSync(new URL("../../demo/public/rtl.pdf", import.meta.url), bytes);
+writeFileSync(out, bytes);
 console.log(`rtl.pdf: ${bytes.length} bytes`);

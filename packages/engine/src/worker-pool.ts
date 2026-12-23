@@ -29,6 +29,8 @@ export interface StandbyKey {
 	createWorker?: CreateWorker;
 	/** raster only: resolved pdfium.wasm URL */
 	wasmUrl?: string;
+	/** raster only: resolved pdfium-cold.wasm URL for split primary */
+	wasmColdUrl?: string;
 	/** raster only: resolved pdfium.asm.js URL when WebAssembly is off */
 	pdfiumJsUrl?: string;
 }
@@ -40,6 +42,7 @@ export function sameStandbyKey(a: StandbyKey, b: StandbyKey): boolean {
 		a.workerType === b.workerType &&
 		a.createWorker === b.createWorker &&
 		a.wasmUrl === b.wasmUrl &&
+		a.wasmColdUrl === b.wasmColdUrl &&
 		a.pdfiumJsUrl === b.pdfiumJsUrl
 	);
 }
