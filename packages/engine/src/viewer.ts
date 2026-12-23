@@ -1565,6 +1565,8 @@ const FORM_TAP_MS = 600;
 const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "PageDown", "PageUp", "Home", "End", " ", "Escape"]);
 
 const compiled = new Map<string, Promise<WebAssembly.Module | undefined>>();
+/** the modules `compiled` has resolved to, readable without waiting for a microtask */
+const compiledModules = new Map<string, WebAssembly.Module>();
 /** raster workers of every open viewer in this page */
 let livePdfiumWorkers = 0;
 /** offscreen WebGL2 compositor workers of every open viewer in this page */
@@ -1677,7 +1679,10 @@ function compilePdfium(wasmUrl: string): Promise<WebAssembly.Module | undefined>
 					(res.headers.get("Content-Type") ?? "").split(";")[0]!.trim() === "application/wasm" ? WebAssembly.compileStreaming(res) : res.arrayBuffer().then((b) => WebAssembly.compile(b)),
 				)
 			: fetchIt().then((res) => res.arrayBuffer()).then((b) => WebAssembly.compile(b))
-		).catch(() => {
+		).then((m) => {
+			compiledModules.set(url, m);
+			return m;
+		}).catch(() => {
 			// Workers fall back to loading it themselves; a later viewer may retry.
 			compiled.delete(url);
 			return undefined;
@@ -1935,6 +1940,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		// Probed, not just feature-tested: Safari 16.4-16.x can transfer a canvas
 		// but has no WebGL on OffscreenCanvas, so it composites on the main thread.
 		let offscreenNow = (wantOffscreen ?? true) && support.offscreenBy[compositor];
+		let opened = false;
+		/** set once the viewer cannot answer requests any more (destroyed, or the document or engine failed to load) */
+		let dead: EngineError | null = null;
 		const preclaimedCore = offscreenNow ? standbyPool.claim(coreKey) : null;
 		let preclaimedCoreAdopted = false;
 		if (preclaimedCore) {
@@ -2171,13 +2179,19 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			() => {},
 		);
 
+		// The only layout read of the open, before any DOM write; the ResizeObserver's first callback corrects it if the styles below move the container.
+		const initialRect = container.getBoundingClientRect();
+		const hasViewportSize = initialRect.width > 0 && initialRect.height > 0;
 		const canvas = canReuseCoreCanvas ? preclaimedCore!.canvas! : document.createElement("canvas");
 		let display = canvas;
-		// Sized in px from `resized` events, so the browser never stretches a stale
-		// buffer while a resize is in flight (the "jelly" look).
-		canvas.style.cssText = canReuseCoreCanvas
-			? "position:absolute;left:0;top:0;display:block;touch-action:none;width:0;height:0;"
-			: "position:absolute;left:0;top:0;display:block;touch-action:none;";
+		// Sized in px here and from `resized` events, so the browser never stretches a
+		// stale buffer while a resize is in flight (the "jelly" look). A reused canvas
+		// still shows its last frame, so it stays hidden until the core drew the new size.
+		canvas.style.cssText = `position:absolute;left:0;top:0;display:block;touch-action:none;${canReuseCoreCanvas ? "width:0;height:0;visibility:hidden;" : ""}`;
+		if (hasViewportSize) {
+			canvas.style.width = `${initialRect.width}px`;
+			canvas.style.height = `${initialRect.height}px`;
+		}
 		const style = container.style;
 		const saved = [style.position, style.overflow, style.touchAction, style.userSelect, style.getPropertyValue("-webkit-user-select"), style.getPropertyValue("-webkit-touch-callout")];
 		const tabIndex = container.getAttribute("tabindex");
@@ -2385,24 +2399,25 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		let workerRequests = 0;
 		let workerBytes = 0;
 		const buildAt = epochNow();
+		// These stay 0 for what was ready before the open: a callback would measure the host's running task instead.
 		let wasmWaitMs = 0;
 		let workerBootMs = 0;
 		let coreBootMs = 0;
 		let glInitMs = 0;
-		void pdfium.then(() => {
-			wasmWaitMs = Math.max(0, epochNow() - buildAt);
-		});
+		if (!pdfiumJsUrl && !compiledModules.has(wasmUrl)) {
+			void pdfium.then(() => {
+				wasmWaitMs = Math.max(0, epochNow() - buildAt);
+			});
+		}
 		for (let i = 0; i < n; i++) {
 			const channel = new MessageChannel();
 			corePorts.push(channel.port2);
 			lanePorts.push(channel.port1);
 		}
-		const initialRect = container.getBoundingClientRect();
 		const hasTargetPage = !!(target && "page" in target);
 		const effectiveOffset = hasTargetPage ? null : (coreOptions.initialOffset ?? null);
 		const hasCameraOrOffset = effectiveOffset != null || !!coreOptions.initialCamera;
 		const hasViewPosition = targetFraction !== undefined || hasCameraOrOffset;
-		const hasViewportSize = initialRect.width > 0 && initialRect.height > 0;
 		const initialOpts: CoreOptions = { ...defaultOptions, ...coreOptions };
 		const initialBakeTag =
 			compositor !== "canvas2d"
@@ -2423,7 +2438,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		/** Sends a booted worker its init for lane `i`; `restart`: it replaces a worker whose PDFium could not restart, or could not reserve memory (`lowMemory`) */
 		const initLane = (worker: Worker, i: number, port: MessagePort, restart = false, lowMemory = false, lastLane = false) => {
 			if (lowMemory) markWorker(worker, { lowMemory: true });
-			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => {
+			const post = (module: WebAssembly.Module | undefined) => {
 				if (destroyed) return;
 				// A full file that arrived before this worker (e.g. after a retry or respawn) replaces range requests.
 				const first = !opened && (restart || i === primaryLane);
@@ -2482,7 +2497,14 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					initialLanesInited++;
 					maybeClearSharedSeeds();
 				}
-			}, () => {});
+			};
+			// Nothing to wait for: post in this task, since a promise callback runs only after the host's (e.g. a whole React commit).
+			const compiledModule = pdfiumJsUrl ? undefined : compiledModules.get(wasmUrl);
+			if (blob && i <= primaryLane && (pdfiumJsUrl || compiledModule)) {
+				post(compiledModule);
+				return;
+			}
+			Promise.all([pdfium, opening.then(() => (i > primaryLane ? waitFirstOpened() : undefined))]).then(([module]) => post(module), () => {});
 		};
 		const workerLost = (name: string, ev: ErrorEvent, initial = false) => {
 			spawnRemaining();
@@ -2491,16 +2513,18 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			maybeClearSharedSeeds();
 		};
 		const spawnRaster = (k: number) => {
-			const { current, booted, detach } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true), k === 0);
+			const { current, booted, alreadyBooted, detach } = spawn("raster", `lector-raster-${k}`, relay, (ev) => workerLost(`lector-raster-${k}`, ev, true), k === 0);
 			rasterWorkers.push(current);
-			void booted.then((worker) => {
+			const takeLane = (worker: Worker) => {
 				if (destroyed) return;
 				workerDetach.set(worker, detach);
 				const i = lanesTaken++;
-				if (i === 0) workerBootMs = Math.max(0, epochNow() - buildAt);
+				if (i === 0 && !alreadyBooted) workerBootMs = Math.max(0, epochNow() - buildAt);
 				laneWorkers[i] = current;
 				initLane(worker, i, lanePorts[i]!);
-			});
+			};
+			if (alreadyBooted) takeLane(current());
+			else void booted.then(takeLane);
 		};
 		const spawnRemaining = () => {
 			if (spawnedRest || destroyed) return;
@@ -2547,7 +2571,6 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		};
 
 		let selectedText = "";
-		let opened = false;
 		let readyAt = 0;
 		let openTiming: OpenTiming | undefined;
 		let loadTimings: LoadTimings | null = null;
@@ -2571,8 +2594,6 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const unlocks: ((ok: boolean) => void)[] = [];
 		/** requests waiting for a `response` event */
 		const pending = new Map<number, { resolve: (result: unknown) => void; reject: (err: Error) => void }>();
-		/** set once the viewer cannot answer requests any more (destroyed, or the document or engine failed to load) */
-		let dead: EngineError | null = null;
 		/** Rejects every waiting request, `loaded` and unlock with `err`; later requests reject right away. */
 		const fail = (err: EngineError) => {
 			dead ??= err;
@@ -2705,6 +2726,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				canvas.style.height = `${e.h}px`;
 				display.style.width = `${e.w}px`;
 				display.style.height = `${e.h}px`;
+				canvas.style.visibility = display.style.visibility = "";
 				textLayer?.setViewport(e.w, e.h);
 				viewH = e.h;
 			} else if (e.type === "camera") {
@@ -2967,9 +2989,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				unconfirmed?.push(msg);
 				worker?.postMessage(msg, transfer);
 			};
-			spawned.booted.then((w) => {
+			const startCore = (w: Worker) => {
 				if (destroyed) return;
-				coreBootMs = Math.max(0, epochNow() - buildAt);
+				if (!spawned.alreadyBooted) coreBootMs = Math.max(0, epochNow() - buildAt);
 				worker = w;
 				if (canReuseCoreCanvas) {
 					w.postMessage({ t: "init", reuseCompositor: true, ports: corePorts, options: coreOptions, debug, software }, [...corePorts]);
@@ -2978,7 +3000,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				}
 				for (const msg of pendingInput.splice(0)) toWorker(msg);
 				postToCore = toWorker;
-			});
+			};
+			if (spawned.alreadyBooted) startCore(spawned.current());
+			else void spawned.booted.then(startCore);
 		} else {
 			try {
 				mainThreadCore(canvas, corePorts, coreOptions, software);
@@ -2994,6 +3018,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			else postToCore({ t: "hidden", hidden });
 		};
 		syncHidden();
+		const initialResize: InputMsg = { type: "resize", w: initialRect.width, h: initialRect.height, dpr: window.devicePixelRatio || 1 };
+		// Right behind `init`. A main-thread core answers synchronously, so it gets this once the text layer below exists.
+		if (offscreenNow) postToCore({ t: "input", msg: initialResize });
 		document.addEventListener("visibilitychange", syncHidden);
 		cleanups.push(() => document.removeEventListener("visibilitychange", syncHidden));
 
@@ -3253,7 +3280,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		cleanups.push(() => formLayer.destroy());
 
 		// ------------------------------------------------------------ input
-		let rect = container.getBoundingClientRect();
+		let rect = initialRect;
 		const local = (e: { clientX: number; clientY: number }) => ({ x: e.clientX - rect.left, y: e.clientY - rect.top });
 		const ac = new AbortController();
 		cleanups.push(() => ac.abort());
@@ -3271,7 +3298,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		const ro = new ResizeObserver(resize);
 		cleanups.push(() => ro.disconnect());
 		ro.observe(container);
-		resize();
+		if (!offscreenNow) send(initialResize);
 		// Rect moves when an ancestor scrolls; DPR changes when the window moves screens.
 		on(window, "scroll", () => (rect = container.getBoundingClientRect()), { capture: true, passive: true });
 		let dprQuery: MediaQueryList | null = null;

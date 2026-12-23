@@ -36,6 +36,8 @@ export interface StartedWorker {
 	current: () => Worker;
 	/** resolves with the worker once it posted `boot`; never settles if it could not load */
 	booted: Promise<Worker>;
+	/** the adopted standby worker had already booted: post to `current()` now, a `booted` callback would wait for the host's running task */
+	alreadyBooted: boolean;
 	/** removes listeners attached by `startWorker` from the current worker (used before recycling it) */
 	detach: () => void;
 }
@@ -99,5 +101,5 @@ export function startWorker({ create, adopted, onmessage, onLoadFailed, onCrashe
 		};
 	};
 	start(0);
-	return { current: () => worker, booted, detach: () => detachCurrent() };
+	return { current: () => worker, booted, alreadyBooted: !!adopted?.booted, detach: () => detachCurrent() };
 }
