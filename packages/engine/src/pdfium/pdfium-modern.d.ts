@@ -8,4 +8,7 @@ export type ModernPdfium = Pdfium & {
 	AnaraExt_RegisterCMapPack(cidset: number, ptr: number, len: number): number;
 };
 
+/** Exact [byteLength, unsigned IEEE CRC32] for each bundled lazy asset key. */
+export declare const ASSET_INTEGRITY: Readonly<Record<string, readonly [number, number]>>;
+
 export declare function init(moduleOverrides: Partial<PdfiumModule>): Promise<ModernPdfium>;

@@ -8,7 +8,7 @@ import { detectFigures, type PageFigure, readFigureLines, readFigureObjects } fr
 import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form-fill";
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
-import { init as initModern, type ModernPdfium } from "./pdfium/pdfium-modern.js";
+import { ASSET_INTEGRITY, init as initModern, type ModernPdfium } from "./pdfium/pdfium-modern.js";
 import { bakePixels } from "./bake";
 import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
@@ -1434,10 +1434,33 @@ function resolveAssetUrl(key: string): string | null {
 	return pdfiumAssets[key] ?? null;
 }
 
+let crc32Table: Uint32Array | null = null;
+
+function crc32Bytes(bytes: Uint8Array): number {
+	if (!crc32Table) {
+		crc32Table = new Uint32Array(256);
+		for (let n = 0; n < 256; n++) {
+			let c = n;
+			for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+			crc32Table[n] = c >>> 0;
+		}
+	}
+	let c = 0xffffffff;
+	for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
+	return (c ^ 0xffffffff) >>> 0;
+}
+
+function isValidLazyAsset(key: string, bytes: Uint8Array): boolean {
+	const expected = ASSET_INTEGRITY[key];
+	if (!expected) return false;
+	return bytes.byteLength === expected[0] && crc32Bytes(bytes) === expected[1];
+}
+
 function fetchLazyAssetSync(key: string): Uint8Array | null {
 	const url = resolveAssetUrl(key);
 	if (!url) return null;
-	const cached = assetBytesCache.get(url);
+	const cacheKey = `${key}\0${url}`;
+	const cached = assetBytesCache.get(cacheKey);
 	if (cached) return cached;
 	const xhr = retryingSync(() => {
 		const req = new XMLHttpRequest();
@@ -1451,17 +1474,15 @@ function fetchLazyAssetSync(key: string): Uint8Array | null {
 	const buf = xhr.status >= 200 && xhr.status < 300 ? (xhr.response as ArrayBuffer | null) : null;
 	if (!buf || buf.byteLength === 0) return null;
 	const bytes = new Uint8Array(buf);
-	assetBytesCache.set(url, bytes);
+	// Verify exact byte length + CRC32 before caching or registering in WASM so truncated,
+	// bit-flipped, zero-header, misrouted, or SPA-HTML 200-OK payloads never poison the worker or TileCache.
+	if (!isValidLazyAsset(key, bytes)) return null;
+	assetBytesCache.set(cacheKey, bytes);
 	return bytes;
 }
 
 function isModernPdfium(instance: Pdfium): instance is ModernPdfium {
 	return typeof (instance as Partial<ModernPdfium>).AnaraExt_SetAssetLoader === "function";
-}
-
-function isValidFontAsset(bytes: Uint8Array): boolean {
-	// Embedded Foxit fallback fonts are CFF (`01 00 04 ...`) or Type 1 PFB (`80 01 ...`), never HTML/text.
-	return bytes.byteLength >= 4 && ((bytes[0] === 0x01 && bytes[1] === 0x00) || (bytes[0] === 0x80 && bytes[1] === 0x01));
 }
 
 function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
@@ -1481,9 +1502,7 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 			};
 			try {
 				const bytes = fetchLazyAssetSync(key);
-				if (!bytes || bytes.byteLength === 0 || (kind === 1 && !isValidFontAsset(bytes))) {
-					const url = resolveAssetUrl(key);
-					if (url) assetBytesCache.delete(url);
+				if (!bytes) {
 					recordFailure();
 					return 0;
 				}
@@ -1501,7 +1520,7 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 					const ok = instance.AnaraExt_RegisterCMapPack(id, ptr, bytes.byteLength);
 					if (!ok) {
 						const url = resolveAssetUrl(key);
-						if (url) assetBytesCache.delete(url);
+						if (url) assetBytesCache.delete(`${key}\0${url}`);
 						recordFailure();
 					}
 					return ok;

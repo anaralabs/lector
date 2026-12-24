@@ -24,7 +24,7 @@
 	],
 	"wasmBytes": 3162892,
 	"sha256": "c5f2f5fa6b4fbf113eccc041703d41aafc1c94893ff8a71f52ab3b9acc3bda20",
-	"glueSha256": "b743886d2822f5e6ad3311faa4750a2c76165e38c8fce8c8cd8d34cbd0645c69",
+	"glueSha256": "b3ef8815d6c897b574c05d42bcd0bf82118b05d269c7cd370d1c5d6f3a2c7ed4",
 	"api": [
 		"EPDFAnnot_GetColor",
 		"EPDFAnnot_GetObjectNumber",
@@ -140,81 +140,97 @@
 		"cmap-gb1": {
 			"file": "cmap-gb1.bin",
 			"bytes": 310234,
+			"crc32": 245673195,
 			"sha256": "04c0eb0130c11d03771dc24203beb3c3d73437d0158d7b0f5e0520bc2f013e64"
 		},
 		"cmap-cns1": {
 			"file": "cmap-cns1.bin",
 			"bytes": 211954,
+			"crc32": 3750716208,
 			"sha256": "b1ec1de6be703461802aec7f219676a707dcb3756af578965bb20827f5da24b8"
 		},
 		"cmap-japan1": {
 			"file": "cmap-japan1.bin",
 			"bytes": 128684,
+			"crc32": 2927889113,
 			"sha256": "0f6efbdd2676890d95d81639a13472f729171f4b13d4afe4161557c0d8644d9b"
 		},
 		"cmap-korea1": {
 			"file": "cmap-korea1.bin",
 			"bytes": 102385,
+			"crc32": 2816419855,
 			"sha256": "64019459cae872efc4a119baf8d5c596f7c0c819a9becd68263fc1fb8bb5665a"
 		},
 		"font-1": {
 			"file": "font-1.bin",
 			"bytes": 18055,
+			"crc32": 668995403,
 			"sha256": "f1b7159702973f54fc86254ea38bcf3712b2a736eb3a0995751e9f4bb45ad603"
 		},
 		"font-2": {
 			"file": "font-2.bin",
 			"bytes": 19151,
+			"crc32": 2793650527,
 			"sha256": "8a000945843bd31add06aee63bf9fd41b7578b4f3242a4b7cd46349ad9d24d4d"
 		},
 		"font-3": {
 			"file": "font-3.bin",
 			"bytes": 18746,
+			"crc32": 2555951209,
 			"sha256": "5007faf8320fa1fcc08b8894b356ad976f60b992ba29ee5272578bbdebaf3876"
 		},
 		"font-6": {
 			"file": "font-6.bin",
 			"bytes": 16418,
+			"crc32": 712242351,
 			"sha256": "555ce45924338e2e4b32821910221ce85da691fd59a9723c4c971a7c5627fc8b"
 		},
 		"font-7": {
 			"file": "font-7.bin",
 			"bytes": 16339,
+			"crc32": 86898411,
 			"sha256": "7751cbefeda351708dae8c4a88db043411bc39ab2ae2097685da845d4d16f307"
 		},
 		"font-9": {
 			"file": "font-9.bin",
 			"bytes": 19395,
+			"crc32": 2308674889,
 			"sha256": "0bdf4b04e964139818d51eda03d566ba999fc3ba2421b1c6c51f9dc969022e80"
 		},
 		"font-10": {
 			"file": "font-10.bin",
 			"bytes": 20733,
+			"crc32": 3879789538,
 			"sha256": "a406cac82583bf98175cb62c87ed5e95c45fbb34eece63a10b0a13e793cb2e10"
 		},
 		"font-11": {
 			"file": "font-11.bin",
 			"bytes": 21227,
+			"crc32": 4139115954,
 			"sha256": "610ae0687198045c4db5d1a6650fd5e92536631706382eb8b72e38df578d0ae9"
 		},
 		"font-12": {
 			"file": "font-12.bin",
 			"bytes": 16729,
+			"crc32": 1735985075,
 			"sha256": "47967d055530e7357088a08403115425643ec2cdfd6201ba8af0fbd7116c1539"
 		},
 		"font-13": {
 			"file": "font-13.bin",
 			"bytes": 29513,
+			"crc32": 3096052441,
 			"sha256": "845c752392b6c914fb989c75a08b7792b88f542d2499042ef2889f8c814a16ed"
 		},
 		"font-14": {
 			"file": "font-14.bin",
 			"bytes": 66919,
+			"crc32": 76398515,
 			"sha256": "ced6f6742bf591dacae1cc540792b163b6bedba4b0beafdcb4f3d7b9ad226b72"
 		},
 		"font-15": {
 			"file": "font-15.bin",
 			"bytes": 113417,
+			"crc32": 248726258,
 			"sha256": "24b32eaeaf795e341e3818665062d3fdc2e06787686618a877944b6515746a46"
 		}
 	}

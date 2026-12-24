@@ -145,7 +145,7 @@ window.runCheck = async (mode) => {
 		".bin": "application/octet-stream",
 	};
 	let requested = [];
-	let failAssets = false;
+	let assetFault = null;
 	const server = createServer(async (req, res) => {
 		const p = new URL(req.url, "http://x").pathname.replace(/^\/+/, "");
 		if (p === "favicon.ico") {
@@ -153,13 +153,21 @@ window.runCheck = async (mode) => {
 			return;
 		}
 		requested.push(p);
-		if (failAssets && p.endsWith(".bin")) {
+		if (assetFault === "404" && p.endsWith(".bin")) {
 			res.writeHead(404).end();
 			return;
 		}
 		try {
 			const file = p || "index.html";
-			const body = await readFile(join(root, file));
+			let body = await readFile(join(root, file));
+			if (assetFault === "corrupt" && p.endsWith("font-9.bin")) {
+				// Valid CFF 01 00 04 header, truncated mid-stream
+				body = body.subarray(0, Math.floor(body.length / 2));
+			} else if (assetFault === "corrupt" && p.endsWith("cmap-gb1.bin")) {
+				// Valid length, zeroed header counts
+				body = Buffer.from(body);
+				body.fill(0, 0, 8);
+			}
 			res.writeHead(200, { "content-type": types[extname(file)] ?? "application/octet-stream" });
 			res.end(body);
 		} catch {
@@ -227,22 +235,26 @@ window.runCheck = async (mode) => {
 			assert.match(defRes.text, /日本語/);
 			assert.deepEqual(defRes.errors, [], `${name}: default assets errors`);
 
-			// 4. Temporary 404 -> destroy/recycle -> restored 200 recovers CJK cleanly without stale tileCache hit (fresh context so no recycled warm worker already has cmap-gb1 loaded)
-			const recoveryPage = await browser.newPage();
-			recoveryPage.on("pageerror", (err) => console.error(`[${name} pageerror]`, err));
-			await recoveryPage.goto(url);
-			failAssets = true;
-			const degradedRes = await recoveryPage.evaluate(() => window.runCheck("cache404"));
-			assert.equal(degradedRes.painted, true, `${name}: degraded 404 painted`);
-			assert.doesNotMatch(degradedRes.text, /中文/);
-			failAssets = false;
-			const recoveredRes = await recoveryPage.evaluate(() => window.runCheck("cacheOk"));
-			assert.equal(recoveredRes.painted, true, `${name}: recovered after 404 painted`);
-			assert.equal(recoveredRes.tileCacheHits, 0, `${name}: degraded 404 render must not poison persistent tileCache`);
-			assert.match(recoveredRes.text, /中文/);
-			assert.match(recoveredRes.text, /한국어/);
-			assert.deepEqual(recoveredRes.errors, [], `${name}: recovered errors`);
-			await recoveryPage.close();
+			// 4. Temporary 404 or corrupted 200-OK asset (truncated font-9 / zero-header cmap-gb1) ->
+			//    destroy/recycle -> restored 200 recovers cleanly without poisoning worker or TileCache.
+			for (const faultMode of ["404", "corrupt"]) {
+				const recoveryPage = await browser.newPage();
+				recoveryPage.on("pageerror", (err) => console.error(`[${name} pageerror]`, err));
+				await recoveryPage.goto(url);
+				assetFault = faultMode;
+				const degradedRes = await recoveryPage.evaluate(() => window.runCheck("cache404"));
+				assert.equal(degradedRes.painted, true, `${name}: degraded ${faultMode} painted`);
+				assert.doesNotMatch(degradedRes.text, /中文/, `${name}: ${faultMode} should degrade Chinese text`);
+				assetFault = null;
+				const recoveredRes = await recoveryPage.evaluate(() => window.runCheck("cacheOk"));
+				assert.equal(recoveredRes.painted, true, `${name}: recovered after ${faultMode} painted`);
+				assert.equal(recoveredRes.tileCacheHits, 0, `${name}: degraded ${faultMode} render must not poison persistent tileCache`);
+				assert.match(recoveredRes.text, /中文/, `${name}: recovered after ${faultMode} should restore Chinese`);
+				assert.match(recoveredRes.text, /Bold Heading/, `${name}: recovered after ${faultMode} should restore Times-Bold`);
+				assert.match(recoveredRes.text, /한국어/);
+				assert.deepEqual(recoveredRes.errors, [], `${name}: recovered ${faultMode} errors`);
+				await recoveryPage.close();
+			}
 
 			// 5. CJK PDF with explicit Record<string, string> map + warmupWorkers
 			const mapRes = await page.evaluate(() => window.runCheck("map"));

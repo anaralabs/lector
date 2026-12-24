@@ -87,6 +87,21 @@ const BOOL_RET_API = new Set([
 
 export const ANARA_EXT_API = ["AnaraExt_SetAssetLoader", "AnaraExt_RegisterFont", "AnaraExt_RegisterCMapPack"];
 
+let crcTable;
+export function crc32(bytes) {
+	if (!crcTable) {
+		crcTable = new Uint32Array(256);
+		for (let n = 0; n < 256; n++) {
+			let c = n;
+			for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+			crcTable[n] = c >>> 0;
+		}
+	}
+	let c = 0xffffffff;
+	for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+	return (c ^ 0xffffffff) >>> 0;
+}
+
 function edit(source, pattern, replace, what) {
 	let count = 0;
 	const result = source.replace(pattern, (...args) => {
@@ -164,7 +179,20 @@ function main() {
 		}
 	}
 
+	const assetManifest = {};
+	const assetIntegrity = {};
+	const filesOnDisk = new Set(readdirSync(assetsOutDir));
+	for (const key of PDFIUM_MODERN_ASSETS) {
+		const file = `${key}.bin`;
+		if (!filesOnDisk.has(file)) throw new Error(`scripts/pdfium-modern.mjs: missing ${file} in ${assetsOutDir}`);
+		const bytes = readFileSync(join(assetsOutDir, file));
+		const crc = crc32(bytes);
+		assetManifest[key] = { file, bytes: bytes.length, crc32: crc, sha256: sha256(bytes) };
+		assetIntegrity[key] = [bytes.length, crc];
+	}
+
 	const wrapper = `
+export const ASSET_INTEGRITY = ${JSON.stringify(assetIntegrity)};
 const API_NAMES = ${JSON.stringify(used)};
 const STRING_ARG = new Set(${JSON.stringify([...STRING_ARG_API])});
 const BOOL_RET = new Set(${JSON.stringify([...BOOL_RET_API])});
@@ -223,18 +251,12 @@ export type ModernPdfium = Pdfium & {
 	AnaraExt_RegisterCMapPack(cidset: number, ptr: number, len: number): number;
 };
 
+/** Exact [byteLength, unsigned IEEE CRC32] for each bundled lazy asset key. */
+export declare const ASSET_INTEGRITY: Readonly<Record<string, readonly [number, number]>>;
+
 export declare function init(moduleOverrides: Partial<PdfiumModule>): Promise<ModernPdfium>;
 `,
 	);
-
-	const assetManifest = {};
-	const filesOnDisk = new Set(readdirSync(assetsOutDir));
-	for (const key of PDFIUM_MODERN_ASSETS) {
-		const file = `${key}.bin`;
-		if (!filesOnDisk.has(file)) throw new Error(`scripts/pdfium-modern.mjs: missing ${file} in ${assetsOutDir}`);
-		const bytes = readFileSync(join(assetsOutDir, file));
-		assetManifest[key] = { file, bytes: bytes.length, sha256: sha256(bytes) };
-	}
 
 	const manifest = {
 		upstream: PDFIUM_MODERN_UPSTREAM,

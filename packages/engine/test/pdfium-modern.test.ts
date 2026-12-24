@@ -5,8 +5,8 @@ import { applyFormOp, type FormContext, readWidgets, saveDocument } from "../src
 // @ts-expect-error plain .mjs script, no types
 import { sha256, usedApi } from "../scripts/pdfium.mjs";
 // @ts-expect-error plain .mjs script, no types
-import { ANARA_EXT_API, PDFIUM_MODERN_ASSETS } from "../scripts/pdfium-modern.mjs";
-import { init as initModern, type ModernPdfium } from "../src/pdfium/pdfium-modern.js";
+import { ANARA_EXT_API, crc32, PDFIUM_MODERN_ASSETS } from "../scripts/pdfium-modern.mjs";
+import { ASSET_INTEGRITY, init as initModern, type ModernPdfium } from "../src/pdfium/pdfium-modern.js";
 import { getEngineSupport, supportsModernWasm } from "../src/support.ts";
 import { capWasmMemory } from "../src/wasm-trap.ts";
 import { resolvePdfiumAssets, sameStandbyKey, type StandbyKey } from "../src/worker-pool.ts";
@@ -129,7 +129,9 @@ test("pdfium-modern manifest, binary, glue, and 16 lazy assets are consistent", 
 		assert.ok(entry, `missing manifest entry for ${key}`);
 		const bytes = readFileSync(new URL(`assets/${key}.bin`, dir));
 		assert.equal(bytes.length, entry.bytes, `${key}.bin size mismatch`);
+		assert.equal(crc32(bytes), entry.crc32, `${key}.bin crc32 mismatch`);
 		assert.equal(sha256(bytes), entry.sha256, `${key}.bin sha256 mismatch`);
+		assert.deepEqual(ASSET_INTEGRITY[key], [entry.bytes, entry.crc32], `${key} ASSET_INTEGRITY mismatch`);
 	}
 });
 
@@ -697,6 +699,88 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 		} finally {
 			chHtml.port2.close();
 			wHtml.close();
+		}
+
+		// Verify truncated font (with valid CFF header), bit-flipped font (exact length), and zero-header CMap are all rejected,
+		// mark tiles degraded, drop the poisoned WASM instance on reset, and recover cleanly once healthy assets are restored.
+		for (const fault of [
+			{ name: "truncated-font-9", file: "/font-9.bin", corrupt: (b: Uint8Array) => b.slice(0, Math.floor(b.length / 2)) },
+			{
+				name: "bitflipped-font-9",
+				file: "/font-9.bin",
+				corrupt: (b: Uint8Array) => {
+					const copy = b.slice();
+					copy[copy.length >> 1]! ^= 0xff;
+					return copy;
+				},
+			},
+			{
+				name: "zero-header-cmap-gb1",
+				file: "/cmap-gb1.bin",
+				corrupt: (b: Uint8Array) => {
+					const copy = b.slice();
+					copy.fill(0, 0, 8);
+					return copy;
+				},
+			},
+		]) {
+			let corrupted = true;
+			const wf = loadBuiltRasterWorker({
+				onXhr: (url) => {
+					const body = readWorkerAsset(url);
+					if (!body) return { status: 404, response: null };
+					if (corrupted && url.endsWith(fault.file)) {
+						const bad = fault.corrupt(new Uint8Array(body));
+						return { status: 200, response: bad.slice().buffer };
+					}
+					return { status: 200, response: body };
+				},
+			});
+			const runOpen = async () => {
+				const ch = new MessageChannel();
+				const msgs: Record<string, unknown>[] = [];
+				ch.port2.onmessage = (ev) => msgs.push(ev.data as Record<string, unknown>);
+				const waitFor = (t: string) =>
+					new Promise<Record<string, unknown>>((resolve, reject) => {
+						const deadline = Date.now() + 5000;
+						const tick = () => {
+							const hit = msgs.find((m) => m.t === t);
+							if (hit) return resolve(hit);
+							if (Date.now() > deadline) return reject(new Error(`${fault.name}: timed out waiting for ${t}`));
+							setTimeout(tick, 5);
+						};
+						tick();
+					});
+				wf.sendToWorker({
+					t: "init",
+					source: { kind: "blob", blob: new wf.SyncBlob([cjkPdf]) },
+					port: ch.port1,
+					wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+					modernWasm: true,
+					sizes: { all: true },
+				});
+				await waitFor("opened");
+				ch.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+				const tile = await waitFor("tile");
+				ch.port2.postMessage({ t: "text", id: 2, page: 0, images: false, meta: false });
+				const text = await waitFor("text");
+				ch.port2.close();
+				return { tile, decoded: Array.from(text.codes as Uint32Array, (cp) => String.fromCodePoint(cp)).join("") };
+			};
+			try {
+				const badRes = await runOpen();
+				assert.equal(badRes.tile.degraded, true, `${fault.name}: corrupted asset must mark tile degraded`);
+				wf.sendToWorker({ t: "reset", token: 1 });
+				await wf.waitForHost((m) => m.t === "reset-done" && m.token === 1);
+				corrupted = false;
+				const okRes = await runOpen();
+				assert.equal(wf.getInstances(), 2, `${fault.name}: reset after corrupted asset must drop WASM instance`);
+				assert.equal(okRes.tile.degraded, undefined, `${fault.name}: healthy reopen must not be degraded`);
+				assert.match(okRes.decoded, /中文/, `${fault.name}: healthy reopen must extract Chinese`);
+				assert.match(okRes.decoded, /Bold Heading/, `${fault.name}: healthy reopen must extract Times-Bold text`);
+			} finally {
+				wf.close();
+			}
 		}
 
 		// Verify modernWasm lowMemory OOM fallback to legacy pdfium.asm.js opens cleanly and flags tiles degraded so `modern:` TileCache is never contaminated
