@@ -8,11 +8,12 @@ import { detectFigures, type PageFigure, readFigureLines, readFigureObjects } fr
 import { applyFormOp, type FormContext, readWidgets, saveDocument } from "./form-fill";
 import type { FormOp } from "./forms";
 import { init, type Pdfium } from "./pdfium/pdfium.js";
+import { init as initModern, type ModernPdfium } from "./pdfium/pdfium-modern.js";
 import { bakePixels } from "./bake";
 import { type BitmapView, classifyScanImage, type ImageToneKind, mayBeStencilMask, SCAN_TILE_MIN_FRACTION, selectToneMappedImages } from "./scan-paper";
 import { boxFor, destTopFromHeight, pageTransform, readCharBoxes, type Xf } from "./char-boxes";
 import { estimateSizes, resolveInitialPage } from "./layout";
-import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, SizeEntry, SizeHint, ToRaster } from "./protocol";
+import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureDetail, OutlineItem, PageSize, PdfiumAssets, SizeEntry, SizeHint, ToRaster } from "./protocol";
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, hintedPageIndices, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { backoffMs, isNetworkError, ONLINE_WAIT_MS, retryableStatus, retryingSync, untilOnline, wait } from "./retry";
@@ -1224,9 +1225,10 @@ async function recover(): Promise<boolean> {
 	inverses.clear();
 	noteIcons.clear();
 	imageBoxes.clear();
+	failedAssets.clear();
 	try {
-		P = await loadPdfium(wasmUrl, wasmModule);
-		P.PDFiumExt_Init();
+		P = await loadPdfium(wasmUrl, wasmModule, pdfiumJsUrl, undefined, undefined, modernWasm);
+		initPdfiumInstance(P, modernWasm);
 		ensureFileAccess();
 		doc = P.FPDF_LoadCustomDocument(fileAccess, openedPassword ?? "");
 		if (!doc) return false;
@@ -1394,9 +1396,99 @@ function newWasmFetchSignal(): AbortSignal {
 
 /** set where WebAssembly is off (or after a lowMemory worker falls back on OOM): PDFium runs from this plain-JS build */
 let pdfiumJsUrl: string | undefined;
+/** true when `wasmUrl` points at `pdfium-modern.wasm` (EH + SIMD128 + lazy CJK/font assets) */
+let modernWasm = false;
+/** base URL or per-asset URL map for lazy CJK CMaps and secondary Foxit fallback fonts */
+let pdfiumAssets: PdfiumAssets | undefined;
+/** worker-local cache of fetched lazy asset bytes, keyed by resolved URL */
+const assetBytesCache = new Map<string, Uint8Array>();
+/** lazy asset keys that failed during the current document session (cleared on open/reset/recover so later opens can retry) */
+const failedAssets = new Set<string>();
+
+const CMAP_ASSET_NAMES: Record<number, string> = {
+	1: "cmap-gb1",
+	2: "cmap-cns1",
+	3: "cmap-japan1",
+	4: "cmap-korea1",
+};
+
+function resolveAssetUrl(key: string): string | null {
+	if (!pdfiumAssets) return null;
+	if (typeof pdfiumAssets === "string") {
+		const base = pdfiumAssets.endsWith("/") ? pdfiumAssets : `${pdfiumAssets}/`;
+		return `${base}${key}.bin`;
+	}
+	return pdfiumAssets[key] ?? null;
+}
+
+function fetchLazyAssetSync(key: string): Uint8Array | null {
+	const url = resolveAssetUrl(key);
+	if (!url) return null;
+	const cached = assetBytesCache.get(url);
+	if (cached) return cached;
+	const xhr = retryingSync(() => {
+		const req = new XMLHttpRequest();
+		req.open("GET", url, false);
+		req.responseType = "arraybuffer";
+		try {
+			req.send();
+		} catch {}
+		return req;
+	});
+	const buf = xhr.status >= 200 && xhr.status < 300 ? (xhr.response as ArrayBuffer | null) : null;
+	if (!buf || buf.byteLength === 0) return null;
+	const bytes = new Uint8Array(buf);
+	assetBytesCache.set(url, bytes);
+	return bytes;
+}
+
+function isModernPdfium(instance: Pdfium): instance is ModernPdfium {
+	return typeof (instance as Partial<ModernPdfium>).AnaraExt_SetAssetLoader === "function";
+}
+
+function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
+	if (modern && isModernPdfium(instance)) {
+		const em = instance.pdfium as unknown as {
+			HEAPU8: Uint8Array;
+			addFunction: (f: (...a: number[]) => number, sig: string) => number;
+			wasmExports: { malloc: (n: number) => number; free: (p: number) => void };
+		};
+		const loaderPtr = em.addFunction((kind: number, id: number) => {
+			try {
+				const key = kind === 1 ? `font-${id}` : kind === 2 ? CMAP_ASSET_NAMES[id] : undefined;
+				if (!key || failedAssets.has(key)) return 0;
+				const bytes = fetchLazyAssetSync(key);
+				if (!bytes || bytes.byteLength === 0) {
+					failedAssets.add(key);
+					return 0;
+				}
+				const ptr = em.wasmExports.malloc(bytes.byteLength);
+				if (!ptr) return 0;
+				try {
+					em.HEAPU8.set(bytes, ptr);
+					if (kind === 1) {
+						instance.AnaraExt_RegisterFont(id, ptr, bytes.byteLength);
+						return 1;
+					}
+					const ok = instance.AnaraExt_RegisterCMapPack(id, ptr, bytes.byteLength);
+					if (!ok) failedAssets.add(key);
+					return ok;
+				} finally {
+					em.wasmExports.free(ptr);
+				}
+			} catch {
+				return 0;
+			}
+		}, "iii");
+		instance.AnaraExt_SetAssetLoader(loaderPtr);
+	}
+	instance.PDFiumExt_Init();
+}
+
 interface WarmedPdfium {
 	wasmUrl: string;
 	pdfiumJsUrl: string | undefined;
+	modernWasm: boolean;
 	ready: Promise<Pdfium>;
 	budget: WasmFetchBudget;
 }
@@ -1417,33 +1509,51 @@ function loadPdfium(
 	jsUrl: string | undefined = pdfiumJsUrl,
 	fetchOpts?: WasmFetchOptions,
 	fallbackJsUrl?: string,
+	useModern = modernWasm,
 ): Promise<Pdfium> {
-	return new Promise<Pdfium>((resolve, reject) => {
-		init({
-			instantiateWasm(imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) {
-				(async () => {
-					if (jsUrl) {
-						receive(await instantiatePdfiumJs(jsUrl, imports), undefined as unknown as WebAssembly.Module);
-						return;
-					}
-					try {
-						const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled, fetchOpts);
-						wasmModule = module;
-						receive(instance, module);
-					} catch (err) {
-						if (memoryCap && fallbackJsUrl && !fetchOpts?.signal?.aborted && isOutOfMemory(err)) {
-							pdfiumJsUrl = fallbackJsUrl;
-							wasmModule = undefined;
-							receive(await instantiatePdfiumJs(fallbackJsUrl, imports), undefined as unknown as WebAssembly.Module);
+	const initFn = !jsUrl && useModern ? initModern : init;
+	const attempt = (loader: typeof init | typeof initModern, fallbackUrl?: string) =>
+		new Promise<Pdfium>((resolve, reject) => {
+			loader({
+				instantiateWasm(imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) {
+					(async () => {
+						if (jsUrl) {
+							receive(await instantiatePdfiumJs(jsUrl, imports), undefined as unknown as WebAssembly.Module);
 							return;
 						}
-						throw err;
-					}
-				})().catch(reject);
-				return {};
-			},
-		}).then(resolve, reject);
-	});
+						try {
+							const { instance, module } = await instantiatePdfium(wasmUrl, imports, compiled, fetchOpts);
+							wasmModule = module;
+							receive(instance, module);
+						} catch (err) {
+							if (memoryCap && fallbackUrl && !fetchOpts?.signal?.aborted && isOutOfMemory(err)) {
+								pdfiumJsUrl = fallbackUrl;
+								modernWasm = false;
+								wasmModule = undefined;
+								receive(await instantiatePdfiumJs(fallbackUrl, imports), undefined as unknown as WebAssembly.Module);
+								return;
+							}
+							throw err;
+						}
+					})().catch(reject);
+					return {};
+				},
+			}).then(resolve, reject);
+		});
+	// `pdfium.asm.js` is built from legacy pdfium.wasm (Emscripten 3), so an OOM fallback from
+	// modern wasm must re-run with legacy `init` rather than feeding asm.js exports to `initModern`.
+	if (!jsUrl && useModern && memoryCap && fallbackJsUrl) {
+		return attempt(initModern, undefined).catch((err) => {
+			if (!fetchOpts?.signal?.aborted && isOutOfMemory(err)) {
+				pdfiumJsUrl = fallbackJsUrl;
+				modernWasm = false;
+				wasmModule = undefined;
+				return loadPdfium(wasmUrl, undefined, fallbackJsUrl, fetchOpts, undefined, false);
+			}
+			throw err;
+		});
+	}
+	return attempt(initFn, fallbackJsUrl);
 }
 
 async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
@@ -1549,10 +1659,14 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	};
 	wasmUrl = msg.wasmUrl;
 	pdfiumJsUrl = msg.pdfiumJsUrl;
+	modernWasm = !!msg.modernWasm && !msg.pdfiumJsUrl;
+	pdfiumAssets = msg.pdfiumAssets;
+	failedAssets.clear();
 	try {
 		const t0 = performance.now();
 		if (msg.lowMemory) memoryCap = LOW_MEMORY_PAGES;
-		const prewarmed = warmed && !memoryCap && warmed.wasmUrl === msg.wasmUrl && warmed.pdfiumJsUrl === msg.pdfiumJsUrl ? warmed : null;
+		const prewarmed =
+			warmed && !memoryCap && warmed.wasmUrl === msg.wasmUrl && warmed.pdfiumJsUrl === msg.pdfiumJsUrl && warmed.modernWasm === modernWasm ? warmed : null;
 		warmed = null;
 		if (prewarmed) {
 			try {
@@ -1568,11 +1682,18 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 						: { onlineWaitMs: 0, attemptsLeft: online ? 1 : 0 };
 				pause = fileAccess = sizeBuf = destBuf = 0;
 				reportedBloat = false;
-				P = await loadPdfium(msg.wasmUrl, compiled, msg.pdfiumJsUrl, {
-					signal: newWasmFetchSignal(),
-					budget,
-				});
-				P.PDFiumExt_Init();
+				P = await loadPdfium(
+					msg.wasmUrl,
+					compiled,
+					msg.pdfiumJsUrl,
+					{
+						signal: newWasmFetchSignal(),
+						budget,
+					},
+					undefined,
+					modernWasm,
+				);
+				initPdfiumInstance(P, modernWasm);
 			}
 		} else {
 			pause = fileAccess = sizeBuf = destBuf = 0;
@@ -1583,8 +1704,9 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 				msg.pdfiumJsUrl,
 				{ signal: newWasmFetchSignal() },
 				memoryCap ? msg.pdfiumFallbackJsUrl : undefined,
+				modernWasm,
 			);
-			P.PDFiumExt_Init();
+			initPdfiumInstance(P, modernWasm);
 		}
 		if (epoch !== activeEpoch) return;
 		wasmMs = performance.now() - t0;
@@ -1685,10 +1807,11 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			inverses.clear();
 			noteIcons.clear();
 			imageBoxes.clear();
+			failedAssets.clear();
 			rangeRead = cancelled = false;
 			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
 			if (P && !memoryCap)
-				warmed = { wasmUrl, pdfiumJsUrl, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
+				warmed = { wasmUrl, pdfiumJsUrl, modernWasm, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
 			resetDepth--;
 			self.postMessage({ t: "reset-done", token });
 		});
@@ -1742,15 +1865,18 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		if (port || warmed) return;
 		const url = m.wasmUrl;
 		const jsUrl = m.pdfiumJsUrl;
+		const useModern = !!m.modernWasm && !jsUrl;
 		wasmUrl = url;
 		pdfiumJsUrl = jsUrl;
+		modernWasm = useModern;
+		pdfiumAssets = m.pdfiumAssets;
 		const budget: WasmFetchBudget = { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
-		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }).then((instance) => {
-			instance.PDFiumExt_Init();
+		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }, undefined, useModern).then((instance) => {
+			initPdfiumInstance(instance, useModern);
 			return instance;
 		});
 		ready.catch(() => {});
-		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, ready, budget };
+		warmed = { wasmUrl: url, pdfiumJsUrl: jsUrl, modernWasm: useModern, ready, budget };
 		return;
 	}
 };

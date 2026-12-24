@@ -1,0 +1,38 @@
+name: Build custom PDFium modern WASM
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3 ninja-build xz-utils
+
+      - name: Build pdfium-modern.wasm and lazy assets
+        run: bash packages/engine/scripts/build-pdfium-modern.sh /tmp/pdfium-modern-build
+
+      - name: Verify manifest and unit tests
+        working-directory: packages/engine
+        run: node --experimental-strip-types --no-warnings --test test/pdfium-modern.test.ts
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfium-modern
+          path: |
+            packages/engine/src/pdfium/pdfium-modern.wasm
+            packages/engine/src/pdfium/pdfium-modern.js
+            packages/engine/src/pdfium/pdfium-modern.d.ts
+            packages/engine/src/pdfium/pdfium-modern.json
+            packages/engine/src/pdfium/assets/*.bin

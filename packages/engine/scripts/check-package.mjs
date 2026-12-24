@@ -52,6 +52,7 @@ try {
 		"libjpeg-turbo": [/libjpeg-turbo Licenses/, /The Modified \(3-clause\) BSD License/, /this software is based in part on the work of\s+the Independent JPEG Group/],
 		AGG: [/Anti-Grain Geometry - Version 2\.3/, /provided this copyright notice appears in all copies/],
 		bigint: [/placing it in the public domain/],
+		libyuv: [/The LibYuv Project Authors/, /Neither the name of Google nor the names of its contributors/],
 		Emscripten: [/Emscripten is available under 2 licenses/, /University of Illinois\/NCSA Open Source License/],
 		musl: [/Rich Felker, et al\./],
 	};

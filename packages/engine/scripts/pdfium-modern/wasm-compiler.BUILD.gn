@@ -1,0 +1,25 @@
+config("compiler") {
+  defines = [
+    "_POSIX_C_SOURCE=200112",
+  ]
+  cflags = [
+    "-fwasm-exceptions",
+    "-sSUPPORT_LONGJMP=wasm",
+    "-msimd128",
+    "-mbulk-memory",
+    "-mnontrapping-fptoint",
+    "-flto",
+  ]
+  cflags_cc = [
+    "-fno-exceptions",
+    "-fno-rtti",
+  ]
+  ldflags = [
+    "-fwasm-exceptions",
+    "-sSUPPORT_LONGJMP=wasm",
+    "-msimd128",
+    "-mbulk-memory",
+    "-mnontrapping-fptoint",
+    "-flto",
+  ]
+}

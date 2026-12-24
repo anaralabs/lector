@@ -31,6 +31,10 @@ export interface StandbyKey {
 	wasmUrl?: string;
 	/** raster only: resolved pdfium.asm.js URL when WebAssembly is off */
 	pdfiumJsUrl?: string;
+	/** raster only: true when `wasmUrl` is `pdfium-modern.wasm` */
+	modernWasm?: boolean;
+	/** raster only: serialized key for `pdfiumAssets` so workers with different asset configs never collide */
+	pdfiumAssetsKey?: string;
 }
 
 export function sameStandbyKey(a: StandbyKey, b: StandbyKey): boolean {
@@ -40,7 +44,9 @@ export function sameStandbyKey(a: StandbyKey, b: StandbyKey): boolean {
 		a.workerType === b.workerType &&
 		a.createWorker === b.createWorker &&
 		a.wasmUrl === b.wasmUrl &&
-		a.pdfiumJsUrl === b.pdfiumJsUrl
+		a.pdfiumJsUrl === b.pdfiumJsUrl &&
+		!!a.modernWasm === !!b.modernWasm &&
+		a.pdfiumAssetsKey === b.pdfiumAssetsKey
 	);
 }
 

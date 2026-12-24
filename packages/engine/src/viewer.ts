@@ -27,7 +27,7 @@ import { type CoreInput, type CoreReply, replayInput } from "./core-input";
 import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
-import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, SizeHint, ToRaster } from "./protocol";
+import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, PdfiumAssets, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, defaultTextureBudgetMB, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { abandonWhole, abandonWholeSearch, EAGER_RACE_MIN, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
@@ -43,6 +43,10 @@ import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./wor
 export interface ViewerOptions extends Partial<CoreOptions> {
 	/** URL of the package's `pdfium.wasm` (`@anaralabs/lector-engine/pdfium.wasm`) */
 	wasmUrl: string;
+	/** URL of `pdfium-modern.wasm` (EH + SIMD128 + libyuv + lazy CJK/font assets): used automatically when the browser supports it (`getEngineSupport().modernWasm`), falling back to `wasmUrl` otherwise (see `./vite-wasm`) */
+	modernWasmUrl?: string;
+	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary Foxit fallback fonts used by `pdfium-modern.wasm` (see `pdfiumAssets` in `./vite-wasm`) */
+	pdfiumAssets?: PdfiumAssets;
 	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off, and as a last-resort fallback if a `lowMemory` worker exhausts every WASM cap with OOM (see `./vite-wasm`) */
 	pdfiumJsUrl?: string;
 	/** number of PDFium raster workers (default: half the cores, 2-4; 2 on touch devices or with 4GB or less; without a GPU 1, or 2 from 8 cores) */
@@ -1576,6 +1580,10 @@ const standbyPool = new StandbyWorkerPool();
 export interface WarmupWorkersOptions {
 	/** URL of `pdfium.wasm` (also precompiles it via `preloadPdfium` when WebAssembly is available) */
 	wasmUrl: string;
+	/** URL of `pdfium-modern.wasm` (used automatically when `getEngineSupport().modernWasm` is true) */
+	modernWasmUrl?: string;
+	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts used by `pdfium-modern.wasm` */
+	pdfiumAssets?: PdfiumAssets;
 	/** URL of `pdfium.asm.js`, used where WebAssembly is off (and by `createViewer` as a `lowMemory` OOM fallback) */
 	pdfiumJsUrl?: string;
 	/** URLs of the bundled worker scripts, matching the options passed to `createViewer` */
@@ -1612,6 +1620,20 @@ function createEngineWorker(
 	return createWorker ? createWorker(href, name, { type: workerType }) : new Worker(href, { type: workerType, name });
 }
 
+export function resolvePdfiumAssets(assets: PdfiumAssets | undefined, baseHref = location.href): PdfiumAssets | undefined {
+	if (!assets) return undefined;
+	if (typeof assets === "string") return new URL(assets, baseHref).href;
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(assets)) out[k] = new URL(v, baseHref).href;
+	return out;
+}
+
+function pdfiumAssetsKey(assets: PdfiumAssets | undefined): string | undefined {
+	if (!assets) return undefined;
+	if (typeof assets === "string") return assets;
+	return JSON.stringify(Object.keys(assets).sort().map((k) => [k, assets[k]]));
+}
+
 function standbyKey(
 	kind: WorkerKind,
 	workerType: WorkerType,
@@ -1619,6 +1641,8 @@ function standbyKey(
 	createWorker: CreateWorker | undefined,
 	wasmUrl?: string,
 	pdfiumJsUrl?: string,
+	modernWasm?: boolean,
+	pdfiumAssets?: PdfiumAssets,
 ): StandbyKey {
 	const url = workerUrl ? new URL(workerUrl, location.href).href : null;
 	return {
@@ -1626,15 +1650,28 @@ function standbyKey(
 		url,
 		workerType,
 		createWorker: url ? createWorker : undefined,
-		...(kind === "raster" && { wasmUrl, pdfiumJsUrl }),
+		...(kind === "raster" && { wasmUrl, pdfiumJsUrl, ...(modernWasm && { modernWasm }), ...(pdfiumAssets && { pdfiumAssetsKey: pdfiumAssetsKey(pdfiumAssets) }) }),
 	};
 }
 
-function warmRasterWorker(worker: Worker, wasmUrl: string, pdfiumJsUrl: string | undefined, isActive: () => boolean): void {
+function warmRasterWorker(
+	worker: Worker,
+	wasmUrl: string,
+	pdfiumJsUrl: string | undefined,
+	modernWasm: boolean,
+	pdfiumAssets: PdfiumAssets | undefined,
+	isActive: () => boolean,
+): void {
 	const pdfium = pdfiumJsUrl ? Promise.resolve(undefined) : compilePdfium(wasmUrl);
 	void pdfium.then((module) => {
 		if (!isActive()) return;
-		const msg: ToRaster = { t: "warmup", wasmUrl, ...(pdfiumJsUrl && { pdfiumJsUrl }) };
+		const msg: ToRaster = {
+			t: "warmup",
+			wasmUrl,
+			...(pdfiumJsUrl && { pdfiumJsUrl }),
+			...(modernWasm && { modernWasm: true }),
+			...(pdfiumAssets && { pdfiumAssets }),
+		};
 		try {
 			worker.postMessage(module ? { ...msg, module } : msg);
 		} catch {
@@ -1694,7 +1731,9 @@ function compilePdfium(wasmUrl: string): Promise<WebAssembly.Module | undefined>
  * Pass optional worker options to also pre-spawn a clean standby worker pair.
  */
 export function preloadPdfium(wasmUrl: string, options?: Omit<WarmupWorkersOptions, "wasmUrl">): Promise<WebAssembly.Module | undefined> {
-	const module = compilePdfium(wasmUrl);
+	const support = getEngineSupport();
+	const effectiveUrl = support.pdfium === "wasm" && support.modernWasm && options?.modernWasmUrl ? options.modernWasmUrl : wasmUrl;
+	const module = compilePdfium(effectiveUrl);
 	if (options) warmupWorkers({ wasmUrl, ...options });
 	return module;
 }
@@ -1710,19 +1749,21 @@ export function warmupWorkers(options: WarmupWorkersOptions): void {
 	const support = getEngineSupport();
 	if (!support.supported) return;
 	const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
-	const wasmUrl = new URL(options.wasmUrl, location.href).href;
+	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!options.modernWasmUrl;
+	const wasmUrl = new URL(modernWasm ? options.modernWasmUrl! : options.wasmUrl, location.href).href;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(options.pdfiumAssets) : undefined;
 	const pdfiumJsUrl = support.pdfium === "js" && options.pdfiumJsUrl ? new URL(options.pdfiumJsUrl, location.href).href : undefined;
 	const compositor = !options.compositor || options.compositor === "auto" ? support.compositor : options.compositor;
 	const wantOffscreen = (options.offscreen ?? true) && support.offscreenBy[compositor];
 	if (support.pdfium === "wasm") void compilePdfium(wasmUrl);
 	if ((support.pdfium === "wasm" || pdfiumJsUrl) && livePdfiumWorkers < PAGE_PDFIUM_BUDGET) {
-		const key = standbyKey("raster", workerType, options.workerUrls?.raster, options.createWorker, wasmUrl, pdfiumJsUrl);
+		const key = standbyKey("raster", workerType, options.workerUrls?.raster, options.createWorker, wasmUrl, pdfiumJsUrl, modernWasm, pdfiumAssets);
 		standbyPool.warm(
 			key,
 			() => createEngineWorker("raster", "lector-raster-0", workerType, options.workerUrls?.raster, options.createWorker),
 			{
 				idleMs: options.idleMs,
-				onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, isActive),
+				onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, modernWasm, pdfiumAssets, isActive),
 			},
 		);
 	}
@@ -1764,6 +1805,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	}
 	const {
 		wasmUrl: wasmUrlOption,
+		modernWasmUrl: modernWasmUrlOption,
+		pdfiumAssets: pdfiumAssetsOption,
 		pdfiumJsUrl: pdfiumJsUrlOption,
 		workers: workerCount,
 		offscreen: wantOffscreen,
@@ -1788,7 +1831,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	let compositorNow: CompositorKind = compositor;
 	const coreOptions = { ...rest, compositor, compositorFallback: wantCompositor === "auto" };
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
-	const wasmUrl = new URL(wasmUrlOption, location.href).href;
+	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!modernWasmUrlOption;
+	const wasmUrl = new URL(modernWasm ? modernWasmUrlOption! : wasmUrlOption, location.href).href;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption) : undefined;
 	if (support.pdfium === "js" && !pdfiumJsUrlOption) throw new EngineError("lector-engine: WebAssembly is off in this browser and no pdfiumJsUrl was given", "wasm", "engine-load");
 	const resolvedPdfiumJsUrl = pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
 	const pdfiumJsUrl = support.pdfium === "js" ? resolvedPdfiumJsUrl : undefined;
@@ -1930,7 +1975,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 
 	function build(): Viewer {
 		const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
-		const rasterKey = standbyKey("raster", workerType, workerUrls?.raster, createWorker, wasmUrl, pdfiumJsUrl);
+		const rasterKey = standbyKey("raster", workerType, workerUrls?.raster, createWorker, wasmUrl, pdfiumJsUrl, modernWasm, pdfiumAssets);
 		const coreKey = standbyKey("core", workerType, workerUrls?.core, createWorker);
 		// Probed, not just feature-tested: Safari 16.4-16.x can transfer a canvas
 		// but has no WebGL on OffscreenCanvas, so it composites on the main thread.
@@ -2465,6 +2510,8 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 					port,
 					wasmUrl,
 					...(pdfiumJsUrl && { pdfiumJsUrl }),
+					...(modernWasm && { modernWasm: true }),
+					...(pdfiumAssets && { pdfiumAssets }),
 					...(lowMemory && lastLane && pdfiumFallbackJsUrl && { pdfiumFallbackJsUrl }),
 					password: latestPassword,
 					sizes,
@@ -2771,7 +2818,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 							{
 								idleMs: replenishRaster.idleMs,
 								canWarm: () => livePdfiumWorkers < PAGE_PDFIUM_BUDGET && standbyPool.shouldReplenish(rasterKey) !== null,
-								onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, isActive),
+								onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, modernWasm, pdfiumAssets, isActive),
 							},
 						);
 					}
