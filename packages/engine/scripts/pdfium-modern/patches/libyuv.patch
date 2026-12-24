@@ -1,0 +1,34 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index c39a3b6..f0aba5c 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -52,7 +52,6 @@ config("libyuv_config") {
+   if (current_cpu == "wasm") {
+     cflags_cc = [
+       "-msimd128",
+-      "-mrelaxed-simd",
+     ]
+   }
+ }
+diff --git a/source/row_wasm.cc b/source/row_wasm.cc
+index c1a7c30..c026945 100644
+--- a/source/row_wasm.cc
++++ b/source/row_wasm.cc
+@@ -2212,7 +2212,7 @@ static inline void I400ToARGBRow_Wasm(const uint8_t* src_y,
+   v128_t alpha = SplatConst32((int)0xff000000);
+   do {
+     asm("" : "+r"(dst_argb));
+-    asm volatile("" : "+r"(yg));
++    // Clang 20 cannot lower empty v128 register barrier.
+     v128_t y = wasm_v128_load(src_y);
+     v128_t y0 = wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(y), k0101);
+     v128_t y1 = wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(y), k0101);
+@@ -3499,7 +3499,7 @@ static __inline v128_t Y16ToRgb_WASMSIMD(v128_t y16,
+   // The barrier keeps clang from widening yg outside the loop, which would
+   // turn extmul (umull on arm64) into extend + i32x4.mul.
+   v128_t yg = c->yg;
+-  asm volatile("" : "+r"(yg));
++  // Clang 20 cannot lower empty v128 register barrier.
+   v128_t lo = wasm_u32x4_extmul_low_u16x8(y16, yg);
+   v128_t hi = wasm_u32x4_extmul_high_u16x8(y16, yg);
+   return wasm_i16x8_add(wasm_i16x8_shuffle(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15),

@@ -1,0 +1,770 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index cd50eb7..cd50b82 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -338,7 +338,7 @@ test("pdfium_unittests") {
+     "testing:test_support",
+     "testing:unit_test_support",
+     "testing:unittests",
+-    "testing/png_codec:unittests",
++    # skipped when enable_rust=false
+     "//testing/gmock",
+     "//testing/gtest",
+   ]
+@@ -401,7 +401,7 @@ test("pdfium_embeddertests") {
+     "fpdfsdk/pwl:embeddertests",
+     "testing:test_environments",
+     "testing:test_support",
+-    "testing/png_codec",
++    # skipped when enable_rust=false
+     "//testing/gmock",
+     "//testing/gtest",
+   ]
+@@ -460,7 +460,7 @@ group("gn_check") {
+   # TODO(crbug.com/pdfium/1832): Remove !is_android when //third_party/expat is
+   # available.
+   if (defined(checkout_skia) && checkout_skia && !is_android) {
+-    deps += [ "//skia" ]
++    if (pdf_use_skia) { deps += [ "//skia" ] }
+   }
+ }
+ 
+diff --git a/core/fpdfapi/cmaps/BUILD.gn b/core/fpdfapi/cmaps/BUILD.gn
+index 5f71309..c08552b 100644
+--- a/core/fpdfapi/cmaps/BUILD.gn
++++ b/core/fpdfapi/cmaps/BUILD.gn
+@@ -1,76 +1,6 @@
+-# Copyright 2018 The PDFium Authors
+-# Use of this source code is governed by a BSD-style license that can be
+-# found in the LICENSE file.
+-
+ import("../../../pdfium.gni")
+-
+ source_set("cmaps") {
+   sources = [
+-    "CNS1/Adobe-CNS1-UCS2_5.inc",
+-    "CNS1/B5pc-H_0.cpp",
+-    "CNS1/B5pc-V_0.cpp",
+-    "CNS1/CNS-EUC-H_0.cpp",
+-    "CNS1/CNS-EUC-V_0.cpp",
+-    "CNS1/ETen-B5-H_0.cpp",
+-    "CNS1/ETen-B5-V_0.cpp",
+-    "CNS1/ETenms-B5-H_0.cpp",
+-    "CNS1/ETenms-B5-V_0.cpp",
+-    "CNS1/HKscs-B5-H_5.cpp",
+-    "CNS1/HKscs-B5-V_5.cpp",
+-    "CNS1/UniCNS-UCS2-H_3.cpp",
+-    "CNS1/UniCNS-UCS2-V_3.cpp",
+-    "CNS1/UniCNS-UTF16-H_0.cpp",
+-    "CNS1/cmaps_cns1.h",
+-    "CNS1/cmaps_cns1.inc",
+-    "GB1/Adobe-GB1-UCS2_5.inc",
+-    "GB1/GB-EUC-H_0.cpp",
+-    "GB1/GB-EUC-V_0.cpp",
+-    "GB1/GBK-EUC-H_2.cpp",
+-    "GB1/GBK-EUC-V_2.cpp",
+-    "GB1/GBK2K-H_5.cpp",
+-    "GB1/GBK2K-V_5.cpp",
+-    "GB1/GBKp-EUC-H_2.cpp",
+-    "GB1/GBKp-EUC-V_2.cpp",
+-    "GB1/GBpc-EUC-H_0.cpp",
+-    "GB1/GBpc-EUC-V_0.cpp",
+-    "GB1/UniGB-UCS2-H_4.cpp",
+-    "GB1/UniGB-UCS2-V_4.cpp",
+-    "GB1/cmaps_gb1.h",
+-    "GB1/cmaps_gb1.inc",
+-    "Japan1/83pv-RKSJ-H_1.cpp",
+-    "Japan1/90ms-RKSJ-H_2.cpp",
+-    "Japan1/90ms-RKSJ-V_2.cpp",
+-    "Japan1/90msp-RKSJ-H_2.cpp",
+-    "Japan1/90msp-RKSJ-V_2.cpp",
+-    "Japan1/90pv-RKSJ-H_1.cpp",
+-    "Japan1/Add-RKSJ-H_1.cpp",
+-    "Japan1/Add-RKSJ-V_1.cpp",
+-    "Japan1/Adobe-Japan1-UCS2_4.inc",
+-    "Japan1/EUC-H_1.cpp",
+-    "Japan1/EUC-V_1.cpp",
+-    "Japan1/Ext-RKSJ-H_2.cpp",
+-    "Japan1/Ext-RKSJ-V_2.cpp",
+-    "Japan1/H_1.cpp",
+-    "Japan1/UniJIS-UCS2-HW-H_4.cpp",
+-    "Japan1/UniJIS-UCS2-HW-V_4.cpp",
+-    "Japan1/UniJIS-UCS2-H_4.cpp",
+-    "Japan1/UniJIS-UCS2-V_4.cpp",
+-    "Japan1/V_1.cpp",
+-    "Japan1/cmaps_japan1.h",
+-    "Japan1/cmaps_japan1.inc",
+-    "Korea1/Adobe-Korea1-UCS2_2.inc",
+-    "Korea1/KSC-EUC-H_0.cpp",
+-    "Korea1/KSC-EUC-V_0.cpp",
+-    "Korea1/KSCms-UHC-HW-H_1.cpp",
+-    "Korea1/KSCms-UHC-HW-V_1.cpp",
+-    "Korea1/KSCms-UHC-H_1.cpp",
+-    "Korea1/KSCms-UHC-V_1.cpp",
+-    "Korea1/KSCpc-EUC-H_0.cpp",
+-    "Korea1/UniKS-UCS2-H_1.cpp",
+-    "Korea1/UniKS-UCS2-V_1.cpp",
+-    "Korea1/UniKS-UTF16-H_0.cpp",
+-    "Korea1/cmaps_korea1.h",
+-    "Korea1/cmaps_korea1.inc",
+     "fpdf_cmaps.cpp",
+     "fpdf_cmaps.h",
+   ]
+diff --git a/core/fpdfapi/edit/cpdf_creator.cpp b/core/fpdfapi/edit/cpdf_creator.cpp
+index 95dfb8d..9d11d39 100644
+--- a/core/fpdfapi/edit/cpdf_creator.cpp
++++ b/core/fpdfapi/edit/cpdf_creator.cpp
+@@ -208,10 +208,7 @@ bool CPDF_Creator::WriteOldObjs() {
+ 
+ bool CPDF_Creator::WriteNewObjs() {
+   std::map<uint32_t, RetainPtr<const CPDF_Object>> font_obj_overrides;
+-  if (subset_new_fonts_) {
+-    CPDF_FontSubsetter subsetter(document_);
+-    font_obj_overrides = subsetter.GenerateObjectOverrides(new_obj_num_array_);
+-  }
++  (void)subset_new_fonts_;
+   for (size_t i = cur_obj_num_; i < new_obj_num_array_.size(); ++i) {
+     uint32_t objnum = new_obj_num_array_[i];
+     RetainPtr<const CPDF_Object> obj = document_->GetIndirectObject(objnum);
+diff --git a/core/fpdfapi/font/cpdf_fontglobals.cpp b/core/fpdfapi/font/cpdf_fontglobals.cpp
+index e1e62e4..1fd59ee 100644
+--- a/core/fpdfapi/font/cpdf_fontglobals.cpp
++++ b/core/fpdfapi/font/cpdf_fontglobals.cpp
+@@ -1,17 +1,10 @@
+-// Copyright 2017 The PDFium Authors
+-// Use of this source code is governed by a BSD-style license that can be
+-// found in the LICENSE file.
+-
+-// Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
+-
+ #include "core/fpdfapi/font/cpdf_fontglobals.h"
+ 
++#include <cstring>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+-#include "core/fpdfapi/cmaps/CNS1/cmaps_cns1.h"
+-#include "core/fpdfapi/cmaps/GB1/cmaps_gb1.h"
+-#include "core/fpdfapi/cmaps/Japan1/cmaps_japan1.h"
+-#include "core/fpdfapi/cmaps/Korea1/cmaps_korea1.h"
+ #include "core/fpdfapi/font/cpdf_cid2unicodemap.h"
+ #include "core/fpdfapi/font/cpdf_cmap.h"
+ #include "core/fpdfapi/font/cpdf_stockfontarray.h"
+@@ -23,6 +16,28 @@ namespace {
+ 
+ CPDF_FontGlobals* g_FontGlobals = nullptr;
+ 
++using AnaraAssetLoaderFn = int (*)(int kind, int id);
++AnaraAssetLoaderFn g_anara_cmap_loader = nullptr;
++
++struct LoadedCMapPack {
++  bool attempted = false;
++  std::vector<fxcmap::CMap> cmaps;
++  std::vector<uint16_t> to_unicode;
++  std::vector<std::string> names;
++  std::vector<std::vector<uint16_t>> word_maps;
++  std::vector<std::vector<fxcmap::DWordCIDMap>> dword_maps;
++};
++
++std::array<LoadedCMapPack, fxcrt::to_underlying(CIDSet::kNumSets)> g_cmap_packs;
++
++uint32_t read_u32(const uint8_t* p) {
++  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
++         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
++}
++uint16_t read_u16(const uint8_t* p) {
++  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
++}
++
+ RetainPtr<const CPDF_CMap> LoadPredefinedCMap(ByteStringView name) {
+   if (!name.IsEmpty() && name[0] == '/') {
+     name = name.Substr(1);
+@@ -32,34 +47,126 @@ RetainPtr<const CPDF_CMap> LoadPredefinedCMap(ByteStringView name) {
+ 
+ }  // namespace
+ 
+-// static
++extern "C" {
++
++void AnaraInternal_SetCMapLoader(AnaraAssetLoaderFn fn) {
++  g_anara_cmap_loader = fn;
++}
++
++int AnaraInternal_RegisterCMapPack(int cidset, const uint8_t* ptr, size_t len) {
++  if (cidset < 0 || cidset >= static_cast<int>(CIDSet::kNumSets) || !ptr || len < 8) {
++    return 0;
++  }
++  size_t off = 0;
++  uint32_t cmap_count = read_u32(ptr + off); off += 4;
++  uint32_t to_uni_count = read_u32(ptr + off); off += 4;
++  if (off + static_cast<size_t>(to_uni_count) * 2 > len) return 0;
++
++  auto& pack = g_cmap_packs[static_cast<size_t>(cidset)];
++  pack.cmaps.clear();
++  pack.names.clear();
++  pack.word_maps.clear();
++  pack.dword_maps.clear();
++  pack.to_unicode.resize(to_uni_count);
++  if (to_uni_count > 0) {
++    std::memcpy(pack.to_unicode.data(), ptr + off, to_uni_count * 2);
++    off += to_uni_count * 2;
++  }
++
++  pack.names.resize(cmap_count);
++  pack.word_maps.resize(cmap_count);
++  pack.dword_maps.resize(cmap_count);
++  pack.cmaps.resize(cmap_count);
++
++  for (uint32_t i = 0; i < cmap_count; i++) {
++    if (off + 8 > len) return 0;
++    uint16_t name_len = read_u16(ptr + off); off += 2;
++    uint16_t word_count = read_u16(ptr + off); off += 2;
++    uint16_t dword_count = read_u16(ptr + off); off += 2;
++    uint8_t is_range = ptr[off++];
++    int8_t use_offset = static_cast<int8_t>(ptr[off++]);
++    if (off + name_len > len) return 0;
++    pack.names[i].assign(reinterpret_cast<const char*>(ptr + off), name_len);
++    off += name_len;
++    size_t word_u16s = static_cast<size_t>(word_count) * (is_range ? 3 : 2);
++    if (off + word_u16s * 2 > len) return 0;
++    pack.word_maps[i].resize(word_u16s);
++    if (word_u16s > 0) {
++      std::memcpy(pack.word_maps[i].data(), ptr + off, word_u16s * 2);
++      off += word_u16s * 2;
++    }
++    size_t dword_bytes = static_cast<size_t>(dword_count) * sizeof(fxcmap::DWordCIDMap);
++    if (off + dword_bytes > len) return 0;
++    pack.dword_maps[i].resize(dword_count);
++    if (dword_bytes > 0) {
++      std::memcpy(pack.dword_maps[i].data(), ptr + off, dword_bytes);
++      off += dword_bytes;
++    }
++    pack.cmaps[i].name_ = pack.names[i].c_str();
++    pack.cmaps[i].word_map_ = word_u16s > 0 ? pack.word_maps[i].data() : nullptr;
++    pack.cmaps[i].dword_map_ = dword_count > 0 ? pack.dword_maps[i].data() : nullptr;
++    pack.cmaps[i].word_count_ = word_count;
++    pack.cmaps[i].dword_count_ = dword_count;
++    pack.cmaps[i].word_map_type_ = is_range ? fxcmap::CMap::Type::kRange : fxcmap::CMap::Type::kSingle;
++    pack.cmaps[i].use_offset_ = use_offset;
++  }
++  pack.attempted = true;
++  if (g_FontGlobals) {
++    CIDSet cs = static_cast<CIDSet>(cidset);
++    g_FontGlobals->SetEmbeddedCharset(cs, pack.cmaps);
++    g_FontGlobals->SetEmbeddedToUnicode(cs, pack.to_unicode);
++  }
++  return 1;
++}
++
++}  // extern "C"
++
+ void CPDF_FontGlobals::Create() {
+   DCHECK(!g_FontGlobals);
+   g_FontGlobals = new CPDF_FontGlobals();
+ }
+ 
+-// static
+ void CPDF_FontGlobals::Destroy() {
+   DCHECK(g_FontGlobals);
+   delete g_FontGlobals;
+   g_FontGlobals = nullptr;
+ }
+ 
+-// static
+ CPDF_FontGlobals* CPDF_FontGlobals::GetInstance() {
+   DCHECK(g_FontGlobals);
+   return g_FontGlobals;
+ }
+ 
+ CPDF_FontGlobals::CPDF_FontGlobals() = default;
+-
+ CPDF_FontGlobals::~CPDF_FontGlobals() = default;
+ 
+ void CPDF_FontGlobals::LoadEmbeddedMaps() {
+-  LoadEmbeddedGB1CMaps();
+-  LoadEmbeddedCNS1CMaps();
+-  LoadEmbeddedJapan1CMaps();
+-  LoadEmbeddedKorea1CMaps();
++  // Deferred: CJK CMaps are loaded on-demand via AnaraInternal_SetCMapLoader.
++}
++
++void CPDF_FontGlobals::EnsureCMapLoaded(CIDSet idx) const {
++  size_t i = fxcrt::to_underlying(idx);
++  if (i >= g_cmap_packs.size()) return;
++  if (!embedded_charsets_[i].empty() || !embedded_to_unicodes_[i].empty()) return;
++  if (g_cmap_packs[i].attempted) {
++    if (!g_cmap_packs[i].cmaps.empty()) embedded_charsets_[i] = g_cmap_packs[i].cmaps;
++    if (!g_cmap_packs[i].to_unicode.empty()) embedded_to_unicodes_[i] = g_cmap_packs[i].to_unicode;
++    return;
++  }
++  g_cmap_packs[i].attempted = true;
++  if (g_anara_cmap_loader) {
++    g_anara_cmap_loader(2 /*CMAP*/, static_cast<int>(i));
++  }
++}
++
++pdfium::span<const fxcmap::CMap> CPDF_FontGlobals::GetEmbeddedCharset(CIDSet idx) const {
++  EnsureCMapLoaded(idx);
++  return embedded_charsets_[fxcrt::to_underlying(idx)];
++}
++
++pdfium::span<const uint16_t> CPDF_FontGlobals::GetEmbeddedToUnicode(CIDSet idx) {
++  EnsureCMapLoaded(idx);
++  return embedded_to_unicodes_[fxcrt::to_underlying(idx)];
+ }
+ 
+ RetainPtr<CPDF_Font> CPDF_FontGlobals::Find(CPDF_Document* doc,
+@@ -68,7 +175,6 @@ RetainPtr<CPDF_Font> CPDF_FontGlobals::Find(CPDF_Document* doc,
+   if (it == stock_map_.end() || !it->second) {
+     return nullptr;
+   }
+-
+   return it->second->GetFont(index);
+ }
+ 
+@@ -83,46 +189,22 @@ void CPDF_FontGlobals::Set(CPDF_Document* doc,
+ }
+ 
+ void CPDF_FontGlobals::Clear(CPDF_Document* doc) {
+-  // Avoid constructing smart-pointer key as erase() doesn't invoke
+-  // transparent lookup in the same way find() does.
+   auto it = stock_map_.find(doc);
+   if (it != stock_map_.end()) {
+     stock_map_.erase(it);
+   }
+ }
+ 
+-void CPDF_FontGlobals::LoadEmbeddedGB1CMaps() {
+-  SetEmbeddedCharset(CIDSet::kGB1, fxcmap::kGB1_cmaps);
+-  SetEmbeddedToUnicode(CIDSet::kGB1, fxcmap::kGB1CID2Unicode_5);
+-}
+-
+-void CPDF_FontGlobals::LoadEmbeddedCNS1CMaps() {
+-  SetEmbeddedCharset(CIDSet::kCNS1, fxcmap::kCNS1_cmaps);
+-  SetEmbeddedToUnicode(CIDSet::kCNS1, fxcmap::kCNS1CID2Unicode_5);
+-}
+-
+-void CPDF_FontGlobals::LoadEmbeddedJapan1CMaps() {
+-  SetEmbeddedCharset(CIDSet::kJapan1, fxcmap::kJapan1_cmaps);
+-  SetEmbeddedToUnicode(CIDSet::kJapan1, fxcmap::kJapan1CID2Unicode_4);
+-}
+-
+-void CPDF_FontGlobals::LoadEmbeddedKorea1CMaps() {
+-  SetEmbeddedCharset(CIDSet::kKorea1, fxcmap::kKorea1_cmaps);
+-  SetEmbeddedToUnicode(CIDSet::kKorea1, fxcmap::kKorea1CID2Unicode_2);
+-}
+-
+ RetainPtr<const CPDF_CMap> CPDF_FontGlobals::GetPredefinedCMap(
+     const ByteString& name) {
+   auto it = cmaps_.find(name);
+   if (it != cmaps_.end()) {
+     return it->second;
+   }
+-
+   RetainPtr<const CPDF_CMap> pCMap = LoadPredefinedCMap(name.AsStringView());
+   if (!name.IsEmpty()) {
+     cmaps_[name] = pCMap;
+   }
+-
+   return pCMap;
+ }
+ 
+diff --git a/core/fpdfapi/font/cpdf_fontglobals.h b/core/fpdfapi/font/cpdf_fontglobals.h
+index f37a52e..780bc60 100644
+--- a/core/fpdfapi/font/cpdf_fontglobals.h
++++ b/core/fpdfapi/font/cpdf_fontglobals.h
+@@ -1,9 +1,3 @@
+-// Copyright 2017 The PDFium Authors
+-// Use of this source code is governed by a BSD-style license that can be
+-// found in the LICENSE file.
+-
+-// Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
+-
+ #ifndef CORE_FPDFAPI_FONT_CPDF_FONTGLOBALS_H_
+ #define CORE_FPDFAPI_FONT_CPDF_FONTGLOBALS_H_
+ 
+@@ -25,12 +19,10 @@ class CPDF_Font;
+ 
+ class CPDF_FontGlobals {
+  public:
+-  // Per-process singleton which must be managed by callers.
+   static void Create();
+   static void Destroy();
+   static CPDF_FontGlobals* GetInstance();
+ 
+-  // Caller must load the maps before using font globals.
+   void LoadEmbeddedMaps();
+ 
+   void Clear(CPDF_Document* doc);
+@@ -42,15 +34,11 @@ class CPDF_FontGlobals {
+   void SetEmbeddedCharset(CIDSet idx, pdfium::span<const fxcmap::CMap> map) {
+     embedded_charsets_[fxcrt::to_underlying(idx)] = map;
+   }
+-  pdfium::span<const fxcmap::CMap> GetEmbeddedCharset(CIDSet idx) const {
+-    return embedded_charsets_[fxcrt::to_underlying(idx)];
+-  }
++  pdfium::span<const fxcmap::CMap> GetEmbeddedCharset(CIDSet idx) const;
+   void SetEmbeddedToUnicode(CIDSet idx, pdfium::span<const uint16_t> map) {
+     embedded_to_unicodes_[fxcrt::to_underlying(idx)] = map;
+   }
+-  pdfium::span<const uint16_t> GetEmbeddedToUnicode(CIDSet idx) {
+-    return embedded_to_unicodes_[fxcrt::to_underlying(idx)];
+-  }
++  pdfium::span<const uint16_t> GetEmbeddedToUnicode(CIDSet idx);
+ 
+   RetainPtr<const CPDF_CMap> GetPredefinedCMap(const ByteString& name);
+   CPDF_CID2UnicodeMap* GetCID2UnicodeMap(CIDSet charset);
+@@ -59,20 +47,17 @@ class CPDF_FontGlobals {
+   CPDF_FontGlobals();
+   ~CPDF_FontGlobals();
+ 
+-  void LoadEmbeddedGB1CMaps();
+-  void LoadEmbeddedCNS1CMaps();
+-  void LoadEmbeddedJapan1CMaps();
+-  void LoadEmbeddedKorea1CMaps();
++  void EnsureCMapLoaded(CIDSet idx) const;
+ 
+   std::map<ByteString, RetainPtr<const CPDF_CMap>> cmaps_;
+   std::array<std::unique_ptr<CPDF_CID2UnicodeMap>,
+              fxcrt::to_underlying(CIDSet::kNumSets)>
+       cid2unicode_maps_;
+-  std::array<pdfium::raw_span<const fxcmap::CMap>,
+-             fxcrt::to_underlying(CIDSet::kNumSets)>
++  mutable std::array<pdfium::raw_span<const fxcmap::CMap>,
++                     fxcrt::to_underlying(CIDSet::kNumSets)>
+       embedded_charsets_;
+-  std::array<pdfium::raw_span<const uint16_t>,
+-             fxcrt::to_underlying(CIDSet::kNumSets)>
++  mutable std::array<pdfium::raw_span<const uint16_t>,
++                     fxcrt::to_underlying(CIDSet::kNumSets)>
+       embedded_to_unicodes_;
+   std::map<UnownedPtr<CPDF_Document>,
+            std::unique_ptr<CPDF_StockFontArray>,
+diff --git a/core/fxcodec/BUILD.gn b/core/fxcodec/BUILD.gn
+index 472c525..51ef1e1 100644
+--- a/core/fxcodec/BUILD.gn
++++ b/core/fxcodec/BUILD.gn
+@@ -41,17 +41,19 @@ if (pdf_enable_rust_jpeg) {
+   }
+ }
+ 
+-rust_static_library("pdfium_rust_png_ffi") {
+-  crate_name = "pdfium_rust_png_ffi"
+-  allow_unsafe = true
+-  crate_root = "png/rust_png_ffi.rs"
+-  sources = [ crate_root ]
+-  cxx_bindings = [ crate_root ]
+-  public_configs = [ ":pdfium_rust_ffi_config" ]
+-  deps = [
+-    "//build/rust:cxx_cppdeps",
+-    "//third_party/rust/png/v0_18:lib",
+-  ]
++if (pdf_enable_xfa) {
++  rust_static_library("pdfium_rust_png_ffi") {
++    crate_name = "pdfium_rust_png_ffi"
++    allow_unsafe = true
++    crate_root = "png/rust_png_ffi.rs"
++    sources = [ crate_root ]
++    cxx_bindings = [ crate_root ]
++    public_configs = [ ":pdfium_rust_ffi_config" ]
++    deps = [
++      "//build/rust:cxx_cppdeps",
++      "//third_party/rust/png/v0_18:lib",
++    ]
++  }
+ }
+ 
+ source_set("fxcodec") {
+diff --git a/core/fxge/BUILD.gn b/core/fxge/BUILD.gn
+index c8339cf..238cc50 100644
+--- a/core/fxge/BUILD.gn
++++ b/core/fxge/BUILD.gn
+@@ -51,6 +51,10 @@ source_set("fxge") {
+     "cfx_renderdevice.cpp",
+     "cfx_renderdevice.h",
+     "cfx_standardfont.cpp",
++    "fontdata/chromefontdata/FoxitFixed.cpp",
++    "fontdata/chromefontdata/FoxitSans.cpp",
++    "fontdata/chromefontdata/FoxitSansBold.cpp",
++    "fontdata/chromefontdata/FoxitSerif.cpp",
+     "cfx_standardfont.h",
+     "cfx_substfont.cpp",
+     "cfx_substfont.h",
+@@ -82,23 +86,6 @@ source_set("fxge") {
+     "dib/fx_dib.cpp",
+     "dib/fx_dib.h",
+     "dib/scanlinecomposer_iface.h",
+-    "fontdata/chromefontdata/FoxitDingbats.cpp",
+-    "fontdata/chromefontdata/FoxitFixed.cpp",
+-    "fontdata/chromefontdata/FoxitFixedBold.cpp",
+-    "fontdata/chromefontdata/FoxitFixedBoldItalic.cpp",
+-    "fontdata/chromefontdata/FoxitFixedItalic.cpp",
+-    "fontdata/chromefontdata/FoxitSans.cpp",
+-    "fontdata/chromefontdata/FoxitSansBold.cpp",
+-    "fontdata/chromefontdata/FoxitSansBoldItalic.cpp",
+-    "fontdata/chromefontdata/FoxitSansItalic.cpp",
+-    "fontdata/chromefontdata/FoxitSansMM.cpp",
+-    "fontdata/chromefontdata/FoxitSerif.cpp",
+-    "fontdata/chromefontdata/FoxitSerifBold.cpp",
+-    "fontdata/chromefontdata/FoxitSerifBoldItalic.cpp",
+-    "fontdata/chromefontdata/FoxitSerifItalic.cpp",
+-    "fontdata/chromefontdata/FoxitSerifMM.cpp",
+-    "fontdata/chromefontdata/FoxitSymbol.cpp",
+-    "fontdata/chromefontdata/chromefontdata.h",
+     "fx_font.cpp",
+     "fx_font.h",
+     "fx_fontencoding.h",
+@@ -130,7 +117,7 @@ source_set("fxge") {
+     ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_wasm) {
+     sources += [ "linux/fx_linux_impl.cpp" ]
+   }
+ 
+diff --git a/core/fxge/cfx_standardfont.cpp b/core/fxge/cfx_standardfont.cpp
+index c015ddb..de1d888 100644
+--- a/core/fxge/cfx_standardfont.cpp
++++ b/core/fxge/cfx_standardfont.cpp
+@@ -6,40 +6,48 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdint>
++#include <cstring>
+ #include <iterator>
++#include <vector>
+ 
+ #include "core/fxcrt/containers/contains.h"
+ #include "core/fxcrt/fx_extension.h"
+ #include "core/fxcrt/numerics/safe_conversions.h"
+ #include "core/fxge/fontdata/chromefontdata/chromefontdata.h"
+ 
++extern "C" {
++using AnaraAssetLoaderFn = int (*)(int kind, int id);
++static AnaraAssetLoaderFn g_anara_font_loader = nullptr;
++static std::array<std::vector<uint8_t>, 16> g_anara_fonts;
++
++void AnaraInternal_SetFontLoader(AnaraAssetLoaderFn fn) {
++  g_anara_font_loader = fn;
++}
++
++void AnaraInternal_RegisterFont(int idx, const uint8_t* ptr, size_t len) {
++  if (idx < 0 || idx >= 16 || !ptr || len == 0) return;
++  g_anara_fonts[static_cast<size_t>(idx)].assign(ptr, ptr + len);
++}
++}  // extern "C"
++
+ namespace {
+ 
+ static_assert(CFX_StandardFont::kLast + 1 ==
+                   CFX_StandardFont::kNumStandardFonts,
+               "StandardFont enum count mismatch");
+ 
+-constexpr std::array<pdfium::span<const uint8_t>,
+-                     CFX_StandardFont::kNumStandardFonts>
+-    kFoxitFonts = {{
+-        kFoxitFixedFontData,
+-        kFoxitFixedBoldFontData,
+-        kFoxitFixedBoldItalicFontData,
+-        kFoxitFixedItalicFontData,
+-        kFoxitSansFontData,
+-        kFoxitSansBoldFontData,
+-        kFoxitSansBoldItalicFontData,
+-        kFoxitSansItalicFontData,
+-        kFoxitSerifFontData,
+-        kFoxitSerifBoldFontData,
+-        kFoxitSerifBoldItalicFontData,
+-        kFoxitSerifItalicFontData,
+-        kFoxitSymbolFontData,
+-        kFoxitDingbatsFontData,
+-    }};
+-
+-constexpr pdfium::span<const uint8_t> kGenericSansFont = kFoxitSansMMFontData;
+-constexpr pdfium::span<const uint8_t> kGenericSerifFont = kFoxitSerifMMFontData;
++pdfium::span<const uint8_t> EnsureFontLoaded(size_t idx) {
++  if (idx == static_cast<size_t>(CFX_StandardFont::kCourier)) return kFoxitFixedFontData;
++  if (idx == static_cast<size_t>(CFX_StandardFont::kHelvetica)) return kFoxitSansFontData;
++  if (idx == static_cast<size_t>(CFX_StandardFont::kHelveticaBold)) return kFoxitSansBoldFontData;
++  if (idx == static_cast<size_t>(CFX_StandardFont::kTimes)) return kFoxitSerifFontData;
++  if (idx >= g_anara_fonts.size()) return {};
++  if (g_anara_fonts[idx].empty() && g_anara_font_loader) {
++    g_anara_font_loader(1 /*FONT*/, static_cast<int>(idx));
++  }
++  return g_anara_fonts[idx];
++}
+ 
+ constexpr std::array<const char*, CFX_StandardFont::kNumStandardFonts>
+     kBase14FontNames = {{
+@@ -60,7 +68,7 @@ constexpr std::array<const char*, CFX_StandardFont::kNumStandardFonts>
+     }};
+ 
+ struct AltFontName {
+-  const char* name_;  // Raw, POD struct.
++  const char* name_;
+   CFX_StandardFont::Index index_;
+ };
+ 
+@@ -158,7 +166,6 @@ constexpr AltFontName kAltFontNames[] = {
+ 
+ }  // namespace
+ 
+-// static
+ std::optional<CFX_StandardFont::Index> CFX_StandardFont::GetStandardFontIndex(
+     const ByteString& name) {
+   const auto* end = std::end(kAltFontNames);
+@@ -173,23 +180,19 @@ std::optional<CFX_StandardFont::Index> CFX_StandardFont::GetStandardFontIndex(
+   return found->index_;
+ }
+ 
+-// static
+ ByteString CFX_StandardFont::GetCanonicalFontName(Index font) {
+   return kBase14FontNames[pdfium::strict_cast<size_t>(font)];
+ }
+ 
+-// static
+ bool CFX_StandardFont::IsStandardFontName(const ByteString& name) {
+   return pdfium::Contains(kBase14FontNames, name);
+ }
+ 
+-// static
+ bool CFX_StandardFont::IsSymbolicFont(Index font) {
+   return font == CFX_StandardFont::kSymbol ||
+          font == CFX_StandardFont::kDingbats;
+ }
+ 
+-// static
+ bool CFX_StandardFont::IsFixedFont(Index font) {
+   return font == CFX_StandardFont::kCourier ||
+          font == CFX_StandardFont::kCourierBold ||
+@@ -197,17 +200,14 @@ bool CFX_StandardFont::IsFixedFont(Index font) {
+          font == CFX_StandardFont::kCourierOblique;
+ }
+ 
+-// static
+ pdfium::span<const uint8_t> CFX_StandardFont::GetFontData(Index font) {
+-  return kFoxitFonts[pdfium::strict_cast<size_t>(font)];
++  return EnsureFontLoaded(pdfium::strict_cast<size_t>(font));
+ }
+ 
+-// static
+ pdfium::span<const uint8_t> CFX_StandardFont::GetGenericSansFontData() {
+-  return kGenericSansFont;
++  return EnsureFontLoaded(14);
+ }
+ 
+-// static
+ pdfium::span<const uint8_t> CFX_StandardFont::GetGenericSerifFontData() {
+-  return kGenericSerifFont;
++  return EnsureFontLoaded(15);
+ }
+diff --git a/fpdfsdk/BUILD.gn b/fpdfsdk/BUILD.gn
+index 844731a..5c0ae6e 100644
+--- a/fpdfsdk/BUILD.gn
++++ b/fpdfsdk/BUILD.gn
+@@ -35,6 +35,7 @@ source_set("fpdfsdk") {
+     "cpdfsdk_renderpage.h",
+     "cpdfsdk_widget.cpp",
+     "cpdfsdk_widget.h",
++    "anara_ext.cpp",
+     "fpdf_annot.cpp",
+     "fpdf_attachment.cpp",
+     "fpdf_catalog.cpp",
+diff --git a/pdfium.gni b/pdfium.gni
+index b1ec181..94dc99d 100644
+--- a/pdfium.gni
++++ b/pdfium.gni
+@@ -102,5 +102,5 @@ assert(
+ assert(!pdf_bundle_freetype || pdf_enable_freetype,
+        "pdf_bundle_freetype=true requires pdf_enable_freetype=true")
+ 
+-assert(enable_rust, "enable_rust=true is required to build PDFium")
+-assert(enable_rust_cxx, "enable_rust_cxx=true is required to build PDFium")
++# rust not needed when xfa=false and fontations=false
++
+diff --git a/testing/BUILD.gn b/testing/BUILD.gn
+index 05e703e..020004b 100644
+--- a/testing/BUILD.gn
++++ b/testing/BUILD.gn
+@@ -53,7 +53,7 @@ source_set("test_support") {
+     "../core/fxcrt",
+     "../core/fxge",
+     "../fpdfsdk",
+-    "png_codec",
++    # skipped
+   ]
+   configs += [
+     "../:pdfium_strict_config",
+@@ -241,7 +241,7 @@ source_set("embedder_test_support") {
+     "../core/fxge",
+     "../fpdfsdk",
+     "../fpdfsdk:test_support",
+-    "png_codec",
++    # skipped
+     "//third_party/simdutf",
+   ]
+   configs += [
+@@ -306,7 +306,7 @@ executable("pdfium_diff") {
+     ":path_service",
+     ":pixel_diff_utils",
+     "../core/fxcrt",
+-    "png_codec",
++    # skipped
+     "//build/win:default_exe_manifest",
+   ]
+   configs += [ "../:pdfium_strict_config" ]
+diff --git a/testing/png_codec/BUILD.gn b/testing/png_codec/BUILD.gn
+index 69785c0..52e40a4 100644
+--- a/testing/png_codec/BUILD.gn
++++ b/testing/png_codec/BUILD.gn
+@@ -1,46 +1,2 @@
+-# Copyright 2026 The PDFium Authors
+-# Use of this source code is governed by a BSD-style license that can be
+-# found in the LICENSE file.
+-
+-import("//build/rust/rust_static_library.gni")
+-import("../../pdfium.gni")
+-import("../../testing/test.gni")
+-
+-rust_static_library("png_codec_rust_ffi") {
+-  testonly = true
+-  crate_name = "png_codec_rust_ffi"
+-  sources = [ "png_codec_rust_ffi.rs" ]
+-  crate_root = "png_codec_rust_ffi.rs"
+-  cxx_bindings = [ "png_codec_rust_ffi.rs" ]
+-  allow_unsafe = true
+-  deps = [
+-    "//build/rust:cxx_cppdeps",
+-    "//third_party/rust/png/v0_18:lib",
+-  ]
+-}
+-
+-source_set("png_codec") {
+-  testonly = true
+-  sources = [
+-    "png_codec.h",
+-    "png_codec_rust.cpp",
+-  ]
+-  deps = [
+-    ":png_codec_rust_ffi",
+-    "//build/rust:cxx_cppdeps",
+-  ]
+-
+-  include_dirs = [ "$target_gen_dir/../.." ]
+-
+-  configs += [
+-    "../../:pdfium_strict_config",
+-    "../../:pdfium_noshorten_config",
+-  ]
+-  public_deps = [ "../../core/fxcrt" ]
+-}
+-
+-pdfium_unittest_source_set("unittests") {
+-  sources = [ "png_codec_unittest.cpp" ]
+-  deps = [ ":png_codec" ]
+-  pdfium_root_dir = "../../"
+-}
++group("png_codec") {}
++group("unittests") {}

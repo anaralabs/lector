@@ -1,7 +1,22 @@
 // Single-use standby pool for fresh, never-used workers (at most one per kind).
 // Workers here have never opened a document; once claimed they belong permanently to that viewer.
 
+import type { PdfiumAssets } from "./protocol";
 import type { CreateWorker, WorkerType } from "./worker-start";
+
+export function resolvePdfiumAssets(assets: PdfiumAssets | undefined, wasmUrl: string, baseHref = location.href): PdfiumAssets | undefined {
+	if (!assets) {
+		try {
+			return new URL("pdfium-assets/", wasmUrl).href;
+		} catch {
+			return undefined;
+		}
+	}
+	if (typeof assets === "string") return new URL(assets, baseHref).href;
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(assets)) out[k] = new URL(v, baseHref).href;
+	return out;
+}
 
 export type WorkerKind = "raster" | "core";
 
@@ -31,6 +46,10 @@ export interface StandbyKey {
 	wasmUrl?: string;
 	/** raster only: resolved pdfium.asm.js URL when WebAssembly is off */
 	pdfiumJsUrl?: string;
+	/** raster only: true when `wasmUrl` is `pdfium-modern.wasm` */
+	modernWasm?: boolean;
+	/** raster only: serialized key for `pdfiumAssets` so workers with different asset configs never collide */
+	pdfiumAssetsKey?: string;
 }
 
 export function sameStandbyKey(a: StandbyKey, b: StandbyKey): boolean {
@@ -40,7 +59,9 @@ export function sameStandbyKey(a: StandbyKey, b: StandbyKey): boolean {
 		a.workerType === b.workerType &&
 		a.createWorker === b.createWorker &&
 		a.wasmUrl === b.wasmUrl &&
-		a.pdfiumJsUrl === b.pdfiumJsUrl
+		a.pdfiumJsUrl === b.pdfiumJsUrl &&
+		!!a.modernWasm === !!b.modernWasm &&
+		a.pdfiumAssetsKey === b.pdfiumAssetsKey
 	);
 }
 

@@ -63,9 +63,12 @@ export type SizeHint =
 			maxAll?: number;
 	  };
 
+/** Where the modern PDFium build loads lazy CJK CMap packs and secondary Foxit fallback fonts from: either a base directory URL or a per-asset URL map (`font-1`, `cmap-gb1`, ...). */
+export type PdfiumAssets = string | Readonly<Record<string, string>>;
+
 export type ToRaster =
 	/** pre-instantiate PDFium in an idle standby worker before any document arrives */
-	| { t: "warmup"; wasmUrl: string; pdfiumJsUrl?: string; module?: WebAssembly.Module }
+	| { t: "warmup"; wasmUrl: string; pdfiumJsUrl?: string; modernWasm?: boolean; pdfiumAssets?: PdfiumAssets; module?: WebAssembly.Module }
 	/** sizes: omitted for all but one worker (sizes are read as pages are used there) */
 	/** lowMemory: cap PDFium's memory lower (a retry after the browser could not reserve it) */
 	/** eagerTile: render this page's base tile immediately after `opened` without waiting for a core round-trip */
@@ -77,6 +80,10 @@ export type ToRaster =
 			pdfiumJsUrl?: string;
 			/** optional plain-JS PDFium fallback used only if a `lowMemory` worker exhausts every WASM cap with OOM */
 			pdfiumFallbackJsUrl?: string;
+			/** true when `wasmUrl` points at `pdfium-modern.wasm` (EH + SIMD128 + lazy assets) */
+			modernWasm?: boolean;
+			/** base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts */
+			pdfiumAssets?: PdfiumAssets;
 			module?: WebAssembly.Module;
 			password?: string;
 			sizes?: SizeHint;
@@ -229,8 +236,8 @@ export type FromRaster =
 			trap?: TrapKind;
 	  }
 	/** heap: the worker's WASM heap plus its block cache, in bytes */
-	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
-	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; degraded?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; degraded?: boolean; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| {
 			t: "text";
 			id: number;

@@ -34,11 +34,29 @@ export interface EngineSupport {
 	moduleWorkers: boolean;
 	/** "js" where WebAssembly is off (Lockdown Mode, JIT-less policies): PDFium runs from `pdfiumJsUrl`, slower */
 	pdfium: "wasm" | "js";
+	/** WebAssembly supports the modern instruction set used by `pdfium-modern.wasm` (SIMD128, legacy EH, bulk-memory, nontrapping-fptoint, sign-ext, mutable-globals, reference-types, multivalue) */
+	modernWasm: boolean;
 }
 
 let cached: EngineSupport | null = null;
 
 const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|basic render|microsoft basic|\bwarp\b|software/i;
+
+// 92-byte Wasm module exercising every feature required by pdfium-modern.wasm
+// (mutable-globals, sign-ext, nontrapping-fptoint, bulk-memory, simd128,
+// legacy exception-handling, reference-types, multivalue — no atomics).
+const MODERN_WASM_PROBE = new Uint8Array([
+	0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 96, 0, 2, 127, 127, 96, 1, 127, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 13, 3, 1, 0, 1, 6, 6, 1, 127, 1, 65, 0, 11, 7, 5, 1, 1, 103, 3, 0, 10, 41, 1, 39, 2, 1, 123, 1, 111, 65, 1, 253, 17, 33, 0, 65, 0, 65, 0, 65, 1, 252, 11, 0, 6, 127, 67, 0, 0, 128, 63, 252, 0, 7, 0, 192, 11, 32, 0, 253, 27, 0, 11,
+]);
+
+/** True when this browser can instantiate `pdfium-modern.wasm`. */
+export function supportsModernWasm(): boolean {
+	try {
+		return typeof WebAssembly === "object" && typeof WebAssembly.validate === "function" && WebAssembly.validate(MODERN_WASM_PROBE);
+	} catch {
+		return false;
+	}
+}
 
 function moduleWorkers(): boolean {
 	if (typeof Worker === "undefined") return false;
@@ -95,6 +113,7 @@ export function getEngineSupport(): EngineSupport {
 	const missing: EngineFeature[] = [];
 	const hasDom = typeof document !== "undefined";
 	const pdfium = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function" ? "wasm" : "js";
+	const modernWasm = pdfium === "wasm" && supportsModernWasm();
 	if (typeof Worker === "undefined") missing.push("workers");
 	if (typeof MessageChannel === "undefined") missing.push("message-channel");
 	if (typeof ResizeObserver === "undefined") missing.push("resize-observer");
@@ -119,7 +138,7 @@ export function getEngineSupport(): EngineSupport {
 		webgl2: transferable && missing.length === 0 && offGl.ok,
 		canvas2d: transferable && missing.length === 0 && canvas2d(new OffscreenCanvas(1, 1)),
 	};
-	cached = { supported: missing.length === 0, missing, compositor, webgl2: gl.ok, renderer: gl.renderer, softwareGL, offscreen: offscreenBy[compositor], offscreenBy, moduleWorkers: moduleWorkers(), pdfium };
+	cached = { supported: missing.length === 0, missing, compositor, webgl2: gl.ok, renderer: gl.renderer, softwareGL, offscreen: offscreenBy[compositor], offscreenBy, moduleWorkers: moduleWorkers(), pdfium, modernWasm };
 	return cached;
 }
 

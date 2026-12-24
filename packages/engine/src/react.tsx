@@ -20,17 +20,18 @@ export interface LectorViewProps extends Omit<ViewerOptions, "onEvent" | "signal
 }
 
 export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function LectorView(
-	{ source, options, onEvent, onViewer, className, style, wasmUrl, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, credentials, tileCache },
+	{ source, options, onEvent, onViewer, className, style, wasmUrl, modernWasmUrl, pdfiumAssets, pdfiumJsUrl, workers, offscreen, onLink, createWorker, workerUrls, password, sourceUrl, textLayer, interceptFind, rangeLoading, autoFetch, fileSize, credentials, tileCache },
 	ref,
 ) {
 	const container = useRef<HTMLDivElement>(null);
 	const [viewer, setViewer] = useState<Viewer | null>(null);
-	const latest = useRef({ onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize });
+	const latest = useRef({ onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize, pdfiumAssets });
 	useLayoutEffect(() => {
-		latest.current = { onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize };
+		latest.current = { onEvent, onViewer, onLink, options, createWorker, tileCache, sourceUrl, fileSize, pdfiumAssets };
 	});
-	// compared by value: an inline `{ key }` object must not recreate the viewer every render
+	// compared by value: inline `{ key }` / `{ font: url }` objects must not recreate the viewer every render
 	const tileCacheKey = JSON.stringify(tileCache ?? false);
+	const pdfiumAssetsKey = typeof pdfiumAssets === "string" ? pdfiumAssets : pdfiumAssets ? JSON.stringify(Object.keys(pdfiumAssets).sort().map((k) => [k, pdfiumAssets[k]])) : "";
 
 	useEffect(() => {
 		const el = container.current;
@@ -39,6 +40,8 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 		let created: Viewer | null = null;
 		createViewer(el, source, {
 			wasmUrl,
+			modernWasmUrl,
+			pdfiumAssets: latest.current.pdfiumAssets,
 			pdfiumJsUrl,
 			workers,
 			offscreen,
@@ -85,7 +88,7 @@ export const LectorView = forwardRef<Viewer | null, LectorViewProps>(function Le
 			latest.current.onViewer?.(null);
 		};
 		// A new password reopens the document; `viewer.unlock` retries without remounting.
-	}, [source, wasmUrl, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, credentials, tileCacheKey]);
+	}, [source, wasmUrl, modernWasmUrl, pdfiumAssetsKey, pdfiumJsUrl, workers, offscreen, password, textLayer, interceptFind, rangeLoading, autoFetch, credentials, tileCacheKey]);
 
 	const optionsKey = JSON.stringify(options ?? {});
 	useEffect(() => {

@@ -3,12 +3,12 @@ export { createPageRenderer, type PageRenderer, type PageRendererOptions, type R
 export { createViewer, disposeWarmWorkers, preloadPdfium, warmupWorkers, type RevealOptions, type Viewer, type ViewerOptions, type ViewerSource, type ViewportSnapshot, type ViewportSnapshotOptions, type WarmupWorkersOptions } from "./viewer";
 export type { Camera, Color, Command, CoreEvent, CoreOptions, Cursor, FlightCause, Highlight, InitialTarget, LoadTimings, PulseKind, RevealAlign, SearchHit, SearchResults, SelectionInfo, SelectionUnit, Stats } from "./core";
 export type { SearchOptions } from "./search";
-export type { DocumentInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize } from "./protocol";
+export type { DocumentInfo, ErrorCode, ErrorPhase, Link, LoadFailureDetail, OpenTiming, OutlineItem, PageSize, PdfiumAssets } from "./protocol";
 export { EngineError } from "./errors";
 export { type FigureKind, figureAt, type PageFigure } from "./figures";
 export { type AnnotationKind, type AnnotationReply, type PdfAnnotation, parsePdfDate } from "./annotations";
 export type { Rect, SelectionTextOptions, TextPoint } from "./text";
-export { type EngineFeature, type EngineSupport, getEngineSupport, isEngineSupported } from "./support";
+export { type EngineFeature, type EngineSupport, getEngineSupport, isEngineSupported, supportsModernWasm } from "./support";
 export type { TextLayerLine } from "./text-layer";
 export { markColor, type RGB, type RGBA, toneMap } from "./colors";
 export type { CreateWorker, WorkerType } from "./worker-start";

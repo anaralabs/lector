@@ -3,11 +3,12 @@
 // through range requests; the compiled pdfium.wasm is shared with viewers.
 
 import { EngineError } from "./errors";
-import type { DocSource, ErrorCode, ErrorPhase, FromRaster, PageSize, ToRaster } from "./protocol";
+import type { DocSource, ErrorCode, ErrorPhase, FromRaster, PageSize, PdfiumAssets, ToRaster } from "./protocol";
 import { RANGE_GRANULE } from "./range";
 import { type Region, regionRaster } from "./region";
 import { getEngineSupport } from "./support";
 import { openUrl, preloadPdfium } from "./viewer";
+import { resolvePdfiumAssets } from "./worker-pool";
 import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./worker-start";
 
 export type { Region } from "./region";
@@ -15,6 +16,10 @@ export type { Region } from "./region";
 export interface PageRendererOptions {
 	/** URL of pdfium.wasm, as for `createViewer` */
 	wasmUrl: string;
+	/** URL of `pdfium-modern.wasm` (EH + SIMD128 + lazy assets); used automatically when supported */
+	modernWasmUrl?: string;
+	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts */
+	pdfiumAssets?: PdfiumAssets;
 	/** URL of the raster worker script (`workerUrls.raster`); defaults to the bundled one */
 	workerUrl?: string;
 	/** builds the worker for `workerUrl`, as for `createViewer` (cross-origin hosts) */
@@ -88,13 +93,16 @@ interface Doc {
 const abortError = () => new DOMException("The render was aborted.", "AbortError");
 
 export function createPageRenderer(options: PageRendererOptions): PageRenderer {
-	const { wasmUrl: wasmUrlOption, workerUrl, createWorker, credentials = "same-origin", maxDocuments = 2, idleMs = 30_000 } = options;
-	const wasmUrl = new URL(wasmUrlOption, location.href).href;
+	const { wasmUrl: wasmUrlOption, modernWasmUrl: modernWasmUrlOption, pdfiumAssets: pdfiumAssetsOption, workerUrl, createWorker, credentials = "same-origin", maxDocuments = 2, idleMs = 30_000 } = options;
+	const support = getEngineSupport();
+	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!modernWasmUrlOption;
+	const wasmUrl = new URL(modernWasm ? modernWasmUrlOption! : wasmUrlOption, location.href).href;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption, wasmUrl) : undefined;
 	const docs = new Map<string, Doc>();
 	let nextId = 1;
 	let destroyed = false;
 
-	const type: WorkerType = getEngineSupport().moduleWorkers ? "module" : "classic";
+	const type: WorkerType = support.moduleWorkers ? "module" : "classic";
 	const spawn = (name: string, attempt: number): Worker => {
 		if (!workerUrl)
 			return type === "module"
@@ -197,7 +205,16 @@ export function createPageRenderer(options: PageRendererOptions): PageRenderer {
 					if (msg.t === "error") waiter.reject(new EngineError(msg.message, msg.code, msg.phase));
 					else if (msg.t === "tile" || msg.t === "sizes" || msg.t === "cancelled") waiter.resolve(msg);
 				};
-				const init: ToRaster = { t: "init", source: src, port: channel.port1, wasmUrl, password, sizes: { all: false, pages: [page] } };
+				const init: ToRaster = {
+					t: "init",
+					source: src,
+					port: channel.port1,
+					wasmUrl,
+					...(modernWasm && { modernWasm: true }),
+					...(pdfiumAssets && { pdfiumAssets }),
+					password,
+					sizes: { all: false, pages: [page] },
+				};
 				try {
 					worker.postMessage(module ? { ...init, module } : init, [channel.port1]);
 				} catch {

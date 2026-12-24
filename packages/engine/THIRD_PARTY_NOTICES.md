@@ -8,9 +8,14 @@ also contain third-party software:
   (built with Emscripten 3.1.70). `scripts/pdfium.mjs` removes the exported
   functions the engine does not call, and the code only they reach, with
   Binaryen's `wasm-metadce`; nothing else changes.
+- `dist/pdfium-modern.wasm` (and its lazy asset packs under `dist/pdfium-assets/`)
+  is a custom WebAssembly build of upstream [PDFium](https://pdfium.googlesource.com/pdfium/)
+  (`8d9f8aba18d4`, compiled with Emscripten 4.0.0, WASM exception handling,
+  SIMD128, bulk-memory, LTO, and `libyuv` WASM SIMD; built by
+  `scripts/build-pdfium-modern.sh`).
 - `dist/raster-worker.js` bundles the JavaScript glue of `@embedpdf/pdfium`
-  (Emscripten-generated runtime and bindings), minus the bindings of those
-  removed functions.
+  and the Emscripten 4.0.0 runtime glue for `pdfium-modern.wasm`, minus unused
+  bindings.
 
 PDFium's license (BSD-3-Clause and Apache-2.0) ships verbatim as
 `dist/LICENSE.pdfium` and EmbedPDF's (MIT) as `dist/LICENSE.embedpdf`, both
@@ -32,6 +37,7 @@ comes from the binary itself plus PDFium's source tree:
 | libjpeg-turbo | **assumed**: PDFium decodes DCTDecode images only through it; it leaves no strings here because PDFium installs its own error manager | IJG, BSD-3-Clause, zlib |
 | Anti-Grain Geometry 2.3 | **assumed**: PDFium's rasteriser unless built with Skia, and the binary has no Skia code | AGG license |
 | C++ Big Integer Library | **assumed**: part of PDFium's core (`third_party/bigint`) | public domain |
+| libyuv | `pdfium-modern.wasm` only (`pdf_use_libyuv=true`, commit `8fde69a19036`) | BSD-3-Clause |
 | Emscripten runtime, musl libc, libc++ | Emscripten output (`emscripten` strings) | MIT / NCSA; libc++ Apache-2.0 WITH LLVM-exception |
 
 Not present (no traces in the binary): V8 / XFA scripting, Skia, ICU, HarfBuzz, libtiff.
@@ -696,6 +702,42 @@ From PDFium's `third_party/bigint/LICENSE`:
 I, Matt McCutchen, the sole author of the original Big Integer Library, waive my
 copyright to it, placing it in the public domain.  The library comes with
 absolutely no warranty.
+```
+
+## libyuv
+
+From `third_party/libyuv/LICENSE` (compiled into `pdfium-modern.wasm`).
+
+```text
+Copyright 2011 The LibYuv Project Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Emscripten

@@ -1113,7 +1113,7 @@ export class ViewerCore {
 			this.firstTileRasterMs ||= res.ms;
 		}
 		if (this.tileLog.length < 5000) this.tileLog.push({ page: res.page, base: true, ms: res.ms, waitMs: res.ms });
-		this.maybeCacheTile(res.page, res.scale, res.w, res.h, pixels, res.ms, !!res.baked, res.bakeTag ?? "");
+		if (!res.degraded) this.maybeCacheTile(res.page, res.scale, res.w, res.h, pixels, res.ms, !!res.baked, res.bakeTag ?? "");
 		tile.arrived = true;
 		if (res.bitmap && res.baked) this.gl.warm?.(res.bitmap);
 		this.arrived.push({ tile, pixels, baked: !!res.baked });
@@ -3811,7 +3811,7 @@ export class ViewerCore {
 				else if (live && !live.tex && !live.arrived && !live.failed) this.requestFrame();
 				return;
 			}
-			this.maybeCacheTile(page, scale, w, h, pixels, r.ms, !!r.baked, tag);
+			if (!r.degraded) this.maybeCacheTile(page, scale, w, h, pixels, r.ms, !!r.baked, tag);
 			target.arrived = true;
 			this.placeholders.delete(target);
 			if (r.bitmap && r.baked) this.gl.warm?.(r.bitmap);
