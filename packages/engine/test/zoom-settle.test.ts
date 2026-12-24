@@ -266,7 +266,10 @@ test("an unmatched gestureend does not settle a ctrl+wheel zoom, and panning rig
 			h.input({ type: "gesture", phase: "change", x: 400, y: 300, scale: 1.247 });
 			h.advance(FRAME);
 			h.input({ type: "gesture", phase: "end", x: 400, y: 300, scale: 1.247 });
-			// Pan arrives 8 ms after gestureend, before the landed frame finishes sharpening.
+			// Pan arrives 8 ms after gestureend, once landed exact tiles are planned but before they finish sharpening.
+			h.advance(8);
+			assert.ok(h.isExact(), "gestureend must already have landed exact scale before the pan arrives");
+			assert.equal(h.zoomSharp().length, 0);
 			h.input({ type: "wheel", x: 400, y: 300, dx: 0, dy: 22, ctrl: false, mode: 0 });
 			for (let i = 0; i < 6; i++) {
 				h.advance(FRAME);
