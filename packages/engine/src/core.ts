@@ -629,7 +629,10 @@ export class ViewerCore {
 	private cache: TileCache | null = null;
 	private targetScale = 1;
 	private lastZoomChange = -1e9;
-	private discreteZoom = false;
+	/** the last zoom is already where it will stay (a single step, or a pinch whose fingers lifted): render it exactly now */
+	private zoomLanded = false;
+	/** a two-finger touch pinch happened during the current touch interaction; land when the last finger lifts */
+	private pinchSettling = false;
 	private lastZoomStep = -1e9;
 	private lastMoveAt = -1e9;
 	private scrollDir = 0;
@@ -1557,24 +1560,25 @@ export class ViewerCore {
 		this.zoomChanged(discrete);
 	}
 
+	private recentZoom(now: number) {
+		return now - this.lastZoomChange < ZOOM_SETTLE_MS;
+	}
+
 	private zooming(now: number) {
-		return !this.discreteZoom && now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		return !this.zoomLanded && this.recentZoom(now);
 	}
 
 	private zoomChanged(step = false) {
 		const now = performance.now();
 		// Repeated commands use the same pyramid and settle window as a gesture.
-		this.discreteZoom = step && now - this.lastZoomStep >= ZOOM_SETTLE_MS;
+		const landed = step && now - this.lastZoomStep >= ZOOM_SETTLE_MS;
+		this.zoomLanded = false;
 		this.lastZoomStep = step ? now : -1e9;
 		this.lastZoomChange = now;
 		this.sharpWait = { cause: "zoom", since: now };
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		if (this.disposed) return;
-		if (this.discreteZoom) {
-			// This camera is already at its destination. Avoid a 1x motion pass on adaptive 2D.
-			this.movedCam = { ...this.cam };
-			this.lastMoveAt = -1e9;
-		}
+		if (landed) this.landZoom();
 		this.settleTimer = setTimeout(() => {
 			this.settleTimer = null;
 			this.requestFrame();
@@ -1582,10 +1586,20 @@ export class ViewerCore {
 		this.requestFrame();
 	}
 
+	/** The zoom under way is over: sharpen on the next frame (off-screen look-ahead still waits for the settle timer). */
+	private landZoom() {
+		if (!this.zooming(performance.now())) return;
+		this.zoomLanded = true;
+		// This camera is already at its destination. Avoid a 1x motion pass on adaptive 2D.
+		this.movedCam = { ...this.cam };
+		this.lastMoveAt = -1e9;
+		this.requestFrame();
+	}
+
 	private panBy(dx: number, dy: number) {
 		this.pendingFraction = null;
 		if (dy !== 0) this.scrollDir = Math.sign(dy);
-		if (this.painted && (dx !== 0 || dy !== 0) && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+		if (this.painted && (dx !== 0 || dy !== 0) && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.recentZoom(performance.now()))) {
 			this.sharpWait = null;
 		}
 		this.cam.x += dx / this.cam.zoom;
@@ -1663,7 +1677,11 @@ export class ViewerCore {
 				const hadFlight = this.cancelFlight("input", false);
 				if (msg.phase === "start") this.gestureZoom = this.cam.zoom;
 				else if (msg.phase === "change" && this.gestureZoom !== null) this.userZoom(this.gestureZoom * msg.scale, msg.x, msg.y);
-				else this.gestureZoom = null;
+				else {
+					const active = this.gestureZoom !== null;
+					this.gestureZoom = null;
+					if (msg.phase === "end" && active) this.landZoom();
+				}
 				if (hadFlight) this.replanNow();
 				return;
 			}
@@ -1687,7 +1705,10 @@ export class ViewerCore {
 
 	private touch(msg: Extract<InputMsg, { type: "pointer" }>) {
 		// iOS Safari can drop the pointerup of a fast pinch; a primary down proves no other finger is still on the screen.
-		if (msg.phase === "down" && msg.primary) this.touches.clear();
+		if (msg.phase === "down" && msg.primary) {
+			this.touches.clear();
+			this.pinchSettling = false;
+		}
 		const prev = this.touches.get(msg.id);
 		if (msg.phase === "down") {
 			this.velocity = { x: 0, y: 0 };
@@ -1707,6 +1728,7 @@ export class ViewerCore {
 		}
 		if (msg.phase === "up" || msg.phase === "cancel") {
 			this.touches.delete(msg.id);
+			if (this.pinch) this.pinchSettling = true;
 			this.pinch = null;
 			const press = this.press;
 			this.cancelPress();
@@ -1717,12 +1739,19 @@ export class ViewerCore {
 			}
 			const tap = press && performance.now() - press.t < LONG_PRESS_MS;
 			if (msg.phase === "up" && tap && this.touches.size === 0) {
+				this.pinchSettling = false;
 				// Tap: dismiss a selection, otherwise click links and highlights.
 				if (this.selRange) this.clearSelection();
 				else this.click(msg.x, msg.y);
 				return;
 			}
-			if (this.touches.size === 0) this.startMomentum();
+			if (this.touches.size === 0) {
+				this.startMomentum();
+				if (this.pinchSettling) {
+					this.pinchSettling = false;
+					if (this.velocity.x === 0 && this.velocity.y === 0) this.landZoom();
+				}
+			}
 			return;
 		}
 		if (!prev) return;
@@ -2147,7 +2176,7 @@ export class ViewerCore {
 				const fraction = Math.max(0, Math.min(1, cmd.fraction));
 				this.cam.y = fraction * Math.max(0, this.docH - viewH);
 				if (this.cam.y !== prevY) this.scrollDir = Math.sign(this.cam.y - prevY);
-				if (this.painted && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+				if (this.painted && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.recentZoom(performance.now()))) {
 					this.sharpWait = null;
 				}
 				this.clampCamera();
@@ -3847,7 +3876,7 @@ export class ViewerCore {
 		const S = cam.zoom * this.motionDpr(now);
 		const zooming = !flight && this.zooming(now);
 		// Even a single step defers offscreen work. A late rAF timestamp can precede the timer.
-		const recentZoom = now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		const recentZoom = this.recentZoom(now);
 		if (recentZoom && !flight && !this.settleTimer) this.requestFrame();
 		const adaptive = this.adaptive;
 		const moving = this.moving(now);
