@@ -876,3 +876,59 @@ test("standby primes only an idle worker and releases the dummy render before op
 		}
 	}
 });
+
+test("a bitmap PDFium cannot allocate fails that tile as out of memory, and pointers past 2 GB read the right pixels", { timeout: 10000 }, async () => {
+	const wasm = new Uint8Array(readFileSync(new URL("../src/pdfium/pdfium.wasm", import.meta.url)));
+	const pdf = await makePdf(1, "Pixels");
+	const wasmUrl = "https://example.test/pdfium.wasm";
+	const run = async (mode: "ok" | "null" | "high" | "outside") => {
+		const calls: string[] = [];
+		const worker = spawnBuiltRasterWorker(wasm, {
+			wrapExports(exports) {
+				const real = exports as Record<string, Function>;
+				return {
+					...exports,
+					FPDFBitmap_Create: (...a: number[]) => (mode === "null" ? 0 : real.FPDFBitmap_Create!(...a)),
+					FPDFBitmap_FillRect: (...a: number[]) => {
+						calls.push("fill");
+						return real.FPDFBitmap_FillRect!(...a);
+					},
+					FPDFBitmap_GetBuffer: (...a: number[]) => {
+						if (mode === "outside") return 0x7fffff00;
+						return real.FPDFBitmap_GetBuffer!(...a) - (mode === "high" ? 2 ** 32 : 0);
+					},
+				} as WebAssembly.Exports;
+			},
+		});
+		const ch = new MessageChannel();
+		try {
+			const results: Record<string, any> = {};
+			const both = Promise.withResolvers<void>();
+			ch.port2.onmessage = ({ data }) => {
+				if (data.t === "opened") ch.port2.postMessage({ t: "tile", id: 7, page: 0, scale: 0.1, x: 0, y: 0, w: 61, h: 79 });
+				if (data.t === "eager-tile") results.eager = data;
+				if (data.t === "tile" || data.t === "error") results.tile = data;
+				if (results.eager && results.tile) both.resolve();
+			};
+			worker.send({ t: "init", wasmUrl, source: { kind: "blob", blob: worker.blob(pdf) }, port: ch.port1, eagerTile: { page: 0 } });
+			await both.promise;
+			return { ...results, calls } as { eager: any; tile: any; calls: string[] };
+		} finally {
+			ch.port2.close();
+			worker.dispose();
+		}
+	};
+	const ok = await run("ok");
+	assert.equal(ok.tile.t, "tile");
+	assert.ok(!ok.eager.failed);
+	const high = await run("high");
+	assert.deepEqual(new Uint8Array(high.tile.buf), new Uint8Array(ok.tile.buf), "a signed pointer is the same address");
+	assert.deepEqual(new Uint8Array(high.eager.buf), new Uint8Array(ok.eager.buf));
+	for (const mode of ["null", "outside"] as const) {
+		const { eager, tile, calls } = await run(mode);
+		assert.equal(eager.failed, true, mode);
+		assert.equal(tile.t, "error", mode);
+		assert.deepEqual([tile.code, tile.trap, tile.id], ["unknown", "oom", 7], mode);
+		if (mode === "null") assert.deepEqual(calls, [], "PDFium is never handed a null bitmap");
+	}
+});

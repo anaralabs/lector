@@ -29,6 +29,18 @@ export function open2d(canvas: Canvas, cpu: boolean): { ctx: Ctx; cpu: boolean }
 	throw new Error(`Canvas 2D is not available (${reason})`);
 }
 
+/**
+ * Whether this page's GPU is known to be gone: a viewer lost its context and no browser restore came since.
+ * A host that remounts with `compositor: "canvas2d"` to recover must not land on another GPU canvas.
+ */
+export const pageGpu = {
+	lost: false,
+	note(e: { type: string; code?: string; phase?: string }) {
+		if (e.type === "restored") this.lost = false;
+		else if (e.type === "error" && e.code === "gpu" && e.phase === "render") this.lost = true;
+	},
+};
+
 type RecoveryEvent =
 	| { type: "error"; message: string; code: ErrorCode; phase: ErrorPhase }
 	| { type: "need-canvas"; reason: "context-lost" };

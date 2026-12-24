@@ -462,3 +462,30 @@ test("StandbyWorkerPool tracks warmed/parked core canvas, clears it on gl-lost, 
 		clock.restore();
 	}
 });
+
+test("a pool nobody warmed replenishes only when asked to, right after the current task, and never after dispose or for another config", () => {
+	const clock = fakeClock();
+	try {
+		const pool = new StandbyWorkerPool();
+		const key = rasterKey();
+		assert.equal(pool.shouldReplenish(key), null);
+		assert.deepEqual(pool.shouldReplenish(key, true), { idleMs: DEFAULT_STANDBY_IDLE_MS });
+		let created = 0;
+		const make = () => {
+			created++;
+			return new FakeWorker() as unknown as Worker;
+		};
+		pool.scheduleReplenish(key, make);
+		assert.equal(created, 0);
+		clock.advance(0);
+		assert.equal(created, 1);
+		assert.equal(pool.shouldReplenish(rasterKey({ wasmUrl: "https://example.com/other.wasm" }), true), null, "the warmed config stays the active one");
+		pool.dispose();
+		assert.equal(pool.shouldReplenish(key, true), null);
+		pool.warm(key, make);
+		assert.ok(pool.shouldReplenish(key));
+		pool.dispose();
+	} finally {
+		clock.restore();
+	}
+});

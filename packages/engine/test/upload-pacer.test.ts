@@ -274,3 +274,29 @@ test("UploadPacer adapts vsync on steady 30 Hz displays even while uploading eve
 	assert.ok(pacer.vsync > 28, `vsync must adapt toward 33.3 ms on 30 Hz displays, got ${pacer.vsync.toFixed(1)} ms`);
 	assert.ok(pacer.budget > UPLOAD_TILE_BYTES, `budget must recover above 1 MiB floor once adapted to 30 Hz, got ${pacer.budget}`);
 });
+
+test("UploadPacer: one missed vsync on a 60 Hz idle wakeup is not a stall, a real one is lifted by calm frames, and a landed jump may fill the view", () => {
+	const main = new UploadPacer({ mainThread: true });
+	for (const ms of [26, 33.4]) {
+		main.recordUpload(2 * UPLOAD_TILE_BYTES);
+		main.observeFrame(ms, false);
+		assert.equal(main.budget, UPLOAD_MAIN_INITIAL_BYTES, `${ms} ms from idle must not back off`);
+		assert.equal(main.throttled, false);
+	}
+	// Between frames that follow each other, a missed vsync still counts.
+	main.recordUpload(2 * UPLOAD_TILE_BYTES);
+	main.observeFrame(33.4, true);
+	assert.equal(main.budget, UPLOAD_TILE_BYTES);
+	main.recordUpload(0);
+	for (let i = 0; i < 29; i++) main.observeFrame(16.7, i % 2 === 0);
+	assert.equal(main.throttled, true, "still backed off");
+	main.observeFrame(16.7, true);
+	assert.equal(main.throttled, false);
+	assert.equal(main.budget, UPLOAD_MAIN_INITIAL_BYTES, "back to the starting budget, no further");
+	for (let i = 0; i < 100; i++) main.observeFrame(16.7, true);
+	assert.equal(main.budget, UPLOAD_MAIN_INITIAL_BYTES);
+
+	assert.equal(main.canUpload(1, UPLOAD_TILE_BYTES, 7 * UPLOAD_TILE_BYTES, false, true), true, "a visible tile of a landed jump");
+	assert.equal(main.canUpload(1, UPLOAD_TILE_BYTES, 8 * UPLOAD_TILE_BYTES, false, true), false, "never past the largest budget");
+	assert.equal(main.canUpload(2, UPLOAD_TILE_BYTES, 2 * UPLOAD_TILE_BYTES, false, true), false, "look-ahead stays paced");
+});

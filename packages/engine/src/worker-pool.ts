@@ -23,8 +23,8 @@ export type WorkerKind = "raster" | "core";
 /** Unclaimed standby workers are terminated after this long so idle tabs hold no extra threads or WASM heaps while surviving typical multi-minute reading pauses. */
 export const DEFAULT_STANDBY_IDLE_MS = 300_000;
 
-/** Short defer after first paint before replenishing so background warmup never competes with initial frames. */
-export const DEFAULT_REPLENISH_DELAY_MS = 100;
+/** First paint has landed when replenishing is asked for: only the task that reports it goes first. */
+export const DEFAULT_REPLENISH_DELAY_MS = 0;
 
 /** Max 32-bit signed delay accepted by setTimeout without overflowing to 0ms. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -100,6 +100,7 @@ export class StandbyWorkerPool {
 	private slots: Record<WorkerKind, StandbyEntry | null> = { raster: null, core: null };
 	private warmedKeys: Record<WorkerKind, { key: StandbyKey; idleMs: number } | null> = { raster: null, core: null };
 	private replenishTimers: Record<WorkerKind, ReturnType<typeof setTimeout> | undefined> = { raster: undefined, core: undefined };
+	private disposed = false;
 	private readonly defaultIdleMs: number;
 	private readonly replenishDelayMs: number;
 
@@ -113,6 +114,7 @@ export class StandbyWorkerPool {
 		const idleMs = normalizeIdleMs(options?.idleMs, this.defaultIdleMs);
 		this.clearReplenish(key.kind);
 		this.warmedKeys[key.kind] = { key, idleMs };
+		this.disposed = false;
 
 		const existing = this.slots[key.kind];
 		if (existing && !existing.failed && !existing.recycled && sameStandbyKey(existing.key, key)) {
@@ -231,10 +233,11 @@ export class StandbyWorkerPool {
 		};
 	}
 
-	/** Returns the saved warmup config if `key` was previously warmed (even if idle-evicted). */
-	shouldReplenish(key: StandbyKey): { idleMs: number } | null {
+	/** The warmup config to replenish `key` with (even if idle-evicted): the saved one, or the default where no config was ever warmed and `unasked` allows it. */
+	shouldReplenish(key: StandbyKey, unasked = false): { idleMs: number } | null {
 		const saved = this.warmedKeys[key.kind];
-		return saved && sameStandbyKey(saved.key, key) ? { idleMs: saved.idleMs } : null;
+		if (!saved) return unasked && !this.disposed ? { idleMs: this.defaultIdleMs } : null;
+		return sameStandbyKey(saved.key, key) ? { idleMs: saved.idleMs } : null;
 	}
 
 	/** Schedules a background replenishment for `key` if that slot has no fresh standby worker. */
@@ -264,6 +267,7 @@ export class StandbyWorkerPool {
 
 	/** Terminates all unclaimed standby workers and cancels scheduled replenishments. */
 	dispose(): void {
+		this.disposed = true;
 		for (const kind of ["raster", "core"] as const) {
 			this.clearReplenish(kind);
 			this.warmedKeys[kind] = null;

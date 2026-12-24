@@ -201,12 +201,15 @@ function pauseStruct() {
 /** per page index: notes whose icons the host draws (see `hideNoteIcons`) */
 const noteIcons = new Map<number, number[]>();
 
-/** The JS copy of a tile's pixels could not be allocated: PDFium itself is intact. */
+/** A tile's pixels could not be allocated, in PDFium's heap or as the JS copy: PDFium itself is intact. */
 class PixelMemoryError extends Error {}
 
 /** Copies a `sw`×`sh` PDFium bitmap out of the heap as `w`×`h` RGBA, scaled up `r` times. */
 function readPixels(ptr: number, stride: number, sw: number, sh: number, w: number, h: number, r: number): ArrayBuffer {
 	const mem = heap();
+	// WASM pointers are signed here: a heap past 2GB returns negative ones.
+	ptr >>>= 0;
+	if (!ptr || stride < sw * 4 || ptr + stride * sh > mem.length) throw new PixelMemoryError(`PDFium returned no pixels for a ${sw}x${sh} bitmap`);
 	try {
 		if (r === 1 && stride === w * 4) return mem.slice(ptr, ptr + w * h * 4).buffer;
 		const out = new Uint8Array(w * h * 4);
@@ -255,6 +258,7 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 		noteRenderMemory(msg.page, wasmBefore);
 	};
 	try {
+		if (!bmp) throw new PixelMemoryError(`PDFium could not allocate a ${sw}x${sh} bitmap`);
 		P.FPDFBitmap_FillRect(bmp, 0, 0, sw, sh, 0xffffffff);
 		sliceEnd = performance.now() + SLICE_MS;
 		op = "FPDF_RenderPageBitmap";
@@ -592,7 +596,7 @@ function bitmapToView(bmp: number): BitmapView | null {
 	const format = P.FPDFBitmap_GetFormat(bmp);
 	const bpp = format === FPDFBitmap_Gray ? 1 : format === FPDFBitmap_BGR ? 3 : format === FPDFBitmap_BGRx || format === FPDFBitmap_BGRA ? 4 : 0;
 	if (!bpp) return null;
-	const offset = P.FPDFBitmap_GetBuffer(bmp);
+	const offset = P.FPDFBitmap_GetBuffer(bmp) >>> 0;
 	if (!offset) return null;
 	const width = P.FPDFBitmap_GetWidth(bmp);
 	const height = P.FPDFBitmap_GetHeight(bmp);
@@ -940,15 +944,15 @@ async function readBlobWhole() {
 	}
 }
 
-/** The whole file in one response: one version of it, whatever happens to the object meanwhile. */
-async function downloadWhole(src: { url: string; credentials?: RequestCredentials }): Promise<Blob | null> {
+/** The whole file in one response: one version of it, whatever happens to the object meanwhile. A string says why it did not arrive. */
+async function downloadWhole(src: { url: string; credentials?: RequestCredentials }): Promise<Blob | string> {
 	try {
 		const res = await fetch(src.url, { credentials: src.credentials ?? "same-origin", cache: "no-store" });
-		if (res.status !== 200) return null;
+		if (res.status !== 200) return `HTTP ${res.status}`;
 		const blob = await res.blob();
-		return bodyComplete(blob.size, res.headers.get("Content-Length"), res.headers.get("Content-Encoding")) ? blob : null;
-	} catch {
-		return null;
+		return bodyComplete(blob.size, res.headers.get("Content-Length"), res.headers.get("Content-Encoding")) ? blob : "the download was cut off";
+	} catch (err) {
+		return String((err as Error)?.message ?? err);
 	}
 }
 
@@ -1027,12 +1031,22 @@ function tryOpen(password: string | undefined): OpenResult | OpenFailure {
 async function startOver(failure: OpenFailure): Promise<boolean> {
 	const cutOff = looksCutOff(failure.detail);
 	if (!reopenWorthIt(failure.code, rangeRead, cutOff)) return false;
+	// The bytes that would settle it never arrived: not evidence of a broken file.
+	const download = async (src: { url: string; credentials?: RequestCredentials }) => {
+		const got = await downloadWhole(src);
+		if (typeof got !== "string") return got;
+		if (failure.code !== "trap") {
+			failure.code = "fetch";
+			failure.message = `Could not read the document: ${got}`;
+		}
+		return null;
+	};
 	let fresh = false;
 	if (cutOff && !rangeRead && source?.kind === "blob" && source.url) {
 		// the first lane downloads; the others open from the copy it shares
 		const { url, credentials } = source;
 		const shared = wholeBlob;
-		const blob = shared ?? (sizeHint ? await downloadWhole({ url, credentials }) : await nextWhole(REFETCH_WAIT_MS));
+		const blob = shared ?? (sizeHint ? await download({ url, credentials }) : await nextWhole(REFETCH_WAIT_MS));
 		// the same length again is the file as stored: reopening it would fail the same way
 		if (blob && blob.size !== fileLen) {
 			source = { kind: "blob", blob, url, credentials };
@@ -1044,7 +1058,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 	} else if (rangeRead && source) {
 		rangeRead = false;
 		const shared = source.kind === "blob" ? source.blob : wholeBlob;
-		const blob = shared ?? (source.kind === "url" ? await downloadWhole(source) : null);
+		const blob = shared ?? (source.kind === "url" ? await download(source) : null);
 		if (blob) {
 			source = { kind: "blob", blob };
 			fileLen = blob.size;
@@ -1053,7 +1067,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 			fresh = true;
 			// the viewer and the other workers read this copy from now on
 			if (!shared) self.postMessage({ t: "whole", blob });
-		}
+		} else rangeRead = source.kind === "url"; // back online, the download is worth another try
 	}
 	if (fresh) await readBlobWhole();
 	fileOffset = 0;
@@ -1102,6 +1116,7 @@ async function renderEagerTile(job: EagerJob) {
 		noteRenderMemory(job.page, wasmBefore);
 	};
 	try {
+		if (!bmp) throw new PixelMemoryError(`PDFium could not allocate a ${w}x${h} bitmap`);
 		P.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
 		sliceEnd = performance.now() + SLICE_MS;
 		op = "FPDF_RenderPageBitmap";

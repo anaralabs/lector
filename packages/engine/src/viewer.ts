@@ -22,7 +22,7 @@ import {
 import type { PdfAnnotation } from "./annotations";
 import type { PageFigure } from "./figures";
 import type { SearchOptions } from "./search";
-import { retryCompositor, SWITCH_WATCHDOG_MS, visibleTimer } from "./context-loss";
+import { pageGpu, retryCompositor, SWITCH_WATCHDOG_MS, visibleTimer } from "./context-loss";
 import { type CoreInput, type CoreReply, replayInput } from "./core-input";
 import { EngineError } from "./errors";
 import { FailedPages } from "./failed-pages";
@@ -1826,7 +1826,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	} = options;
 	const compositor = wantCompositor === "auto" ? support.compositor : wantCompositor;
 	let compositorNow: CompositorKind = compositor;
-	const coreOptions = { ...rest, compositor, compositorFallback: wantCompositor === "auto" };
+	const coreOptions = { ...rest, compositor, compositorFallback: wantCompositor === "auto", cpu2d: rest.cpu2d ?? (support.softwareGL || pageGpu.lost) };
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
 	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!modernWasmUrlOption;
 	const wasmUrl = new URL(modernWasm ? modernWasmUrlOption! : wasmUrlOption, location.href).href;
@@ -2731,6 +2731,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 				handOverCanvas();
 				return;
 			}
+			pageGpu.note(e);
 			if (e.type === "error" && e.code === "gpu" && e.phase === "render") switchWatchdog.start();
 			else if (e.type === "compositor" || e.type === "restored") switchWatchdog.stop();
 			if (e.type === "raster-worker") {
@@ -2824,26 +2825,28 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						queueMicrotask(() => host(() => onEvent(load)));
 					}
 					// Replenish at most one standby pair in the background after first paint (only if this config is still active in the pool).
-					const replenishRaster = standbyPool.shouldReplenish(rasterKey);
+					// A host that never warmed gets one too, except where another PDFium heap is too much: phones, and PDFium as JS.
+					const unasked = !touchDevice && !pdfiumJsUrl;
+					const replenishRaster = standbyPool.shouldReplenish(rasterKey, unasked);
 					if (replenishRaster) {
 						standbyPool.scheduleReplenish(
 							rasterKey,
 							() => createEngineWorker("raster", "lector-raster-0", workerType, workerUrls?.raster, createWorker),
 							{
 								idleMs: replenishRaster.idleMs,
-								canWarm: () => livePdfiumWorkers < PAGE_PDFIUM_BUDGET && standbyPool.shouldReplenish(rasterKey) !== null,
+								canWarm: () => livePdfiumWorkers < PAGE_PDFIUM_BUDGET && standbyPool.shouldReplenish(rasterKey, unasked) !== null,
 								onBooted: (worker, isActive) => warmRasterWorker(worker, wasmUrl, pdfiumJsUrl, modernWasm, pdfiumAssets, isActive),
 							},
 						);
 					}
-					const replenishCore = offscreenNow ? standbyPool.shouldReplenish(coreKey) : null;
+					const replenishCore = offscreenNow ? standbyPool.shouldReplenish(coreKey, unasked) : null;
 					if (replenishCore) {
 						standbyPool.scheduleReplenish(
 							coreKey,
 							() => createEngineWorker("core", "lector-compositor", workerType, workerUrls?.core, createWorker),
 							{
 								idleMs: replenishCore.idleMs,
-								canWarm: () => standbyPool.shouldReplenish(coreKey) !== null,
+								canWarm: () => standbyPool.shouldReplenish(coreKey, unasked) !== null,
 								onBooted: (worker, isActive) => warmCoreWorker(worker, compositor, isActive),
 							},
 						);
@@ -2907,7 +2910,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			const retry = retryCompositor(compositor, coreOptions.compositorFallback);
 			if (!retry) return reason;
 			try {
-				mainThreadCore(freshCanvas(), ports, { ...coreOptions, compositor: retry, compositorFallback: true }, true);
+				mainThreadCore(freshCanvas(), ports, { ...coreOptions, compositor: retry, compositorFallback: true, cpu2d: true }, true);
 			} catch (err) {
 				return `${reason}; on the main thread: ${String((err as Error)?.message ?? err)}`;
 			}

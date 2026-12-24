@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ContextRecovery, open2d, visibleTimer } from "../src/context-loss.ts";
+import { ContextRecovery, open2d, pageGpu, visibleTimer } from "../src/context-loss.ts";
 import type { Compositor } from "../src/gl.ts";
 
 type Settings = { willReadFrequently?: boolean };
@@ -332,4 +332,15 @@ test("the visible timer fires once after its time and not after stop", () => {
 	t.stop();
 	timers.advance(10_000);
 	assert.equal(fired, 1);
+});
+
+test("the page's GPU counts as lost from a render-time context loss until a restore", () => {
+	pageGpu.note({ type: "error", code: "gpu", phase: "engine-load" });
+	pageGpu.note({ type: "error", code: "fetch", phase: "render" });
+	assert.equal(pageGpu.lost, false);
+	pageGpu.note({ type: "error", code: "gpu", phase: "render" });
+	pageGpu.note({ type: "compositor" });
+	assert.equal(pageGpu.lost, true);
+	pageGpu.note({ type: "restored" });
+	assert.equal(pageGpu.lost, false);
 });

@@ -78,6 +78,8 @@ export interface CoreOptions {
 	compositor: CompositorKind | "auto";
 	/** WebGL2 that fails to start here (the probe passed elsewhere, e.g. on the main thread) falls back to canvas2d */
 	compositorFallback: boolean;
+	/** canvas2d: keep the canvas in CPU memory, which draws without a GPU (`createViewer` sets it on software GL and after this page lost its GPU context) */
+	cpu2d: boolean;
 	/** canvas2d: draw at 1x while the zoom moves (sharp again once it settles) */
 	motionResolution: boolean;
 	/**
@@ -113,6 +115,7 @@ export const defaultOptions: CoreOptions = {
 	motionResolution: true,
 	adaptive: "auto",
 	compositorFallback: true,
+	cpu2d: false,
 };
 
 /** `units: "fraction"`: the rect is 0-1 of the page (its size is not known before the document opens) */
@@ -519,8 +522,15 @@ const PREVIEW_MS = 50;
 /** preview scale = base scale / PREVIEW_DIV (1/16 of the pixels) */
 const PREVIEW_DIV = 4;
 const ZOOM_SETTLE_MS = 180;
+/** WebGL2: a zoom fed by a steady stream of events (trackpad pinch) is over after this many of its slowest gaps, at least `ZOOM_SETTLE_MIN_MS` */
+const ZOOM_SETTLE_GAPS = 3;
+const ZOOM_SETTLE_MIN_MS = 80;
+/** zoom steps closer than this are a held key; slower ones are clicks, each rendered exactly */
+const ZOOM_STEP_REPEAT_MS = 100;
 const CANVAS2D_BUDGET_MB = 256;
 const UPLOAD_BUDGET_MS = 2.5;
+/** after a jump nothing moves, so one long frame that sharpens the view beats several short ones */
+const JUMP_UPLOAD_BUDGET_MS = 8;
 /** at most this much texture memory is freed per frame below the hard budget */
 const EVICT_STEP = 16 * 1024 * 1024;
 const CLICK_SLOP = 4;
@@ -634,6 +644,8 @@ export class ViewerCore {
 	/** a two-finger touch pinch happened during the current touch interaction; land when the last finger lifts */
 	private pinchSettling = false;
 	private lastZoomStep = -1e9;
+	/** longest gap between this zoom's events so far; 0 until its second one */
+	private zoomGap = 0;
 	private lastMoveAt = -1e9;
 	private scrollDir = 0;
 	private movedCam: Camera = { x: 0, y: 0, zoom: 0 };
@@ -787,7 +799,7 @@ export class ViewerCore {
 			this.gl = existingCompositor;
 		} else {
 			existingCompositor?.dispose();
-			this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback, tilePoolMax);
+			this.gl = createCompositor(canvas, this.opts.compositor, this.opts.compositorFallback, tilePoolMax, this.opts.cpu2d);
 		}
 		this.syncTone();
 		this.pool = new RasterPool(ports);
@@ -1427,6 +1439,8 @@ export class ViewerCore {
 		this.cam = { ...target.cam };
 		this.fitMode = target.fit;
 		if (zoomed) this.zoomChanged();
+		this.landZoom();
+		this.restCamera();
 		this.sharpWait = { cause: "jump", since: performance.now() };
 		this.replanNow();
 		this.requestFrame();
@@ -1495,6 +1509,7 @@ export class ViewerCore {
 			this.fitMode = f.fit;
 			this.flight = null;
 			this.pinned.clear();
+			this.restCamera();
 			this.sharpWait = { cause: "jump", since: performance.now() };
 			if (f.id) {
 				const waitMs = Math.max(0, f.start - f.requested);
@@ -1560,18 +1575,26 @@ export class ViewerCore {
 		this.zoomChanged(discrete);
 	}
 
+	/** Spaced inputs (mouse wheel notches) and the 2D compositor keep the full window, so no exact tiles are rendered between them. */
+	private get zoomSettleMs() {
+		if (this.gl.kind !== "webgl2" || this.zoomGap === 0) return ZOOM_SETTLE_MS;
+		return Math.min(ZOOM_SETTLE_MS, Math.max(ZOOM_SETTLE_MIN_MS, this.zoomGap * ZOOM_SETTLE_GAPS));
+	}
+
 	private recentZoom(now: number) {
 		return now - this.lastZoomChange < ZOOM_SETTLE_MS;
 	}
 
 	private zooming(now: number) {
-		return !this.zoomLanded && this.recentZoom(now);
+		return !this.zoomLanded && now - this.lastZoomChange < this.zoomSettleMs;
 	}
 
 	private zoomChanged(step = false) {
 		const now = performance.now();
-		// Repeated commands use the same pyramid and settle window as a gesture.
-		const landed = step && now - this.lastZoomStep >= ZOOM_SETTLE_MS;
+		// A held key uses the same pyramid and settle window as a gesture.
+		const landed = step && now - this.lastZoomStep >= ZOOM_STEP_REPEAT_MS;
+		const gap = now - this.lastZoomChange;
+		this.zoomGap = gap < ZOOM_SETTLE_MS ? Math.max(this.zoomGap, gap) : 0;
 		this.zoomLanded = false;
 		this.lastZoomStep = step ? now : -1e9;
 		this.lastZoomChange = now;
@@ -1579,10 +1602,16 @@ export class ViewerCore {
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		if (this.disposed) return;
 		if (landed) this.landZoom();
-		this.settleTimer = setTimeout(() => {
-			this.settleTimer = null;
-			this.requestFrame();
-		}, ZOOM_SETTLE_MS + 10);
+		// One frame to sharpen once the zoom is over, one for look-ahead once the full window has passed.
+		const arm = (ms: number) => {
+			this.settleTimer = setTimeout(() => {
+				this.settleTimer = null;
+				const left = this.lastZoomChange + ZOOM_SETTLE_MS + 10 - performance.now();
+				if (left > 1) arm(left);
+				this.requestFrame();
+			}, ms);
+		};
+		arm((this.zoomLanded ? ZOOM_SETTLE_MS : this.zoomSettleMs) + 10);
 		this.requestFrame();
 	}
 
@@ -1590,10 +1619,14 @@ export class ViewerCore {
 	private landZoom() {
 		if (!this.zooming(performance.now())) return;
 		this.zoomLanded = true;
-		// This camera is already at its destination. Avoid a 1x motion pass on adaptive 2D.
+		this.restCamera();
+		this.requestFrame();
+	}
+
+	/** This camera is already at its destination, not moving through: no 1x motion pass on adaptive 2D, no motion upload cap. */
+	private restCamera() {
 		this.movedCam = { ...this.cam };
 		this.lastMoveAt = -1e9;
-		this.requestFrame();
 	}
 
 	private panBy(dx: number, dy: number) {
@@ -4084,11 +4117,13 @@ export class ViewerCore {
 		if (this.arrived.length > 1) {
 			this.arrived.sort((a, b) => rankOf(a.tile) - rankOf(b.tile));
 		}
-		while (this.arrived.length > 0 && (bytes === 0 || performance.now() - t0 < UPLOAD_BUDGET_MS)) {
+		const jump = !moving && this.sharpWait?.cause === "jump";
+		const budgetMs = jump ? JUMP_UPLOAD_BUDGET_MS : UPLOAD_BUDGET_MS;
+		while (this.arrived.length > 0 && (bytes === 0 || performance.now() - t0 < budgetMs)) {
 			const next = this.arrived[0]!;
 			const tileBytes = next.tile.w * next.tile.h * 4;
 			const nextRank = rankOf(next.tile);
-			if (!this.uploadPacer.canUpload(nextRank, tileBytes, bytes, moving)) break;
+			if (!this.uploadPacer.canUpload(nextRank, tileBytes, bytes, moving, jump)) break;
 			this.arrived.shift();
 			const { tile, pixels, baked } = next;
 			tile.arrived = false;
@@ -4113,7 +4148,8 @@ export class ViewerCore {
 			if (this.dirt.edited(tile.page)) this.dropReplaced(tile);
 			bytes += tileBytes;
 		}
-		this.uploadPacer.recordUpload(bytes);
+		// A jump's burst goes past the paced budget on purpose: how late it runs says nothing about that budget.
+		this.uploadPacer.recordUpload(jump ? 0 : bytes);
 		if (bytes > this.uploadPeak) this.uploadPeak = bytes;
 	}
 
