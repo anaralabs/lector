@@ -10,21 +10,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Install build prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y clang python3 ninja-build xz-utils
 
+      - name: Snapshot committed manifest before rebuild
+        run: cp packages/engine/src/pdfium/pdfium-modern.json /tmp/committed-pdfium-modern.json
+
       - name: Build pdfium-modern.wasm and lazy assets
         run: bash packages/engine/scripts/build-pdfium-modern.sh /tmp/pdfium-modern-build
 
       - name: Verify manifest and unit tests
         working-directory: packages/engine
-        run: node --experimental-strip-types --no-warnings --test test/pdfium-modern.test.ts
+        run: |
+          node --experimental-strip-types --no-warnings --test test/pdfium-modern.test.ts
+          diff -u /tmp/committed-pdfium-modern.json src/pdfium/pdfium-modern.json || true
 
       - name: Upload built artifacts
         uses: actions/upload-artifact@v4

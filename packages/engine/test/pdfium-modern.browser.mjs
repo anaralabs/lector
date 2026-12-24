@@ -13,7 +13,7 @@ function buildCjkAndLazyFontPdf() {
 		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj",
 		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj",
 		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R /F3 8 0 R /F4 10 0 R /F5 12 0 R /F6 13 0 R >> >> /Contents 14 0 R >>\nendobj",
-		"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [5 0 R] >>\nendobj",
+		"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /GB-EUC-H /DescendantFonts [5 0 R] >>\nendobj",
 		"5 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /DW 1000 >>\nendobj",
 		"6 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /MSung-Light /Encoding /UniCNS-UCS2-H /DescendantFonts [7 0 R] >>\nendobj",
 		"7 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /MSung-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (CNS1) /Supplement 4 >> /DW 1000 >>\nendobj",
@@ -26,7 +26,7 @@ function buildCjkAndLazyFontPdf() {
 	];
 	const stream = [
 		"BT",
-		"/F1 18 Tf 50 720 Td <4E2D6587> Tj",
+		"/F1 18 Tf 50 720 Td <D6D0CEC4> Tj",
 		"/F2 18 Tf 0 -30 Td <7E419AD4> Tj",
 		"/F3 18 Tf 0 -30 Td <65E5672C8A9E> Tj",
 		"/F4 18 Tf 0 -30 Td <D55CAD6DC5B4> Tj",
@@ -78,7 +78,9 @@ window.runCheck = async (mode) => {
 	const support = getEngineSupport();
 	const errors = [];
 	const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
-	const pdfiumAssets = mode === "map"
+	const pdfiumAssets = mode === "default"
+		? undefined
+		: mode === "map"
 		? {
 			"cmap-gb1": "/assets/pdfium-assets/cmap-gb1.bin",
 			"cmap-cns1": "/assets/pdfium-assets/cmap-cns1.bin",
@@ -94,19 +96,22 @@ window.runCheck = async (mode) => {
 	}
 	const src = mode === "latin" ? "/latin.pdf" : "/cjk.pdf";
 	let painted = false;
+	let loadTimings = null;
 	let v;
 	const ready = new Promise((resolve, reject) => {
 		const timer = setTimeout(() => reject(new Error("timed out waiting for load; errors=" + JSON.stringify(errors))), 15000);
 		createViewer(document.getElementById("v"), src, {
 			wasmUrl: "/assets/pdfium.wasm",
 			modernWasmUrl: "/assets/pdfium-modern.wasm",
-			pdfiumAssets,
+			...(pdfiumAssets !== undefined ? { pdfiumAssets } : {}),
+			...(mode === "cache404" || mode === "cacheOk" ? { tileCache: { key: "cjk-recovery" } } : {}),
 			workerUrls,
 			workers: 1,
 			onEvent: (e) => {
 				if (e.type === "error") errors.push(e.code + ": " + e.message);
 				if (e.type === "load") {
 					painted = true;
+					loadTimings = e.timings;
 					clearTimeout(timer);
 					resolve();
 				}
@@ -127,7 +132,7 @@ window.runCheck = async (mode) => {
 	thumb?.close();
 	v.destroy();
 	if (mode === "warm") disposeWarmWorkers();
-	return { modernWasm: support.modernWasm, painted, pages: info.pageCount, text, thumbSize, errors };
+	return { modernWasm: support.modernWasm, painted, pages: info.pageCount, text, thumbSize, tileCacheHits: loadTimings?.tileCacheHits ?? 0, errors };
 };
 </script>`,
 	);
@@ -140,6 +145,7 @@ window.runCheck = async (mode) => {
 		".bin": "application/octet-stream",
 	};
 	let requested = [];
+	let failAssets = false;
 	const server = createServer(async (req, res) => {
 		const p = new URL(req.url, "http://x").pathname.replace(/^\/+/, "");
 		if (p === "favicon.ico") {
@@ -147,6 +153,10 @@ window.runCheck = async (mode) => {
 			return;
 		}
 		requested.push(p);
+		if (failAssets && p.endsWith(".bin")) {
+			res.writeHead(404).end();
+			return;
+		}
 		try {
 			const file = p || "index.html";
 			const body = await readFile(join(root, file));
@@ -209,7 +219,32 @@ window.runCheck = async (mode) => {
 				assert.ok(requested.includes(`assets/pdfium-assets/${asset}`), `${name}: expected lazy fetch ${asset}, got ${requested.filter((r) => r.endsWith(".bin")).join(", ")}`);
 			}
 
-			// 3. CJK PDF with explicit Record<string, string> map + warmupWorkers
+			// 3. Omitted pdfiumAssets defaults to sibling /assets/pdfium-assets/
+			requested = [];
+			const defRes = await page.evaluate(() => window.runCheck("default"));
+			assert.equal(defRes.painted, true, `${name}: default assets painted`);
+			assert.match(defRes.text, /中文/);
+			assert.match(defRes.text, /日本語/);
+			assert.deepEqual(defRes.errors, [], `${name}: default assets errors`);
+
+			// 4. Temporary 404 -> destroy/recycle -> restored 200 recovers CJK cleanly without stale tileCache hit (fresh context so no recycled warm worker already has cmap-gb1 loaded)
+			const recoveryPage = await browser.newPage();
+			recoveryPage.on("pageerror", (err) => console.error(`[${name} pageerror]`, err));
+			await recoveryPage.goto(url);
+			failAssets = true;
+			const degradedRes = await recoveryPage.evaluate(() => window.runCheck("cache404"));
+			assert.equal(degradedRes.painted, true, `${name}: degraded 404 painted`);
+			assert.doesNotMatch(degradedRes.text, /中文/);
+			failAssets = false;
+			const recoveredRes = await recoveryPage.evaluate(() => window.runCheck("cacheOk"));
+			assert.equal(recoveredRes.painted, true, `${name}: recovered after 404 painted`);
+			assert.equal(recoveredRes.tileCacheHits, 0, `${name}: degraded 404 render must not poison persistent tileCache`);
+			assert.match(recoveredRes.text, /中文/);
+			assert.match(recoveredRes.text, /한국어/);
+			assert.deepEqual(recoveredRes.errors, [], `${name}: recovered errors`);
+			await recoveryPage.close();
+
+			// 5. CJK PDF with explicit Record<string, string> map + warmupWorkers
 			const mapRes = await page.evaluate(() => window.runCheck("map"));
 			assert.equal(mapRes.painted, true, `${name}: map painted`);
 			assert.match(mapRes.text, /日本語/);
@@ -220,7 +255,7 @@ window.runCheck = async (mode) => {
 			assert.match(warmRes.text, /한국어/);
 			assert.deepEqual(warmRes.errors, [], `${name}: warm errors`);
 
-			console.info(`pdfium-modern browser OK [${name}]: latin (0 lazy), cjk (6 lazy), map, warmup`);
+			console.info(`pdfium-modern browser OK [${name}]: latin (0 lazy), cjk (6 lazy), default-dir, 404-recovery+tileCache, map, warmup`);
 		} finally {
 			await browser.close();
 		}

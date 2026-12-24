@@ -37,7 +37,7 @@ import { getEngineSupport } from "./support";
 import { documentKey } from "./tile-cache";
 import type { Rect, TextPoint } from "./text";
 import { TextLayer, type TextLayerLine } from "./text-layer";
-import { type StandbyKey, StandbyWorkerPool, type WorkerKind } from "./worker-pool";
+import { resolvePdfiumAssets, type StandbyKey, StandbyWorkerPool, type WorkerKind } from "./worker-pool";
 import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./worker-start";
 
 export interface ViewerOptions extends Partial<CoreOptions> {
@@ -1620,14 +1620,6 @@ function createEngineWorker(
 	return createWorker ? createWorker(href, name, { type: workerType }) : new Worker(href, { type: workerType, name });
 }
 
-export function resolvePdfiumAssets(assets: PdfiumAssets | undefined, baseHref = location.href): PdfiumAssets | undefined {
-	if (!assets) return undefined;
-	if (typeof assets === "string") return new URL(assets, baseHref).href;
-	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(assets)) out[k] = new URL(v, baseHref).href;
-	return out;
-}
-
 function pdfiumAssetsKey(assets: PdfiumAssets | undefined): string | undefined {
 	if (!assets) return undefined;
 	if (typeof assets === "string") return assets;
@@ -1751,7 +1743,7 @@ export function warmupWorkers(options: WarmupWorkersOptions): void {
 	const workerType: WorkerType = support.moduleWorkers ? "module" : "classic";
 	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!options.modernWasmUrl;
 	const wasmUrl = new URL(modernWasm ? options.modernWasmUrl! : options.wasmUrl, location.href).href;
-	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(options.pdfiumAssets) : undefined;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(options.pdfiumAssets, wasmUrl) : undefined;
 	const pdfiumJsUrl = support.pdfium === "js" && options.pdfiumJsUrl ? new URL(options.pdfiumJsUrl, location.href).href : undefined;
 	const compositor = !options.compositor || options.compositor === "auto" ? support.compositor : options.compositor;
 	const wantOffscreen = (options.offscreen ?? true) && support.offscreenBy[compositor];
@@ -1833,7 +1825,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 	// Workers may run from blob: URLs (host loaders), where relative URLs don't resolve.
 	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!modernWasmUrlOption;
 	const wasmUrl = new URL(modernWasm ? modernWasmUrlOption! : wasmUrlOption, location.href).href;
-	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption) : undefined;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption, wasmUrl) : undefined;
 	if (support.pdfium === "js" && !pdfiumJsUrlOption) throw new EngineError("lector-engine: WebAssembly is off in this browser and no pdfiumJsUrl was given", "wasm", "engine-load");
 	const resolvedPdfiumJsUrl = pdfiumJsUrlOption ? new URL(pdfiumJsUrlOption, location.href).href : undefined;
 	const pdfiumJsUrl = support.pdfium === "js" ? resolvedPdfiumJsUrl : undefined;
@@ -3127,7 +3119,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 			void opening
 				.then(() => key ?? (blob ? documentKey(blob) : null))
 				.then((k) => {
-					if (k && !destroyed) command({ type: "tile-cache", key: k, budgetMB });
+					if (k && !destroyed) command({ type: "tile-cache", key: modernWasm ? `modern:${k}` : k, budgetMB });
 				}, () => {});
 		}
 		let nextFlight = 1;

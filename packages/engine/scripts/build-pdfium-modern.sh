@@ -19,6 +19,17 @@ LIBYUV_SHA="8fde69a1903629131d371cc072e6409cbe646014"
 EMSDK_SHA="8a318c8b9a41a21936328f0fdff3498d46b7b518"
 EMSDK_VER="4.0.0"
 
+assert_sha() {
+  local dir="$1"
+  local expected="$2"
+  local actual
+  actual="$(git -C "${dir}" rev-parse HEAD)"
+  if [ "${actual}" != "${expected}" ]; then
+    echo "ERROR: ${dir} is at ${actual}, expected pinned ${expected}" >&2
+    exit 1
+  fi
+}
+
 mkdir -p "${WORK_DIR}"
 cd "${WORK_DIR}"
 
@@ -32,8 +43,9 @@ export PATH="${WORK_DIR}/depot_tools:${PATH}"
 if [ ! -d "${WORK_DIR}/emsdk" ]; then
   git clone https://github.com/emscripten-core/emsdk.git "${WORK_DIR}/emsdk"
 fi
-git -C "${WORK_DIR}/emsdk" fetch origin "${EMSDK_SHA}" --depth 1 || true
+git -C "${WORK_DIR}/emsdk" fetch origin "${EMSDK_SHA}" --depth 1
 git -C "${WORK_DIR}/emsdk" checkout --detach "${EMSDK_SHA}"
+assert_sha "${WORK_DIR}/emsdk" "${EMSDK_SHA}"
 python3 "${WORK_DIR}/emsdk/emsdk.py" install "${EMSDK_VER}"
 python3 "${WORK_DIR}/emsdk/emsdk.py" activate "${EMSDK_VER}"
 # shellcheck source=/dev/null
@@ -57,15 +69,26 @@ EOF
 gclient sync --no-history --shallow --revision "pdfium@${PDFIUM_SHA}"
 
 PDFIUM_DIR="${WORK_DIR}/pdfium"
-git -C "${PDFIUM_DIR}/build" checkout --detach "${BUILD_SHA}" || true
+assert_sha "${PDFIUM_DIR}" "${PDFIUM_SHA}"
+git -C "${PDFIUM_DIR}/build" fetch origin "${BUILD_SHA}" --depth 1 || true
+git -C "${PDFIUM_DIR}/build" checkout --detach "${BUILD_SHA}"
+assert_sha "${PDFIUM_DIR}/build" "${BUILD_SHA}"
+
+# Expose the pinned emsdk at //third_party/emsdk so GN's //build/toolchain/wasm resolves emcc/em++/emar cleanly.
+ln -sfn "${WORK_DIR}/emsdk" "${PDFIUM_DIR}/third_party/emsdk"
+if [ ! -x "${PDFIUM_DIR}/third_party/emsdk/upstream/emscripten/emcc" ]; then
+  echo "ERROR: emcc not found at ${PDFIUM_DIR}/third_party/emsdk/upstream/emscripten/emcc" >&2
+  exit 1
+fi
 
 # 4. Pinned libyuv (not always fetched by minimal PDFium checkout)
 if [ ! -d "${PDFIUM_DIR}/third_party/libyuv/.git" ]; then
   rm -rf "${PDFIUM_DIR}/third_party/libyuv"
   git clone https://chromium.googlesource.com/libyuv/libyuv.git "${PDFIUM_DIR}/third_party/libyuv"
 fi
-git -C "${PDFIUM_DIR}/third_party/libyuv" fetch origin "${LIBYUV_SHA}" --depth 1 || true
+git -C "${PDFIUM_DIR}/third_party/libyuv" fetch origin "${LIBYUV_SHA}" --depth 1
 git -C "${PDFIUM_DIR}/third_party/libyuv" checkout --detach "${LIBYUV_SHA}"
+assert_sha "${PDFIUM_DIR}/third_party/libyuv" "${LIBYUV_SHA}"
 
 # 5. Extract lazy CJK CMap packs & secondary Foxit fallback fonts from unmodified upstream sources
 mkdir -p "${WORK_DIR}/assets" "${WORK_DIR}/out-wasm"
@@ -107,6 +130,7 @@ pdf_enable_brotli=false
 symbol_level=0
 target_os="emscripten"
 target_cpu="wasm"
+emscripten_path="//third_party/emsdk/upstream/emscripten/"
 is_clang=false
 use_custom_libcxx=false
 pdf_use_libyuv=true

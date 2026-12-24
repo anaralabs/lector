@@ -236,8 +236,8 @@ export type FromRaster =
 			trap?: TrapKind;
 	  }
 	/** heap: the worker's WASM heap plus its block cache, in bytes */
-	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
-	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "tile"; id: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; degraded?: boolean; w: number; h: number; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
+	| { t: "eager-tile"; page: number; scale: number; w: number; h: number; buf?: ArrayBuffer; bitmap?: ImageBitmap; baked?: boolean; bakeTag?: string; degraded?: boolean; failed?: boolean; ms: number; heap: number; wasmBytes?: number; cacheBytes?: number; openPages?: number[] }
 	| {
 			t: "text";
 			id: number;

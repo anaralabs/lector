@@ -7,7 +7,8 @@ import type { DocSource, ErrorCode, ErrorPhase, FromRaster, PageSize, PdfiumAsse
 import { RANGE_GRANULE } from "./range";
 import { type Region, regionRaster } from "./region";
 import { getEngineSupport } from "./support";
-import { openUrl, preloadPdfium, resolvePdfiumAssets } from "./viewer";
+import { openUrl, preloadPdfium } from "./viewer";
+import { resolvePdfiumAssets } from "./worker-pool";
 import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./worker-start";
 
 export type { Region } from "./region";
@@ -96,7 +97,7 @@ export function createPageRenderer(options: PageRendererOptions): PageRenderer {
 	const support = getEngineSupport();
 	const modernWasm = support.pdfium === "wasm" && support.modernWasm && !!modernWasmUrlOption;
 	const wasmUrl = new URL(modernWasm ? modernWasmUrlOption! : wasmUrlOption, location.href).href;
-	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption) : undefined;
+	const pdfiumAssets = modernWasm ? resolvePdfiumAssets(pdfiumAssetsOption, wasmUrl) : undefined;
 	const docs = new Map<string, Doc>();
 	let nextId = 1;
 	let destroyed = false;

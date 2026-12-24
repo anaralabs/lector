@@ -9,7 +9,7 @@ import { ANARA_EXT_API, PDFIUM_MODERN_ASSETS } from "../scripts/pdfium-modern.mj
 import { init as initModern, type ModernPdfium } from "../src/pdfium/pdfium-modern.js";
 import { getEngineSupport, supportsModernWasm } from "../src/support.ts";
 import { capWasmMemory } from "../src/wasm-trap.ts";
-import { sameStandbyKey, type StandbyKey } from "../src/worker-pool.ts";
+import { resolvePdfiumAssets, sameStandbyKey, type StandbyKey } from "../src/worker-pool.ts";
 // @ts-expect-error plain .mjs script, no types
 import { fillable } from "../bench/fixtures/make-form.mjs";
 
@@ -23,8 +23,8 @@ function buildCjkAndLazyFontPdf(): Uint8Array {
 		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj",
 		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj",
 		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R /F3 8 0 R /F4 10 0 R /F5 12 0 R /F6 13 0 R >> >> /Contents 14 0 R >>\nendobj",
-		// GB1 (Simplified Chinese)
-		"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [5 0 R] >>\nendobj",
+		// GB1 (Simplified Chinese via GB-EUC-H, which strictly requires cmap-gb1.bin to map EUC-CN bytes to Unicode)
+		"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /GB-EUC-H /DescendantFonts [5 0 R] >>\nendobj",
 		"5 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /DW 1000 >>\nendobj",
 		// CNS1 (Traditional Chinese)
 		"6 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /MSung-Light /Encoding /UniCNS-UCS2-H /DescendantFonts [7 0 R] >>\nendobj",
@@ -39,10 +39,10 @@ function buildCjkAndLazyFontPdf(): Uint8Array {
 		"12 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>\nendobj",
 		"13 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>\nendobj",
 	];
-	// UTF-16BE hex strings: 中文 (4E2D 6587), 繁體 (7E41 9AD4), 日本語 (65E5 672C 8A9E), 한국어 (D55C AD6D C5B4)
+	// GB-EUC-H: 中文 (D6D0 CEC4); UTF-16BE: 繁體 (7E41 9AD4), 日本語 (65E5 672C 8A9E), 한국어 (D55C AD6D C5B4)
 	const stream = [
 		"BT",
-		"/F1 18 Tf 50 720 Td <4E2D6587> Tj",
+		"/F1 18 Tf 50 720 Td <D6D0CEC4> Tj",
 		"/F2 18 Tf 0 -30 Td <7E419AD4> Tj",
 		"/F3 18 Tf 0 -30 Td <65E5672C8A9E> Tj",
 		"/F4 18 Tf 0 -30 Td <D55CAD6DC5B4> Tj",
@@ -142,12 +142,18 @@ test("supportsModernWasm validates modern feature probe and capWasmMemory rewrit
 	assert.equal(WebAssembly.validate(capped), true, "capped pdfium-modern.wasm must stay valid WebAssembly");
 });
 
-test("StandbyKey distinguishes modern vs legacy wasm and asset configs", () => {
+test("StandbyKey distinguishes modern vs legacy wasm and asset configs, and resolvePdfiumAssets defaults to sibling pdfium-assets/", () => {
 	const base: StandbyKey = { kind: "raster", url: null, workerType: "module", wasmUrl: "https://a/pdfium.wasm" };
 	assert.equal(sameStandbyKey(base, { ...base, modernWasm: false }), true);
 	assert.equal(sameStandbyKey(base, { ...base, modernWasm: true }), false);
 	assert.equal(sameStandbyKey({ ...base, modernWasm: true, pdfiumAssetsKey: "/a/" }, { ...base, modernWasm: true, pdfiumAssetsKey: "/b/" }), false);
 	assert.equal(sameStandbyKey({ ...base, modernWasm: true, pdfiumAssetsKey: "/a/" }, { ...base, modernWasm: true, pdfiumAssetsKey: "/a/" }), true);
+	assert.equal(resolvePdfiumAssets(undefined, "https://cdn.example/v1/pdfium-modern.wasm", "https://app.example/"), "https://cdn.example/v1/pdfium-assets/");
+	assert.equal(resolvePdfiumAssets("/custom/", "https://cdn.example/v1/pdfium-modern.wasm", "https://app.example/"), "https://app.example/custom/");
+	assert.deepEqual(
+		resolvePdfiumAssets({ "cmap-gb1": "/hashed/gb1.bin" }, "https://cdn.example/v1/pdfium-modern.wasm", "https://app.example/"),
+		{ "cmap-gb1": "https://app.example/hashed/gb1.bin" },
+	);
 });
 
 test("pdfium-modern handles interactive AcroForm fill, save, and reload without lazy fetches", async () => {
@@ -291,4 +297,369 @@ test("pdfium-modern lazy-loads all 4 CJK CMap families and secondary Foxit fonts
 	degraded.P.FPDFBitmap_Destroy(b2);
 	degraded.P.FPDF_ClosePage(p2);
 	degraded.P.FPDF_CloseDocument(degraded.doc);
+});
+
+const workerBundleUrl = new URL("../dist/raster-worker.js", import.meta.url);
+
+function loadBuiltRasterWorker(opts: {
+	onXhr: (url: string, headers: Record<string, string>) => { status: number; response: ArrayBuffer | null } | "throw";
+	onFetch?: (url: string) => Promise<{ ok: boolean; status: number; headers: Headers; arrayBuffer: () => Promise<ArrayBuffer>; blob?: () => Promise<unknown> }>;
+	onInstantiate?: (
+		src: BufferSource | WebAssembly.Module,
+		imports: WebAssembly.Imports,
+		real: typeof WebAssembly.instantiate,
+		count: number,
+	) => Promise<WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance>;
+}) {
+	const code = readFileSync(workerBundleUrl, "utf8");
+	let instances = 0;
+	const trackedPorts: MessagePort[] = [];
+	class TrackedMessageChannel extends MessageChannel {
+		constructor() {
+			super();
+			trackedPorts.push(this.port1, this.port2);
+		}
+	}
+	class SyncBlob {
+		private readonly data: Uint8Array;
+		readonly size: number;
+		constructor(parts: (Uint8Array | ArrayBuffer)[]) {
+			const chunks = parts.map((p) => (p instanceof Uint8Array ? p : new Uint8Array(p)));
+			const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+			this.data = new Uint8Array(total);
+			let off = 0;
+			for (const c of chunks) {
+				this.data.set(c, off);
+				off += c.byteLength;
+			}
+			this.size = total;
+		}
+		slice(start = 0, end = this.size) {
+			return new SyncBlob([this.data.slice(start, end)]);
+		}
+		async arrayBuffer() {
+			return this.data.slice().buffer;
+		}
+		_bytes() {
+			return this.data;
+		}
+	}
+	class FakeFileReaderSync {
+		readAsArrayBuffer(blob: SyncBlob) {
+			return blob._bytes().slice().buffer;
+		}
+	}
+	class FakeXHR {
+		status = 0;
+		response: ArrayBuffer | null = null;
+		responseType = "";
+		withCredentials = false;
+		private url = "";
+		private headers: Record<string, string> = {};
+		private openResult: { status: number; response: ArrayBuffer | null } | null = null;
+		open(_method: string, url: string) {
+			this.url = url;
+			if (opts.onXhr && !url.endsWith("/doc.pdf")) {
+				const r = opts.onXhr(this.url, this.headers);
+				if (r === "throw") throw new Error("simulated xhr open throw");
+				this.openResult = r;
+			}
+		}
+		setRequestHeader(k: string, v: string) {
+			this.headers[k] = v;
+		}
+		send() {
+			const r = this.openResult ?? opts.onXhr(this.url, this.headers);
+			if (r === "throw") throw new Error("simulated xhr send throw");
+			this.status = r.status;
+			this.response = r.response;
+		}
+	}
+	const fakeWebAssembly = {
+		Module: WebAssembly.Module,
+		Instance: WebAssembly.Instance,
+		Memory: WebAssembly.Memory,
+		Table: WebAssembly.Table,
+		CompileError: WebAssembly.CompileError,
+		LinkError: WebAssembly.LinkError,
+		RuntimeError: WebAssembly.RuntimeError,
+		validate: WebAssembly.validate.bind(WebAssembly),
+		compile: WebAssembly.compile.bind(WebAssembly),
+		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) => {
+			instances++;
+			if (opts.onInstantiate) return opts.onInstantiate(src, imports, WebAssembly.instantiate.bind(WebAssembly), instances);
+			return WebAssembly.instantiate(src, imports);
+		},
+	};
+	const hostMsgs: unknown[] = [];
+	const fakeTarget = new EventTarget();
+	const fakeSelf: Record<string, unknown> = {
+		postMessage: (m: unknown) => hostMsgs.push(m),
+		onmessage: null as ((ev: MessageEvent) => void) | null,
+		location: { href: "https://example.test/assets/raster-worker.js" },
+		addEventListener: fakeTarget.addEventListener.bind(fakeTarget),
+		removeEventListener: fakeTarget.removeEventListener.bind(fakeTarget),
+	};
+	fakeSelf.self = fakeSelf;
+	const fakeFetch = async (url: string) => {
+		if (opts.onFetch) return opts.onFetch(url);
+		return {
+			ok: true,
+			status: 200,
+			headers: new Headers({ "Content-Type": "application/wasm" }),
+			arrayBuffer: async () => wasm.slice().buffer,
+			blob: async () => new SyncBlob([wasm]),
+		};
+	};
+	const fakeConsole = { ...console, error: () => {} };
+	new Function(
+		"globalThis",
+		"self",
+		"fetch",
+		"WebAssembly",
+		"MessageChannel",
+		"Blob",
+		"FileReaderSync",
+		"XMLHttpRequest",
+		"console",
+		code,
+	)(globalThis, fakeSelf, fakeFetch, fakeWebAssembly, TrackedMessageChannel, SyncBlob, FakeFileReaderSync, FakeXHR, fakeConsole);
+
+	const sendToWorker = (msg: unknown) => (fakeSelf.onmessage as (ev: { data: unknown }) => void)({ data: msg });
+	const waitForHost = (pred: (m: Record<string, unknown>) => boolean) =>
+		new Promise<Record<string, unknown>>((resolve, reject) => {
+			const deadline = Date.now() + 5000;
+			const tick = () => {
+				const found = hostMsgs.find((m) => m && typeof m === "object" && pred(m as Record<string, unknown>));
+				if (found) return resolve(found as Record<string, unknown>);
+				if (Date.now() > deadline) return reject(new Error(`timed out waiting for host message; saw ${JSON.stringify(hostMsgs)}`));
+				setTimeout(tick, 5);
+			};
+			tick();
+		});
+	return {
+		SyncBlob,
+		sendToWorker,
+		hostMsgs,
+		waitForHost,
+		getInstances: () => instances,
+		close: () => {
+			for (const p of trackedPorts) p.close();
+		},
+	};
+}
+
+function readWorkerAsset(url: string): ArrayBuffer | null {
+	const m = url.match(/\/((?:cmap-(?:gb1|cns1|japan1|korea1)|font-\d+)\.bin)$/);
+	if (!m) return null;
+	try {
+		const b = readFileSync(new URL(`assets/${m[1]}`, dir));
+		return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+	} catch {
+		return null;
+	}
+}
+
+test("built raster-worker re-registers lazy loader after open trap, drops poisoned instance after 404 on reset, and suppresses repeated asset throws", async () => {
+	const cjkPdf = buildCjkAndLazyFontPdf();
+	const rangeReply = (headers: Record<string, string>) => {
+		const m = headers.Range?.match(/^bytes=(\d+)-(\d+)$/);
+		if (!m) return { status: 200, response: cjkPdf.slice().buffer };
+		const s = Number(m[1]);
+		const e = Math.min(cjkPdf.length - 1, Number(m[2]));
+		return { status: 206, response: cjkPdf.slice(s, e + 1).buffer };
+	};
+
+	// 1. Open-trap recovery (startOver): trap once on first FPDF_LoadCustomDocument (export "fb"), then succeed with full CJK lazy loading.
+	{
+		let trappedOnce = false;
+		const w = loadBuiltRasterWorker({
+			onFetch: async (url) => {
+				if (url.endsWith("/doc.pdf")) {
+					return {
+						ok: true,
+						status: 200,
+						headers: new Headers({ "Content-Type": "application/pdf" }),
+						arrayBuffer: async () => cjkPdf.slice().buffer,
+						blob: async () => new w.SyncBlob([cjkPdf]),
+					};
+				}
+				return {
+					ok: true,
+					status: 200,
+					headers: new Headers({ "Content-Type": "application/wasm" }),
+					arrayBuffer: async () => wasm.slice().buffer,
+				};
+			},
+			onXhr: (url, headers) => {
+				if (url.endsWith("/doc.pdf")) return rangeReply(headers);
+				const body = readWorkerAsset(url);
+				return body ? { status: 200, response: body } : { status: 404, response: null };
+			},
+			onInstantiate: async (src, imports, real, count) => {
+				const res = await real(src as BufferSource, imports);
+				const inst = "instance" in res ? res.instance : res;
+				if (count === 1) {
+					const origExports = inst.exports as Record<string, unknown>;
+					const origOpen = origExports.fb as (...a: unknown[]) => unknown;
+					const wrappedExports: Record<string, unknown> = {
+						...origExports,
+						fb: (...args: unknown[]) => {
+							if (!trappedOnce) {
+								trappedOnce = true;
+								throw new WebAssembly.RuntimeError("unreachable");
+							}
+							return origOpen(...args);
+						},
+					};
+					return "instance" in res
+						? { module: res.module, instance: { exports: wrappedExports as WebAssembly.Exports } as WebAssembly.Instance }
+						: ({ exports: wrappedExports as WebAssembly.Exports } as WebAssembly.Instance);
+				}
+				return res;
+			},
+		});
+		const ch = new MessageChannel();
+		const portMsgs: Record<string, unknown>[] = [];
+		ch.port2.onmessage = (ev) => portMsgs.push(ev.data as Record<string, unknown>);
+		const waitPort = (t: string) =>
+			new Promise<Record<string, unknown>>((resolve, reject) => {
+				const deadline = Date.now() + 5000;
+				const tick = () => {
+					const hit = portMsgs.find((m) => m.t === t);
+					if (hit) return resolve(hit);
+					if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${t}; saw ${JSON.stringify(portMsgs)}`));
+					setTimeout(tick, 5);
+				};
+				tick();
+			});
+		w.sendToWorker({
+			t: "init",
+			source: { kind: "url", url: "https://example.test/doc.pdf", length: cjkPdf.length, credentials: "same-origin" },
+			port: ch.port1,
+			wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+			modernWasm: true,
+			sizes: { all: true },
+		});
+		try {
+			await waitPort("opened");
+			assert.equal(trappedOnce, true, "simulated open trap must have fired");
+			assert.equal(w.getInstances(), 2, "startOver must have spawned a second WASM instance");
+			ch.port2.postMessage({ t: "text", id: 1, page: 0, images: false, meta: false });
+			const textMsg = await waitPort("text");
+			const decoded = Array.from(textMsg.codes as Uint32Array, (cp) => String.fromCodePoint(cp)).join("");
+			assert.match(decoded, /中文/, "restarted modern worker after open trap must still lazy-load GB1 CMap");
+			assert.match(decoded, /日本語/, "restarted modern worker after open trap must still lazy-load Japan1 CMap");
+		} finally {
+			ch.port2.close();
+			w.close();
+		}
+	}
+
+	// 2. Temporary 404 -> tile marked degraded -> reset drops poisoned instance -> restored 200 succeeds with full CJK text & non-degraded tile.
+	//    Also verifies XHR throw is suppressed after 1 attempt per asset key.
+	{
+		let mode: "404" | "ok" | "throw" = "404";
+		const assetHits: string[] = [];
+		const w = loadBuiltRasterWorker({
+			onXhr: (url) => {
+				assetHits.push(url);
+				if (mode === "throw") return "throw";
+				if (mode === "404") return { status: 404, response: null };
+				const body = readWorkerAsset(url);
+				return body ? { status: 200, response: body } : { status: 404, response: null };
+			},
+		});
+		const openSession = async () => {
+			const ch = new MessageChannel();
+			const portMsgs: Record<string, unknown>[] = [];
+			ch.port2.onmessage = (ev) => portMsgs.push(ev.data as Record<string, unknown>);
+			const waitPort = (t: string) =>
+				new Promise<Record<string, unknown>>((resolve, reject) => {
+					const deadline = Date.now() + 5000;
+					const tick = () => {
+						const hit = portMsgs.find((m) => m.t === t);
+						if (hit) return resolve(hit);
+						if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${t}; saw ${JSON.stringify(portMsgs)}`));
+						setTimeout(tick, 5);
+					};
+					tick();
+				});
+			w.sendToWorker({
+				t: "init",
+				source: { kind: "blob", blob: new w.SyncBlob([cjkPdf]) },
+				port: ch.port1,
+				wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+				modernWasm: true,
+				sizes: { all: true },
+			});
+			await waitPort("opened");
+			ch.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			const tile = await waitPort("tile");
+			ch.port2.postMessage({ t: "text", id: 2, page: 0, images: false, meta: false });
+			const text = await waitPort("text");
+			ch.port2.close();
+			return {
+				tile,
+				decoded: Array.from(text.codes as Uint32Array, (cp) => String.fromCodePoint(cp)).join(""),
+			};
+		};
+
+		try {
+			const first = await openSession();
+			assert.equal(first.tile.degraded, true, "tile rendered with missing lazy assets must be flagged degraded so TileCache skips it");
+			assert.doesNotMatch(first.decoded, /中文/);
+
+			w.sendToWorker({ t: "reset", token: 1 });
+			await w.waitForHost((m) => m.t === "reset-done" && m.token === 1);
+
+			mode = "ok";
+			const second = await openSession();
+			assert.equal(w.getInstances(), 2, "reset after lazy asset failure must drop poisoned WASM instance rather than recycling it");
+			assert.equal(second.tile.degraded, undefined, "recovered render must not be flagged degraded");
+			assert.match(second.decoded, /中文/);
+			assert.match(second.decoded, /繁體/);
+			assert.match(second.decoded, /日本語/);
+			assert.match(second.decoded, /한국어/);
+		} finally {
+			w.close();
+		}
+
+		// Verify XHR exception records terminal failure and does not loop on repeated lookups
+		const throwHits: string[] = [];
+		const w2 = loadBuiltRasterWorker({
+			onXhr: (url) => {
+				throwHits.push(url);
+				return "throw";
+			},
+		});
+		const ch3 = new MessageChannel();
+		try {
+			const msgs3: Record<string, unknown>[] = [];
+			ch3.port2.onmessage = (ev) => msgs3.push(ev.data as Record<string, unknown>);
+			w2.sendToWorker({
+				t: "init",
+				source: { kind: "blob", blob: new w2.SyncBlob([cjkPdf]) },
+				port: ch3.port1,
+				wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+				modernWasm: true,
+				sizes: { all: true },
+			});
+			await new Promise<void>((r) => {
+				const tick = () => (msgs3.some((m) => m.t === "opened") ? r() : setTimeout(tick, 5));
+				tick();
+			});
+			ch3.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			ch3.port2.postMessage({ t: "tile", id: 2, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			await new Promise<void>((r) => {
+				const tick = () => (msgs3.filter((m) => m.t === "tile").length >= 2 ? r() : setTimeout(tick, 5));
+				tick();
+			});
+			const font9Hits = throwHits.filter((u) => u.endsWith("/font-9.bin")).length;
+			assert.equal(font9Hits, 1, `throwing XHR must be suppressed after 1 attempt per asset key, saw ${font9Hits}`);
+		} finally {
+			ch3.port2.close();
+			w2.close();
+		}
+	}
 });

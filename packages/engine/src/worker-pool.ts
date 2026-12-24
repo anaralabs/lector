@@ -1,7 +1,22 @@
 // Single-use standby pool for fresh, never-used workers (at most one per kind).
 // Workers here have never opened a document; once claimed they belong permanently to that viewer.
 
+import type { PdfiumAssets } from "./protocol";
 import type { CreateWorker, WorkerType } from "./worker-start";
+
+export function resolvePdfiumAssets(assets: PdfiumAssets | undefined, wasmUrl: string, baseHref = location.href): PdfiumAssets | undefined {
+	if (!assets) {
+		try {
+			return new URL("pdfium-assets/", wasmUrl).href;
+		} catch {
+			return undefined;
+		}
+	}
+	if (typeof assets === "string") return new URL(assets, baseHref).href;
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(assets)) out[k] = new URL(v, baseHref).href;
+	return out;
+}
 
 export type WorkerKind = "raster" | "core";
 

@@ -300,14 +300,14 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			}
 			finishMemory();
 			if (bitmap) {
-				send({ t: "tile", id: msg.id, bitmap, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
+				send({ t: "tile", id: msg.id, bitmap, baked: true, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
 			}
-			send({ t: "tile", id: msg.id, buf, baked: true, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
+			send({ t: "tile", id: msg.id, buf, baked: true, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
 		finishMemory();
-		send({ t: "tile", id: msg.id, buf, w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "tile", id: msg.id, buf, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		// the trapped instance is discarded whole: calling into it again could trap over the original error
 		trapped = !!trapKind(err);
@@ -1063,8 +1063,8 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 		destBuf = 0;
 		pause = 0;
 		try {
-			P = await loadPdfium(wasmUrl, wasmModule);
-			P.PDFiumExt_Init();
+			P = await loadPdfium(wasmUrl, wasmModule, pdfiumJsUrl, undefined, undefined, modernWasm);
+			initPdfiumInstance(P, modernWasm);
 		} catch (err) {
 			console.error(err);
 			if (isOutOfMemory(err)) failure.trap = "oom";
@@ -1143,14 +1143,14 @@ async function renderEagerTile(job: EagerJob) {
 			}
 			finishMemory();
 			if (bitmap) {
-				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
+				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
 			}
-			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
+			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
 		finishMemory();
-		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		trapped = !!trapKind(err);
 		throw err;
@@ -1402,8 +1402,9 @@ let modernWasm = false;
 let pdfiumAssets: PdfiumAssets | undefined;
 /** worker-local cache of fetched lazy asset bytes, keyed by resolved URL */
 const assetBytesCache = new Map<string, Uint8Array>();
-/** lazy asset keys that failed during the current document session (cleared on open/reset/recover so later opens can retry) */
+/** lazy asset keys that failed in this WASM instance (if non-empty, renders are marked `degraded` so persistent TileCache skips them and `reset` drops the instance instead of recycling poisoned native CMap/font state) */
 const failedAssets = new Set<string>();
+let instanceHasAssetFailure = false;
 
 const CMAP_ASSET_NAMES: Record<number, string> = {
 	1: "cmap-gb1",
@@ -1411,6 +1412,14 @@ const CMAP_ASSET_NAMES: Record<number, string> = {
 	3: "cmap-japan1",
 	4: "cmap-korea1",
 };
+
+function defaultPdfiumAssets(url: string): string | undefined {
+	try {
+		return new URL("pdfium-assets/", url).href;
+	} catch {
+		return undefined;
+	}
+}
 
 function resolveAssetUrl(key: string): string | null {
 	if (!pdfiumAssets) return null;
@@ -1447,6 +1456,7 @@ function isModernPdfium(instance: Pdfium): instance is ModernPdfium {
 }
 
 function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
+	instanceHasAssetFailure = false;
 	if (modern && isModernPdfium(instance)) {
 		const em = instance.pdfium as unknown as {
 			HEAPU8: Uint8Array;
@@ -1454,16 +1464,23 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 			wasmExports: { malloc: (n: number) => number; free: (p: number) => void };
 		};
 		const loaderPtr = em.addFunction((kind: number, id: number) => {
+			const key = kind === 1 ? `font-${id}` : kind === 2 ? CMAP_ASSET_NAMES[id] : undefined;
+			if (!key || failedAssets.has(key)) return 0;
+			const recordFailure = () => {
+				failedAssets.add(key);
+				instanceHasAssetFailure = true;
+			};
 			try {
-				const key = kind === 1 ? `font-${id}` : kind === 2 ? CMAP_ASSET_NAMES[id] : undefined;
-				if (!key || failedAssets.has(key)) return 0;
 				const bytes = fetchLazyAssetSync(key);
 				if (!bytes || bytes.byteLength === 0) {
-					failedAssets.add(key);
+					recordFailure();
 					return 0;
 				}
 				const ptr = em.wasmExports.malloc(bytes.byteLength);
-				if (!ptr) return 0;
+				if (!ptr) {
+					recordFailure();
+					return 0;
+				}
 				try {
 					em.HEAPU8.set(bytes, ptr);
 					if (kind === 1) {
@@ -1471,12 +1488,17 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 						return 1;
 					}
 					const ok = instance.AnaraExt_RegisterCMapPack(id, ptr, bytes.byteLength);
-					if (!ok) failedAssets.add(key);
+					if (!ok) {
+						const url = resolveAssetUrl(key);
+						if (url) assetBytesCache.delete(url);
+						recordFailure();
+					}
 					return ok;
 				} finally {
 					em.wasmExports.free(ptr);
 				}
 			} catch {
+				recordFailure();
 				return 0;
 			}
 		}, "iii");
@@ -1660,7 +1682,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	wasmUrl = msg.wasmUrl;
 	pdfiumJsUrl = msg.pdfiumJsUrl;
 	modernWasm = !!msg.modernWasm && !msg.pdfiumJsUrl;
-	pdfiumAssets = msg.pdfiumAssets;
+	pdfiumAssets = modernWasm ? (msg.pdfiumAssets ?? defaultPdfiumAssets(msg.wasmUrl)) : undefined;
 	failedAssets.clear();
 	try {
 		const t0 = performance.now();
@@ -1807,11 +1829,19 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			inverses.clear();
 			noteIcons.clear();
 			imageBoxes.clear();
+			const hadAssetFailure = instanceHasAssetFailure;
 			failedAssets.clear();
+			instanceHasAssetFailure = false;
 			rangeRead = cancelled = false;
 			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
-			if (P && !memoryCap)
+			if (hadAssetFailure) {
+				// Native CPDF_FontGlobals caches failed CMap attempts (`attempted=true` + empty CPDF_CMap);
+				// drop the poisoned WASM instance so the next document starts clean and retries the fetch.
+				P = undefined as unknown as Pdfium;
+				warmed = null;
+			} else if (P && !memoryCap) {
 				warmed = { wasmUrl, pdfiumJsUrl, modernWasm, ready: Promise.resolve(P), budget: { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS } };
+			}
 			resetDepth--;
 			self.postMessage({ t: "reset-done", token });
 		});
@@ -1869,7 +1899,7 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		wasmUrl = url;
 		pdfiumJsUrl = jsUrl;
 		modernWasm = useModern;
-		pdfiumAssets = m.pdfiumAssets;
+		pdfiumAssets = useModern ? (m.pdfiumAssets ?? defaultPdfiumAssets(url)) : undefined;
 		const budget: WasmFetchBudget = { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
 		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }, undefined, useModern).then((instance) => {
 			initPdfiumInstance(instance, useModern);
