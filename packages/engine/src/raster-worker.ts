@@ -1547,6 +1547,58 @@ interface WarmedPdfium {
 /** PDFium pre-instantiated during standby warmup before any document arrived */
 let warmed: WarmedPdfium | null = null;
 
+// A one-point rectangle. Keep the xref byte offsets and 20-byte entries intact.
+const WARMUP_PDF = new TextEncoder().encode(`%PDF-1.4
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Count 1/Kids[3 0 R]>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 64 64]/Resources<<>>/Contents 4 0 R>>
+endobj
+4 0 obj
+<</Length 13>>
+stream
+0 0 1 1 re f
+endstream
+endobj
+xref
+0 5
+0000000000 65535 f\r
+0000000009 00000 n\r
+0000000054 00000 n\r
+0000000105 00000 n\r
+0000000197 00000 n\r
+trailer
+<</Size 5/Root 1 0 R>>
+startxref
+257
+%%EOF
+`);
+
+/** Exercise the first open and render while idle. Only the reusable worker
+ * callbacks survive; the page and document never enter the viewer caches. */
+function primeRenderer() {
+	fileLen = WARMUP_PDF.length;
+	cache = new BlockCache(fileLen, { size: () => fileLen, fetch: () => WARMUP_PDF });
+	ensureFileAccess();
+	const warmDoc = P.FPDF_LoadCustomDocument(fileAccess, "");
+	if (!warmDoc) return;
+	const page = P.FPDF_LoadPage(warmDoc, 0);
+	const bitmap = page && P.FPDFBitmap_Create(64, 64, 1);
+	if (bitmap) {
+		P.FPDFBitmap_FillRect(bitmap, 0, 0, 64, 64, 0xffffffff);
+		sliceEnd = Number.POSITIVE_INFINITY;
+		P.FPDF_RenderPageBitmap_Start(bitmap, page, 0, 0, 64, 64, 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER, pauseStruct());
+		P.FPDF_RenderPage_Close(page);
+		P.FPDFBitmap_Destroy(bitmap);
+	}
+	if (page) P.FPDF_ClosePage(page);
+	P.FPDF_CloseDocument(warmDoc);
+}
+
 /** The JS build's exports stand in for a wasm instance; the glue only reads `exports`. */
 async function instantiatePdfiumJs(url: string, imports: WebAssembly.Imports): Promise<WebAssembly.Instance> {
 	// the glue builds its abort errors from WebAssembly.RuntimeError
@@ -1934,8 +1986,26 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 		modernWasm = useModern;
 		pdfiumAssets = useModern ? (m.pdfiumAssets ?? defaultPdfiumAssets(url)) : undefined;
 		const budget: WasmFetchBudget = { onlineWaitMs: ONLINE_WAIT_MS, attemptsLeft: WASM_FETCH_ATTEMPTS };
+		const epoch = activeEpoch;
 		const ready = loadPdfium(url, m.module, jsUrl, { signal: newWasmFetchSignal(), budget }, undefined, useModern).then((instance) => {
 			initPdfiumInstance(instance, useModern);
+			// A claim may have arrived while compiling, even before open attaches its port.
+			if (!jsUrl && !port && epoch === activeEpoch && warmed?.ready === ready) {
+				P = instance;
+				try {
+					primeRenderer();
+				} catch {
+					// Never reuse a possibly trapped instance. A later open can load normally.
+					warmed = null;
+					P = undefined as unknown as Pdfium;
+					pause = fileAccess = 0;
+					failedAssets.clear();
+					instanceHasAssetFailure = false;
+				} finally {
+					fileLen = 0;
+					cache = readFailure = null;
+				}
+			}
 			return instance;
 		});
 		ready.catch(() => {});

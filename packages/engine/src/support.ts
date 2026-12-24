@@ -58,6 +58,19 @@ export function supportsModernWasm(): boolean {
 	}
 }
 
+function supportsPdfiumWasm(): boolean {
+	try {
+		if (typeof WebAssembly !== "object" || typeof WebAssembly.instantiate !== "function" || typeof WebAssembly.validate !== "function") return false;
+		// (module (memory 1) (func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0))))
+		return WebAssembly.validate(new Uint8Array([
+			0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1,
+			10, 14, 1, 12, 0, 65, 0, 65, 0, 65, 0, 252, 10, 0, 0, 11,
+		]));
+	} catch {
+		return false;
+	}
+}
+
 function moduleWorkers(): boolean {
 	if (typeof Worker === "undefined") return false;
 	// The options dictionary is read before the URL is parsed, so an invalid
@@ -112,7 +125,7 @@ export function getEngineSupport(): EngineSupport {
 	if (cached) return cached;
 	const missing: EngineFeature[] = [];
 	const hasDom = typeof document !== "undefined";
-	const pdfium = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function" ? "wasm" : "js";
+	const pdfium = supportsPdfiumWasm() ? "wasm" : "js";
 	const modernWasm = pdfium === "wasm" && supportsModernWasm();
 	if (typeof Worker === "undefined") missing.push("workers");
 	if (typeof MessageChannel === "undefined") missing.push("message-channel");

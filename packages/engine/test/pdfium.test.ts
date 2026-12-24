@@ -35,3 +35,22 @@ test("the glue wraps every used function", () => {
 	for (const name of manifest.api) assert.match(glue, new RegExp(`^ {4}${name}: \\[`, "m"), name);
 	assert.doesNotMatch(glue, /new URL\('pdfium\.wasm'/);
 });
+
+test("the trimmed wasm validates and copies memory without a JS import while glue stays compatible with stock wasm", () => {
+	assert.ok(WebAssembly.validate(wasm));
+	const imports = WebAssembly.Module.imports(new WebAssembly.Module(wasm));
+	assert.ok(!imports.some(({ name }) => name === "_emscripten_memcpy_js"));
+	assert.ok(readFileSync(new URL("pdfium.js", dir), "utf8").includes("_emscripten_memcpy_js"));
+});
+
+test("PDFium falls back to JS when WebAssembly lacks memory.copy", async (t) => {
+	const validate = WebAssembly.validate;
+	let checked = false;
+	t.mock.method(WebAssembly, "validate", (probe: Uint8Array) => {
+		checked = validate(probe) && Buffer.from(probe).includes(Buffer.from([0xfc, 10, 0, 0]));
+		return false;
+	});
+	const { getEngineSupport } = await import("../src/support.ts");
+	assert.equal(getEngineSupport().pdfium, "js");
+	assert.ok(checked);
+});
