@@ -1560,8 +1560,12 @@ export class ViewerCore {
 		this.zoomChanged(discrete);
 	}
 
+	private recentZoom(now: number) {
+		return now - this.lastZoomChange < ZOOM_SETTLE_MS;
+	}
+
 	private zooming(now: number) {
-		return !this.zoomLanded && now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		return !this.zoomLanded && this.recentZoom(now);
 	}
 
 	private zoomChanged(step = false) {
@@ -1595,7 +1599,7 @@ export class ViewerCore {
 	private panBy(dx: number, dy: number) {
 		this.pendingFraction = null;
 		if (dy !== 0) this.scrollDir = Math.sign(dy);
-		if (this.painted && (dx !== 0 || dy !== 0) && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+		if (this.painted && (dx !== 0 || dy !== 0) && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.recentZoom(performance.now()))) {
 			this.sharpWait = null;
 		}
 		this.cam.x += dx / this.cam.zoom;
@@ -1674,8 +1678,9 @@ export class ViewerCore {
 				if (msg.phase === "start") this.gestureZoom = this.cam.zoom;
 				else if (msg.phase === "change" && this.gestureZoom !== null) this.userZoom(this.gestureZoom * msg.scale, msg.x, msg.y);
 				else {
+					const active = this.gestureZoom !== null;
 					this.gestureZoom = null;
-					if (msg.phase === "end") this.landZoom();
+					if (msg.phase === "end" && active) this.landZoom();
 				}
 				if (hadFlight) this.replanNow();
 				return;
@@ -2171,7 +2176,7 @@ export class ViewerCore {
 				const fraction = Math.max(0, Math.min(1, cmd.fraction));
 				this.cam.y = fraction * Math.max(0, this.docH - viewH);
 				if (this.cam.y !== prevY) this.scrollDir = Math.sign(this.cam.y - prevY);
-				if (this.painted && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.zooming(performance.now()))) {
+				if (this.painted && this.sharpWait && (this.sharpWait.cause !== "zoom" || !this.recentZoom(performance.now()))) {
 					this.sharpWait = null;
 				}
 				this.clampCamera();
@@ -3871,7 +3876,7 @@ export class ViewerCore {
 		const S = cam.zoom * this.motionDpr(now);
 		const zooming = !flight && this.zooming(now);
 		// Even a single step defers offscreen work. A late rAF timestamp can precede the timer.
-		const recentZoom = now - this.lastZoomChange < ZOOM_SETTLE_MS;
+		const recentZoom = this.recentZoom(now);
 		if (recentZoom && !flight && !this.settleTimer) this.requestFrame();
 		const adaptive = this.adaptive;
 		const moving = this.moving(now);

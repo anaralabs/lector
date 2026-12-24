@@ -230,3 +230,53 @@ test("lifting all fingers ends a touch pinch immediately, while a 1-finger pan t
 		}
 	}
 });
+
+test("an unmatched gestureend does not settle a ctrl+wheel zoom, and panning right after gestureend keeps zoom sharp reporting", () => {
+	// 1. Stray gestureend without an active gesture must not land a ctrl+wheel zoom mid-gesture.
+	{
+		const h = harness("webgl2");
+		try {
+			const from = h.asked.length;
+			for (let i = 0; i < 5; i++) {
+				h.wheel();
+				if (i === 1) {
+					h.advance(20);
+					h.input({ type: "gesture", phase: "end", x: 400, y: 300, scale: 1 });
+					h.advance(60);
+				} else if (i < 4) {
+					h.advance(80);
+				}
+			}
+			const during = h.asked.slice(from).filter((m) => !onPyramid(m.scale));
+			assert.deepEqual(during.map((m) => m.scale), [], "stray gestureend must not trigger mid-gesture exact tiles");
+			assert.deepEqual(h.zoomSharp(), [], "stray gestureend must not emit premature sharp");
+			h.advance(400);
+			assert.equal(h.zoomSharp().length, 1);
+		} finally {
+			h.done();
+		}
+	}
+	// 2. Wheel pan right after gestureend (before exact tiles arrive) must not drop the zoom sharp event.
+	{
+		const h = harness("webgl2");
+		try {
+			h.input({ type: "gesture", phase: "start", x: 400, y: 300, scale: 1 });
+			h.input({ type: "gesture", phase: "change", x: 400, y: 300, scale: 1.08 });
+			h.advance(FRAME);
+			h.input({ type: "gesture", phase: "change", x: 400, y: 300, scale: 1.247 });
+			h.advance(FRAME);
+			h.input({ type: "gesture", phase: "end", x: 400, y: 300, scale: 1.247 });
+			// Pan arrives 8 ms after gestureend, before the landed frame finishes sharpening.
+			h.input({ type: "wheel", x: 400, y: 300, dx: 0, dy: 22, ctrl: false, mode: 0 });
+			for (let i = 0; i < 6; i++) {
+				h.advance(FRAME);
+				h.input({ type: "wheel", x: 400, y: 300, dx: 0, dy: 22, ctrl: false, mode: 0 });
+			}
+			h.advance(400);
+			assert.ok(h.isExact());
+			assert.equal(h.zoomSharp().length, 1, "post-gestureend pan must preserve the pending zoom sharp event");
+		} finally {
+			h.done();
+		}
+	}
+});
