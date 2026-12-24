@@ -655,11 +655,44 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 				const tick = () => (msgs3.filter((m) => m.t === "tile").length >= 2 ? r() : setTimeout(tick, 5));
 				tick();
 			});
-			const font9Hits = throwHits.filter((u) => u.endsWith("/font-9.bin")).length;
-			assert.equal(font9Hits, 1, `throwing XHR must be suppressed after 1 attempt per asset key, saw ${font9Hits}`);
+		const font9Hits = throwHits.filter((u) => u.endsWith("/font-9.bin")).length;
+		assert.equal(font9Hits, 1, `throwing XHR must be suppressed after 1 attempt per asset key, saw ${font9Hits}`);
 		} finally {
 			ch3.port2.close();
 			w2.close();
+		}
+
+		// Verify 200-OK SPA HTML fallback for font assets is rejected and marks tiles degraded
+		const htmlBytes = new TextEncoder().encode("<!doctype html><html><body>SPA fallback</body></html>");
+		const wHtml = loadBuiltRasterWorker({
+			onXhr: () => ({ status: 200, response: htmlBytes.slice().buffer }),
+		});
+		const chHtml = new MessageChannel();
+		try {
+			const msgsHtml: Record<string, unknown>[] = [];
+			chHtml.port2.onmessage = (ev) => msgsHtml.push(ev.data as Record<string, unknown>);
+			wHtml.sendToWorker({
+				t: "init",
+				source: { kind: "blob", blob: new wHtml.SyncBlob([cjkPdf]) },
+				port: chHtml.port1,
+				wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+				modernWasm: true,
+				sizes: { all: true },
+			});
+			await new Promise<void>((r) => {
+				const tick = () => (msgsHtml.some((m) => m.t === "opened") ? r() : setTimeout(tick, 5));
+				tick();
+			});
+			chHtml.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			await new Promise<void>((r) => {
+				const tick = () => (msgsHtml.some((m) => m.t === "tile") ? r() : setTimeout(tick, 5));
+				tick();
+			});
+			const htmlTile = msgsHtml.find((m) => m.t === "tile")!;
+			assert.equal(htmlTile.degraded, true, "200-OK HTML fallback returned for font asset must be rejected and mark tile degraded");
+		} finally {
+			chHtml.port2.close();
+			wHtml.close();
 		}
 	}
 });

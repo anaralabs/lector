@@ -2,6 +2,11 @@ name: Build custom PDFium modern WASM
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_manifest_change:
+        description: "Allow pdfium-modern.json hash changes (set true when intentionally upgrading upstream PDFium/emsdk)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -31,11 +36,16 @@ jobs:
       - name: Build pdfium-modern.wasm and lazy assets
         run: bash packages/engine/scripts/build-pdfium-modern.sh /tmp/pdfium-modern-build
 
-      - name: Verify manifest and unit tests
+      - name: Build engine package and verify manifest and unit tests
         working-directory: packages/engine
         run: |
+          pnpm run build
           node --experimental-strip-types --no-warnings --test test/pdfium-modern.test.ts
-          diff -u /tmp/committed-pdfium-modern.json src/pdfium/pdfium-modern.json || true
+          if [ "${{ inputs.allow_manifest_change }}" = "true" ]; then
+            diff -u /tmp/committed-pdfium-modern.json src/pdfium/pdfium-modern.json || true
+          else
+            diff -u /tmp/committed-pdfium-modern.json src/pdfium/pdfium-modern.json
+          fi
 
       - name: Upload built artifacts
         uses: actions/upload-artifact@v4

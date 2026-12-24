@@ -1455,6 +1455,11 @@ function isModernPdfium(instance: Pdfium): instance is ModernPdfium {
 	return typeof (instance as Partial<ModernPdfium>).AnaraExt_SetAssetLoader === "function";
 }
 
+function isValidFontAsset(bytes: Uint8Array): boolean {
+	// Embedded Foxit fallback fonts are CFF (`01 00 04 ...`) or Type 1 PFB (`80 01 ...`), never HTML/text.
+	return bytes.byteLength >= 4 && ((bytes[0] === 0x01 && bytes[1] === 0x00) || (bytes[0] === 0x80 && bytes[1] === 0x01));
+}
+
 function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 	instanceHasAssetFailure = false;
 	if (modern && isModernPdfium(instance)) {
@@ -1472,7 +1477,9 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 			};
 			try {
 				const bytes = fetchLazyAssetSync(key);
-				if (!bytes || bytes.byteLength === 0) {
+				if (!bytes || bytes.byteLength === 0 || (kind === 1 && !isValidFontAsset(bytes))) {
+					const url = resolveAssetUrl(key);
+					if (url) assetBytesCache.delete(url);
 					recordFailure();
 					return 0;
 				}
