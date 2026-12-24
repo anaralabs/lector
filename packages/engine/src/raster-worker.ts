@@ -300,14 +300,14 @@ async function renderTile(msg: Extract<ToRaster, { t: "tile" }>) {
 			}
 			finishMemory();
 			if (bitmap) {
-				send({ t: "tile", id: msg.id, bitmap, baked: true, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
+				send({ t: "tile", id: msg.id, bitmap, baked: true, ...(tileDegraded() && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
 			}
-			send({ t: "tile", id: msg.id, buf, baked: true, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
+			send({ t: "tile", id: msg.id, buf, baked: true, ...(tileDegraded() && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
 		finishMemory();
-		send({ t: "tile", id: msg.id, buf, ...(failedAssets.size > 0 && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "tile", id: msg.id, buf, ...(tileDegraded() && { degraded: true }), w, h, ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		// the trapped instance is discarded whole: calling into it again could trap over the original error
 		trapped = !!trapKind(err);
@@ -1143,14 +1143,14 @@ async function renderEagerTile(job: EagerJob) {
 			}
 			finishMemory();
 			if (bitmap) {
-				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [bitmap]);
+				send({ t: "eager-tile", page: job.page, scale, w, h, bitmap, baked: true, bakeTag: job.bakeTag, ...(tileDegraded() && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [bitmap]);
 				return;
 			}
-			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
+			send({ t: "eager-tile", page: job.page, scale, w, h, buf, baked: true, bakeTag: job.bakeTag, ...(tileDegraded() && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
 			return;
 		}
 		finishMemory();
-		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ...(failedAssets.size > 0 && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
+		send({ t: "eager-tile", page: job.page, scale, w, h, buf, bakeTag: job.bakeTag, ...(tileDegraded() && { degraded: true }), ms: performance.now() - t0, ...heapStats() }, [buf]);
 	} catch (err) {
 		trapped = !!trapKind(err);
 		throw err;
@@ -1405,6 +1405,10 @@ const assetBytesCache = new Map<string, Uint8Array>();
 /** lazy asset keys that failed in this WASM instance (if non-empty, renders are marked `degraded` so persistent TileCache skips them and `reset` drops the instance instead of recycling poisoned native CMap/font state) */
 const failedAssets = new Set<string>();
 let instanceHasAssetFailure = false;
+/** true when a `modernWasm` worker fell back to legacy `pdfium.asm.js` after OOM (marks tiles `degraded` so they are never written into `modern:` TileCache keys) */
+let fellBackFromModern = false;
+
+const tileDegraded = () => failedAssets.size > 0 || fellBackFromModern;
 
 const CMAP_ASSET_NAMES: Record<number, string> = {
 	1: "cmap-gb1",
@@ -1576,6 +1580,7 @@ function loadPdfium(
 			if (!fetchOpts?.signal?.aborted && isOutOfMemory(err)) {
 				pdfiumJsUrl = fallbackJsUrl;
 				modernWasm = false;
+				fellBackFromModern = true;
 				wasmModule = undefined;
 				return loadPdfium(wasmUrl, undefined, fallbackJsUrl, fetchOpts, undefined, false);
 			}
@@ -1689,6 +1694,7 @@ async function open(msg: Extract<ToRaster, { t: "init" }>, epoch: number) {
 	wasmUrl = msg.wasmUrl;
 	pdfiumJsUrl = msg.pdfiumJsUrl;
 	modernWasm = !!msg.modernWasm && !msg.pdfiumJsUrl;
+	fellBackFromModern = false;
 	pdfiumAssets = modernWasm ? (msg.pdfiumAssets ?? defaultPdfiumAssets(msg.wasmUrl)) : undefined;
 	failedAssets.clear();
 	try {
@@ -1839,6 +1845,7 @@ self.onmessage = (ev: MessageEvent<ToRaster | null>) => {
 			const hadAssetFailure = instanceHasAssetFailure;
 			failedAssets.clear();
 			instanceHasAssetFailure = false;
+			fellBackFromModern = false;
 			rangeRead = cancelled = false;
 			pendingPassword = openedPassword = sizeHint = eagerConfig = undefined;
 			if (hadAssetFailure) {

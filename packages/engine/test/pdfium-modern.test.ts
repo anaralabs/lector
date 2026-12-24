@@ -662,10 +662,14 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 			w2.close();
 		}
 
-		// Verify 200-OK SPA HTML fallback for font assets is rejected and marks tiles degraded
+		// Verify 200-OK SPA HTML fallback for font-9.bin ONLY (all other assets valid!) is rejected and marks tiles degraded
 		const htmlBytes = new TextEncoder().encode("<!doctype html><html><body>SPA fallback</body></html>");
 		const wHtml = loadBuiltRasterWorker({
-			onXhr: () => ({ status: 200, response: htmlBytes.slice().buffer }),
+			onXhr: (url) => {
+				if (url.endsWith("/font-9.bin")) return { status: 200, response: htmlBytes.slice().buffer };
+				const body = readWorkerAsset(url);
+				return body ? { status: 200, response: body } : { status: 404, response: null };
+			},
 		});
 		const chHtml = new MessageChannel();
 		try {
@@ -689,10 +693,63 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 				tick();
 			});
 			const htmlTile = msgsHtml.find((m) => m.t === "tile")!;
-			assert.equal(htmlTile.degraded, true, "200-OK HTML fallback returned for font asset must be rejected and mark tile degraded");
+			assert.equal(htmlTile.degraded, true, "200-OK HTML fallback returned for font-9.bin alone must be rejected and mark tile degraded");
 		} finally {
 			chHtml.port2.close();
 			wHtml.close();
+		}
+
+		// Verify modernWasm lowMemory OOM fallback to legacy pdfium.asm.js opens cleanly and flags tiles degraded so `modern:` TileCache is never contaminated
+		const asmJsUrl = new URL("../dist/pdfium.asm.js", import.meta.url).href;
+		let oomAttempts = 0;
+		const wOom = loadBuiltRasterWorker({
+			onXhr: () => ({ status: 404, response: null }),
+			onInstantiate: async () => {
+				oomAttempts++;
+				throw new RangeError("WebAssembly.instantiate(): Out of memory");
+			},
+		});
+		const chOom = new MessageChannel();
+		try {
+			const msgsOom: Record<string, unknown>[] = [];
+			chOom.port2.onmessage = (ev) => msgsOom.push(ev.data as Record<string, unknown>);
+			wOom.sendToWorker({
+				t: "init",
+				source: { kind: "blob", blob: new wOom.SyncBlob([cjkPdf]) },
+				port: chOom.port1,
+				wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+				modernWasm: true,
+				lowMemory: true,
+				pdfiumFallbackJsUrl: asmJsUrl,
+				sizes: { all: true },
+			});
+			await new Promise<void>((resolve, reject) => {
+				const deadline = Date.now() + 10000;
+				const tick = () => {
+					if (msgsOom.some((m) => m.t === "opened")) return resolve();
+					const err = msgsOom.find((m) => m.t === "error");
+					if (err) return reject(new Error(`OOM fallback failed: ${JSON.stringify(err)}`));
+					if (Date.now() > deadline) return reject(new Error("timed out waiting for OOM fallback opened"));
+					setTimeout(tick, 10);
+				};
+				tick();
+			});
+			assert.ok(oomAttempts >= 5, `expected all lowMemory caps to OOM before asm.js fallback, saw ${oomAttempts}`);
+			chOom.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			await new Promise<void>((resolve, reject) => {
+				const deadline = Date.now() + 10000;
+				const tick = () => {
+					if (msgsOom.some((m) => m.t === "tile")) return resolve();
+					if (Date.now() > deadline) return reject(new Error("timed out waiting for asm.js fallback tile"));
+					setTimeout(tick, 10);
+				};
+				tick();
+			});
+			const oomTile = msgsOom.find((m) => m.t === "tile")!;
+			assert.equal(oomTile.degraded, true, "tiles rendered after modern->asm.js OOM fallback must be marked degraded so modern TileCache skips them");
+		} finally {
+			chOom.port2.close();
+			wOom.close();
 		}
 	}
 });
