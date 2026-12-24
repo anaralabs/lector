@@ -120,7 +120,9 @@ export class Canvas2DCompositor implements Compositor {
 	private scratch: Ctx | null = null;
 
 	// A transferred bitmap is materialised on first use (~0.3ms per tile); a 1x1 draw does it between frames.
+	// On a GPU canvas that draw would read the bitmap back into CPU memory instead.
 	warm(pixels: ImageBitmap) {
+		if (!this.cpu) return;
 		this.scratch ??= context2d(surface(1, 1));
 		this.scratch.drawImage(pixels, 0, 0, 1, 1);
 	}

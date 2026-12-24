@@ -24,6 +24,9 @@ files.set("/swap-classic.pdf", pdf({ pages: 30, bytes: 8 * MB + 512 * 1024, upda
 rewritten.set("/swap-classic.pdf", pdf({ pages: 32, bytes: 11 * MB, updates: 1 }));
 files.set("/swap-xrefstm.pdf", pdf({ pages: 40, bytes: 12 * MB, xrefStream: true, updates: 3 }));
 rewritten.set("/swap-xrefstm.pdf", pdf({ pages: 42, bytes: 15 * MB, xrefStream: true }));
+// rewritten in place too, but whole downloads are refused
+files.set("/swap-refused.pdf", files.get("/swap-classic.pdf")!);
+rewritten.set("/swap-refused.pdf", rewritten.get("/swap-classic.pdf")!);
 files.set("/preamble.pdf", pdf({ pages: 6, bytes: 600 * 1024, preamble: 4096 }));
 files.set("/preamble-big.pdf", pdf({ pages: 20, bytes: 9 * MB, xrefStream: true, preamble: 70000 }));
 files.set("/not-a-pdf.pdf", new TextEncoder().encode("Service unavailable\n".repeat(40)));
@@ -56,6 +59,7 @@ function sendPdf(req: IncomingMessage, res: ServerResponse, path: string) {
 	served.add(path);
 	const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
 	const headers = { "content-type": "application/pdf", "accept-ranges": "bytes", "cache-control": "no-store" };
+	if (!range && path === "/swap-refused.pdf") return res.writeHead(403).end();
 	if (!range) {
 		res.writeHead(200, { ...headers, "content-length": bytes.length });
 		return res.end(bytes);
@@ -145,4 +149,10 @@ test("bytes that are no PDF still fail as a parse error, with their shape", asyn
 	if (skip) return t.skip(skip);
 	const r = await open("/not-a-pdf.pdf");
 	assert.match(r.failed!, /^parse: /);
+});
+
+test("a file range reads could not parse fails as a fetch error when its whole download is refused", async (t) => {
+	if (skip) return t.skip(skip);
+	const r = await open("/swap-refused.pdf");
+	assert.equal(r.failed, "fetch: Could not read the document: HTTP 403");
 });

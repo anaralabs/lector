@@ -19,7 +19,7 @@ export async function resolve(s, c, n) {
 	}
 }
 export async function load(url, c, n) {
-	if (url.endsWith(".ts") && !url.includes("node_modules")) {
+	if (url.split("?")[0].endsWith(".ts") && !url.includes("node_modules")) {
 		const src = await readFile(fileURLToPath(url), "utf8");
 		const out = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
 		return { format: "module", source: out.outputText, shortCircuit: true };
@@ -101,13 +101,14 @@ class FakeElement extends EventTarget {
 	}
 }
 
+let touch = false;
 const gl = { getExtension: () => null, getParameter: () => "Test GPU", RENDERER: 0 };
 const emptyWasm = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 Object.assign(globalThis, {
 	location: { href: "http://localhost/" },
 	window: Object.assign(new EventTarget(), { devicePixelRatio: 2 }),
 	document: Object.assign(new EventTarget(), { visibilityState: "visible", createElement: () => new FakeElement() }),
-	matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+	matchMedia: (q: string) => Object.assign(new EventTarget(), { matches: touch && q.includes("coarse") }),
 	getComputedStyle: () => ({ position: "static" }),
 	Worker: FakeWorker,
 	PointerEvent: class {},
@@ -263,4 +264,43 @@ test("recycled workers get init right behind reset, and the reused canvas stays 
 	core.emit({ type: "resized", w: 800, h: 600 });
 	assert.deepEqual([style.width, style.visibility, seen], ["800px", "", ["resized"]]);
 	viewer.destroy();
+});
+
+test("canvas2d stays off the GPU once this page lost its context, until the browser restores one", async () => {
+	const cpu2d = async (compositor: "auto" | "canvas2d", events: object[] = []) => {
+		const { core } = await warm();
+		const viewer = await start(container(), new Uint8Array(8), { compositor });
+		await settle();
+		const { options } = core.sent("init")[0] as { options?: { cpu2d?: boolean } };
+		for (const e of events) core.emit(e);
+		viewer.destroy();
+		disposeWarmWorkers();
+		return options!.cpu2d;
+	};
+	assert.equal(await cpu2d("canvas2d"), false);
+	assert.equal(await cpu2d("auto", [{ type: "error", message: "lost", code: "gpu", phase: "render" }]), false);
+	assert.equal(await cpu2d("canvas2d"), true, "a host recovering with canvas2d must not open a GPU canvas again");
+	assert.equal(await cpu2d("auto", [{ type: "restored" }]), true);
+	assert.equal(await cpu2d("canvas2d"), false);
+});
+
+test("the first paint replenishes a standby pair for hosts that never warmed one, except on touch devices", async () => {
+	// The pool remembers earlier warmups and disposals, so this needs a page of its own.
+	const fresh = (await import(`../src/viewer.ts?unwarmed`)) as typeof import("../src/viewer.ts");
+	for (const [phone, spawned] of [[true, 0], [false, 2]] as const) {
+		touch = phone;
+		workers.length = 0;
+		const viewer = await fresh.createViewer(container() as unknown as HTMLElement, new Uint8Array(8), base);
+		const [core] = workers.filter((w) => w.name === "lector-compositor");
+		for (const w of [...workers]) w.emit({ t: "boot" });
+		await settle();
+		const before = workers.length;
+		core!.emit({ type: "ready", pages: [], layout: [], info: {}, complete: true });
+		core!.emit({ type: "painted", page: 0 });
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		assert.equal(workers.length - before, spawned, `touch ${phone}`);
+		viewer.destroy();
+	}
+	touch = false;
+	fresh.disposeWarmWorkers();
 });

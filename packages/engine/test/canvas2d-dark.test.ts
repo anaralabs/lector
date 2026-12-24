@@ -10,6 +10,7 @@ register(
 	)}`,
 );
 const { Canvas2DCompositor } = await import("../src/canvas2d.ts");
+const { createCompositor } = await import("../src/compositor.ts");
 const { ViewerCore } = await import("../src/core.ts");
 
 class FakePort {
@@ -362,6 +363,28 @@ test("ViewerCore on canvas2d drops stale-bakeTag tiles on dark toggle, skips non
 		} finally {
 			toggleCore.dispose();
 		}
+	} finally {
+		env.restore();
+	}
+});
+
+test("2D tries the GPU first unless the caller asks for CPU memory or WebGL2 just failed, and only a CPU canvas warms bitmaps", () => {
+	const env = installFake2dGlobals();
+	try {
+		const make = (...args: [want: "canvas2d" | "webgl2", fallback: boolean, cpu2d?: boolean]) =>
+			createCompositor(new env.FakeOffscreenCanvas(8, 8) as unknown as OffscreenCanvas, args[0], args[1], undefined, args[2]) as InstanceType<typeof Canvas2DCompositor>;
+		// `auto` (fallback allowed) resolved to canvas2d, and a canvas2d the host pinned
+		assert.equal(make("canvas2d", true).cpu, false);
+		assert.equal(make("canvas2d", false).cpu, false);
+		assert.equal(make("canvas2d", false, true).cpu, true);
+		assert.equal(make("webgl2", true).cpu, true);
+		assert.throws(() => make("webgl2", false));
+
+		const bitmap = { width: 8, height: 8 } as unknown as ImageBitmap;
+		make("canvas2d", true).warm(bitmap);
+		assert.equal(env.counters.drawImage, 0, "no read-back of a GPU bitmap");
+		make("canvas2d", true, true).warm(bitmap);
+		assert.equal(env.counters.drawImage, 1);
 	} finally {
 		env.restore();
 	}

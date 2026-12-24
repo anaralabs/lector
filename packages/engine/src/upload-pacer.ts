@@ -23,7 +23,11 @@ const MIN_VSYNC_MS = 4;
 const MAX_VSYNC_MS = 34;
 const MAX_VSYNC_SAMPLE_MS = 40;
 const NON_CONTINUOUS_LATE_MS = 25;
+/** a frame asked for from idle can wait two vsyncs with nothing wrong (it just missed one): only a longer wait is late */
+const NON_CONTINUOUS_LATE_VSYNCS = 2.5;
 const BACKOFF_COOLDOWN_FRAMES = 4;
+/** on-time frames in a row that lift a backoff, back to the starting budget, without uploads to prove it */
+const CALM_FRAMES = 30;
 
 export interface UploadPacerOptions {
 	mainThread?: boolean;
@@ -41,6 +45,7 @@ export class UploadPacer {
 	private lastUploadBytes = 0;
 	private prevUploadBytes = 0;
 	private cooldown = 0;
+	private calm = 0;
 
 	constructor(opts: UploadPacerOptions = {}) {
 		const main = !!opts.mainThread;
@@ -63,12 +68,14 @@ export class UploadPacer {
 	/**
 	 * Whether another tile of `rank` (from `uploadRank`) and `tileBytes` fits in
 	 * this frame's upload budget. Always allows the first tile (`uploadedBytes === 0`)
-	 * so first paint and large single tiles never stall.
+	 * so first paint and large single tiles never stall. `jump`: the view landed
+	 * and stands still, so its tiles may go up to the largest budget at once.
 	 */
-	canUpload(rank: number, tileBytes: number, uploadedBytes: number, moving: boolean): boolean {
+	canUpload(rank: number, tileBytes: number, uploadedBytes: number, moving: boolean, jump = false): boolean {
 		if (uploadedBytes === 0) return true;
 		if (moving && rank >= 2) return false;
 		if (rank >= 3) return false;
+		if (jump && rank <= 1) return uploadedBytes + tileBytes <= UPLOAD_WORKER_MAX_BYTES;
 		const limit = moving ? Math.min(this.budget, this.initialBytes) : this.budget;
 		return uploadedBytes + tileBytes <= limit;
 	}
@@ -86,7 +93,7 @@ export class UploadPacer {
 	observeFrame(ms: number, continuous: boolean) {
 		if (!Number.isFinite(ms) || ms < 0) return;
 		const trigger = Math.max(this.lastUploadBytes, this.prevUploadBytes);
-		const lateLimit = continuous ? this.vsync * 1.5 : Math.max(this.vsync * 1.5, NON_CONTINUOUS_LATE_MS);
+		const lateLimit = continuous ? this.vsync * 1.5 : Math.max(this.vsync * NON_CONTINUOUS_LATE_VSYNCS, NON_CONTINUOUS_LATE_MS);
 		const late = ms > lateLimit;
 
 		if (continuous && ms <= MAX_VSYNC_SAMPLE_MS) {
@@ -95,6 +102,7 @@ export class UploadPacer {
 		}
 
 		if (late) {
+			this.calm = 0;
 			if (trigger > 0) {
 				const base = Math.min(this.budget, trigger);
 				this.budget = Math.max(this.minBytes, Math.floor(base / 2));
@@ -103,6 +111,12 @@ export class UploadPacer {
 				this.prevUploadBytes = 0;
 			}
 			return;
+		}
+
+		if (this.throttled && ++this.calm >= CALM_FRAMES) {
+			this.calm = 0;
+			this.cooldown = 0;
+			this.budget = Math.max(this.budget, this.initialBytes);
 		}
 
 		if (continuous && this.lastUploadBytes >= this.budget * 0.5) {

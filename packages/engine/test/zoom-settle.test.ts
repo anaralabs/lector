@@ -1,5 +1,6 @@
 // When a zoom counts as over: a pinch the browser reports the end of (Safari gesture events, touch) sharpens on the next
-// frame once the interaction ends, while ctrl+wheel / trackpad pinches keep the full 180 ms settle window so spaced inputs never thrash.
+// frame once the interaction ends, a steady ctrl+wheel / trackpad stream settles within a few of its own gaps, and spaced inputs keep the full 180 ms
+// window so they never thrash. Jumps land at rest: nothing is drawn or uploaded as if the camera were still moving.
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import { mock, test } from "node:test";
@@ -87,7 +88,10 @@ function harness(kind: "webgl2" | "2d", options: Record<string, unknown> = {}) {
 	return {
 		core,
 		asked,
+		events,
 		advance,
+		/** ms each `sharp` event of `cause` reports */
+		sharp: (cause: string) => events.flatMap((e) => (e.type === "sharp" && e.cause === cause ? [e.ms] : [])),
 		now: () => now,
 		input: (m: InputMsg) => core.handle(m),
 		wheel: (dy = -2) => core.handle({ type: "wheel", x: 400, y: 300, dx: 0, dy, ctrl: true, mode: 0 }),
@@ -105,9 +109,16 @@ function harness(kind: "webgl2" | "2d", options: Record<string, unknown> = {}) {
 /** half-octave steps (powers of sqrt 2): the only scales a moving zoom may ask for */
 const onPyramid = (scale: number) => Math.abs(Math.log2(scale) * 2 - Math.round(Math.log2(scale) * 2)) < 1e-2;
 
-test("a zoom without an end event keeps the 180 ms settle window so spaced inputs up to 170 ms never thrash exact tiles", () => {
-	for (const gap of [16, 50, 150, 170]) {
-		const h = harness("webgl2");
+test("a zoom without an end event settles after three of its slowest gaps on WebGL2, and spaced inputs up to 170 ms never thrash exact tiles", () => {
+	for (const [kind, gap, settle] of [
+		["webgl2", 16, 80],
+		["webgl2", 40, 120],
+		["webgl2", 50, 150],
+		["webgl2", 150, 180],
+		["webgl2", 170, 180],
+		["2d", 16, 180],
+	] as const) {
+		const h = harness(kind);
 		try {
 			const from = h.asked.length;
 			for (let i = 0; i < 6; i++) {
@@ -121,13 +132,29 @@ test("a zoom without an end event keeps the 180 ms settle window so spaced input
 			const last = h.now() - 1;
 			h.advance(400);
 			const rest = h.asked.find((m) => m.scale === h.exact())!.at - last;
-			assert.ok(rest >= 180 && rest <= 210, `exact tiles asked ${rest} ms after the last input`);
+			assert.ok(rest >= settle && rest <= settle + 35, `${kind}, inputs every ${gap} ms: exact tiles asked ${rest} ms after the last one`);
 			const sharp = h.zoomSharp();
 			assert.equal(sharp.length, 1, `one sharp per gesture, got ${sharp}`);
 			assert.ok(h.isExact());
 		} finally {
 			h.done();
 		}
+	}
+	// One slow gap keeps the full window for the rest of the zoom, however fast its other events come.
+	const h = harness("webgl2");
+	try {
+		h.wheel();
+		h.advance(16);
+		h.wheel();
+		h.advance(70);
+		const from = h.asked.length;
+		for (let i = 0; i < 4; i++) {
+			h.wheel();
+			h.advance(i % 2 ? 16 : 100);
+		}
+		assert.deepEqual(h.asked.slice(from).filter((m) => !onPyramid(m.scale)).map((m) => m.scale), []);
+	} finally {
+		h.done();
 	}
 });
 
@@ -281,5 +308,92 @@ test("an unmatched gestureend does not settle a ctrl+wheel zoom, and panning rig
 		} finally {
 			h.done();
 		}
+	}
+});
+
+test("zoom clicks 120 ms apart each render exactly at once; a held key stays on the pyramid", () => {
+	for (const [gap, exact] of [[120, true], [30, false]] as const) {
+		const h = harness("webgl2");
+		try {
+			let zoom = 1;
+			for (let i = 0; i < 5; i++) {
+				zoom *= 1.13;
+				h.core.command({ type: "zoom", zoom });
+				h.advance(FRAME);
+				if (i > 0) assert.equal(h.isExact(), exact, `step ${i} after ${gap} ms`);
+				h.advance(gap - FRAME);
+			}
+		} finally {
+			h.done();
+		}
+	}
+});
+
+test("a jump lands at rest on adaptive 2D: no 1x tiles, no wait for the motion or zoom settle", () => {
+	for (const animate of [false, true]) {
+		const h = harness("2d", { adaptive: true, initialZoom: 1.6 });
+		try {
+			const from = h.asked.length;
+			h.core.command({ type: "goto", page: 4, top: 100, animate });
+			h.advance(1200);
+			const sharp = h.sharp("jump");
+			assert.equal(sharp.length, 1, `one sharp per jump, got ${sharp}`);
+			assert.ok(sharp[0]! <= 4 * FRAME, `animate ${animate}: sharp ${sharp[0]} ms after landing`);
+			const at1x = Math.round((h.exact() / DPR) * 4096) / 4096;
+			assert.deepEqual(h.asked.slice(from).filter((m) => m.scale === at1x).map((m) => m.scale), [], "no throwaway 1x sharp tiles");
+		} finally {
+			h.done();
+		}
+	}
+});
+
+test("a jump that also zooms sharpens without the zoom settle window", () => {
+	const h = harness("webgl2");
+	try {
+		h.core.handle({ type: "gesture", phase: "start", x: 400, y: 300, scale: 1 });
+		h.core.handle({ type: "gesture", phase: "change", x: 400, y: 300, scale: 1.5 });
+		h.core.handle({ type: "gesture", phase: "end", x: 400, y: 300, scale: 1.5 });
+		h.advance(1000);
+		h.core.command({ type: "fit-width" });
+		h.advance(1000);
+		const core = h.core as unknown as { land(id: number, t: { cam: { x: number; y: number; zoom: number }; fit: boolean }, waitMs: number): void; cam: { x: number; y: number; zoom: number } };
+		core.land(0, { cam: { x: core.cam.x, y: 900, zoom: 1.37 }, fit: false }, 0);
+		h.advance(1000);
+		assert.equal(h.sharp("jump").length, 1);
+		assert.ok(h.sharp("jump")[0]! <= 4 * FRAME, `sharp ${h.sharp("jump")[0]} ms after landing`);
+	} finally {
+		h.done();
+	}
+});
+
+test("a main-thread WebGL2 jump uploads the whole view in one frame, while motion keeps the paced budget", () => {
+	const g = globalThis as Record<string, unknown>;
+	const prev = g.document;
+	g.document = {};
+	try {
+		const h = harness("webgl2", { initialZoom: 1.3 });
+		try {
+			const internal = h.core as unknown as { uploadPeak: number };
+			internal.uploadPeak = 0;
+			h.core.command({ type: "goto", page: 4, top: 100 });
+			h.advance(500);
+			assert.equal(h.sharp("jump").length, 1);
+			assert.ok(h.sharp("jump")[0]! <= 3 * FRAME, `sharp ${h.sharp("jump")[0]} ms after the jump`);
+			assert.ok(internal.uploadPeak > 2 * 1024 * 1024 && internal.uploadPeak <= 8 * 1024 * 1024, `peak ${internal.uploadPeak}`);
+			// Scrolling at the same scale never exceeds the 2 MiB motion budget.
+			let peak = 0;
+			for (let i = 0; i < 40; i++) {
+				internal.uploadPeak = 0;
+				h.input({ type: "wheel", x: 400, y: 300, dx: 0, dy: -60, ctrl: false, mode: 0 });
+				h.advance(FRAME);
+				peak = Math.max(peak, internal.uploadPeak);
+			}
+			assert.ok(peak > 0 && peak <= 2 * 1024 * 1024, `scroll peak ${peak}`);
+		} finally {
+			h.done();
+		}
+	} finally {
+		if (prev === undefined) delete g.document;
+		else g.document = prev;
 	}
 });
