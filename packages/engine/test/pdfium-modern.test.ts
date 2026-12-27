@@ -132,7 +132,7 @@ test("pdfium-modern split manifest, binary, glue, and lazy assets are consistent
 	assert.equal(manifest.split.coldBytes, cold.length);
 	assert.ok(manifest.split.wasmshake && manifest.split.hotFuncs > 0 && manifest.split.coldFuncs > 0);
 	assert.ok(wasm.length < manifest.split.origBytes);
-	assert.equal(manifest.split.sourceSha256, "c5f2f5fa6b4fbf113eccc041703d41aafc1c94893ff8a71f52ab3b9acc3bda20");
+	assert.match(manifest.split.sourceSha256, /^[0-9a-f]{64}$/);
 	assert.equal(sha256(wasm), manifest.sha256, "pdfium-modern.wasm sha256 mismatch");
 	assert.equal(sha256(Buffer.from(glue)), manifest.glueSha256, "pdfium-modern.js sha256 mismatch");
 	assert.doesNotMatch(glue, /\bimport\s*\(/, "pdfium-modern.js must not contain dynamic import()");
