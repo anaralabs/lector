@@ -178,12 +178,11 @@ function spawnBuiltRasterWorker(
 		RuntimeError: WebAssembly.RuntimeError,
 		validate: WebAssembly.validate.bind(WebAssembly),
 		compile: WebAssembly.compile.bind(WebAssembly),
-		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) => {
+		instantiate: (src: WebAssembly.Module, imports: WebAssembly.Imports = {}) => {
 			instantiations++;
-			return WebAssembly.instantiate(src as BufferSource, imports).then((result) => {
+			return WebAssembly.instantiate(src, imports).then((result) => {
 				if (!hooks?.wrapExports) return result;
-				const instance = { exports: hooks.wrapExports(result.instance.exports) };
-				return { ...result, instance };
+				return { exports: hooks.wrapExports(result.exports) } as WebAssembly.Instance;
 			});
 		},
 	};

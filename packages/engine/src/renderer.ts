@@ -18,7 +18,7 @@ export interface PageRendererOptions {
 	wasmUrl: string;
 	/** URL of `pdfium-modern.wasm` (EH + SIMD128 + lazy assets); used automatically when supported */
 	modernWasmUrl?: string;
-	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts */
+	/** Base directory URL or per-asset URL map for the cold module, CJK CMaps and secondary fallback fonts */
 	pdfiumAssets?: PdfiumAssets;
 	/** URL of the raster worker script (`workerUrls.raster`); defaults to the bundled one */
 	workerUrl?: string;

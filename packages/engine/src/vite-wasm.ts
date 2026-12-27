@@ -18,6 +18,7 @@ import font_3 from "./pdfium/assets/font-3.bin?url";
 import font_6 from "./pdfium/assets/font-6.bin?url";
 import font_7 from "./pdfium/assets/font-7.bin?url";
 import font_9 from "./pdfium/assets/font-9.bin?url";
+import pdfium_modern_cold from "./pdfium/assets/pdfium-modern-cold.bin?url";
 
 export { default } from "./pdfium/pdfium.wasm?url";
 export { default as modernWasmUrl } from "./pdfium/pdfium-modern.wasm?url";
@@ -38,5 +39,6 @@ export const pdfiumAssets: Readonly<Record<string, string>> = {
 	"font-13": font_13,
 	"font-14": font_14,
 	"font-15": font_15,
+	"pdfium-modern-cold": pdfium_modern_cold,
 };
 export const workerUrls = { raster, core };

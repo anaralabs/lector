@@ -43,9 +43,9 @@ import { type CreateWorker, retryUrl, startWorker, type WorkerType } from "./wor
 export interface ViewerOptions extends Partial<CoreOptions> {
 	/** URL of the package's `pdfium.wasm` (`@anaralabs/lector-engine/pdfium.wasm`) */
 	wasmUrl: string;
-	/** URL of `pdfium-modern.wasm` (EH + SIMD128 + libyuv + lazy CJK/font assets): used automatically when the browser supports it (`getEngineSupport().modernWasm`), falling back to `wasmUrl` otherwise (see `./vite-wasm`) */
+	/** URL of `pdfium-modern.wasm` (EH + SIMD128 + libyuv + lazy code, CJK and font assets): used automatically when the browser supports it (`getEngineSupport().modernWasm`), falling back to `wasmUrl` otherwise (see `./vite-wasm`) */
 	modernWasmUrl?: string;
-	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary Foxit fallback fonts used by `pdfium-modern.wasm` (see `pdfiumAssets` in `./vite-wasm`) */
+	/** Base directory URL or per-asset URL map for the cold module, CJK CMaps and secondary fallback fonts used by `pdfium-modern.wasm` (see `pdfiumAssets` in `./vite-wasm`) */
 	pdfiumAssets?: PdfiumAssets;
 	/** URL of `pdfium.asm.js`, PDFium compiled to plain JS: used where WebAssembly is off, and as a last-resort fallback if a `lowMemory` worker exhausts every WASM cap with OOM (see `./vite-wasm`) */
 	pdfiumJsUrl?: string;
@@ -1584,7 +1584,7 @@ export interface WarmupWorkersOptions {
 	wasmUrl: string;
 	/** URL of `pdfium-modern.wasm` (used automatically when `getEngineSupport().modernWasm` is true) */
 	modernWasmUrl?: string;
-	/** Base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts used by `pdfium-modern.wasm` */
+	/** Base directory URL or per-asset URL map for the cold module, CJK CMaps and secondary fallback fonts used by `pdfium-modern.wasm` */
 	pdfiumAssets?: PdfiumAssets;
 	/** URL of `pdfium.asm.js`, used where WebAssembly is off (and by `createViewer` as a `lowMemory` OOM fallback) */
 	pdfiumJsUrl?: string;

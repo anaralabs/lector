@@ -54,9 +54,9 @@ await writeFile(
 	`/** URL of the universal PDFium wasm, emitted by Vite as a same-origin asset. */
 declare const wasmUrl: string;
 export default wasmUrl;
-/** URL of the modern PDFium wasm (EH + SIMD128 + libyuv + lazy CJK/font assets), emitted by Vite as a same-origin asset. */
+/** URL of the modern PDFium wasm (EH + SIMD128 + libyuv + lazy code, CJK and font assets), emitted by Vite as a same-origin asset. */
 export declare const modernWasmUrl: string;
-/** Per-asset URL map of lazy CJK CMaps and secondary fallback fonts for \`modernWasmUrl\`. */
+/** Per-asset URL map of the cold module, CJK CMaps and secondary fallback fonts for \`modernWasmUrl\`. */
 export declare const pdfiumAssets: Readonly<Record<string, string>>;
 /** URLs of the engine's worker scripts, bundled by Vite. */
 export declare const workerUrls: { raster: string; core: string };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { PDFDocument, StandardFonts } from "pdf-lib";
 import { applyFormOp, type FormContext, readWidgets, saveDocument } from "../src/form-fill.ts";
 // @ts-expect-error plain .mjs script, no types
 import { sha256, usedApi } from "../scripts/pdfium.mjs";
@@ -8,7 +9,8 @@ import { sha256, usedApi } from "../scripts/pdfium.mjs";
 import { ANARA_EXT_API, crc32, PDFIUM_MODERN_ASSETS } from "../scripts/pdfium-modern.mjs";
 import { ASSET_INTEGRITY, init as initModern, type ModernPdfium } from "../src/pdfium/pdfium-modern.js";
 import { getEngineSupport, supportsModernWasm } from "../src/support.ts";
-import { capWasmMemory } from "../src/wasm-trap.ts";
+import { ColdWasmModuleError, instantiateMaybeSplit, isSplitPrimaryModule } from "../src/wasm-split.ts";
+import { capWasmMemory, trapKind } from "../src/wasm-trap.ts";
 import { resolvePdfiumAssets, sameStandbyKey, type StandbyKey } from "../src/worker-pool.ts";
 // @ts-expect-error plain .mjs script, no types
 import { fillable } from "../bench/fixtures/make-form.mjs";
@@ -65,17 +67,21 @@ function buildCjkAndLazyFontPdf(): Uint8Array {
 	return new TextEncoder().encode(out);
 }
 
-async function openWithModern(bytes: Uint8Array, loadAsset?: (kind: number, id: number) => Uint8Array | null, useInstantiateCallback = false) {
-	const P: ModernPdfium = await initModern(
-		useInstantiateCallback
-			? {
-					instantiateWasm(imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) {
-						WebAssembly.instantiate(wasm, imports).then(({ instance, module }) => receive(instance, module));
-						return {};
-					},
-				}
-			: { wasmBinary: wasm },
-	);
+const cold = readFileSync(new URL("assets/pdfium-modern-cold.bin", dir));
+
+async function openWithModern(bytes: Uint8Array, loadAsset?: (kind: number, id: number) => Uint8Array | null, capped = false) {
+	let coldLoads = 0;
+	const module = await WebAssembly.compile(capped ? capWasmMemory(new Uint8Array(wasm), 2048) : wasm);
+	const P: ModernPdfium = await initModern({
+		async instantiateWasm(imports, receive) {
+			const instance = await instantiateMaybeSplit(module, imports, () => {
+				coldLoads++;
+				return new WebAssembly.Module(cold);
+			});
+			receive(instance, module);
+			return instance.exports;
+		},
+	});
 	const em = P.pdfium as unknown as {
 		HEAPU8: Uint8Array;
 		addFunction: (f: (...a: number[]) => number, sig: string) => number;
@@ -113,12 +119,20 @@ async function openWithModern(bytes: Uint8Array, loadAsset?: (kind: number, id: 
 	const access = em.wasmExports.malloc(12);
 	new Uint32Array(em.HEAPU8.buffer, access, 3).set([bytes.length, getBlock, 0]);
 	const doc = P.FPDF_LoadCustomDocument(access, "");
-	return { P, em, doc, access, requests };
+	return { P, em, doc, access, requests, coldLoads: () => coldLoads };
 }
 
-test("pdfium-modern manifest, binary, glue, and 16 lazy assets are consistent", () => {
+test("pdfium-modern split manifest, binary, glue, and lazy assets are consistent", () => {
 	assert.deepEqual(usedApi(), manifest.api, "pdfium-modern.json api must match usedApi()");
 	assert.deepEqual(ANARA_EXT_API, manifest.extApi);
+	assert.ok(isSplitPrimaryModule(new WebAssembly.Module(wasm)));
+	assert.deepEqual(Object.keys(manifest.assets), PDFIUM_MODERN_ASSETS);
+	assert.equal(manifest.wasmBytes, wasm.length);
+	assert.equal(manifest.split.primaryBytes, wasm.length);
+	assert.equal(manifest.split.coldBytes, cold.length);
+	assert.ok(manifest.split.wasmshake && manifest.split.hotFuncs > 0 && manifest.split.coldFuncs > 0);
+	assert.ok(wasm.length < manifest.split.origBytes);
+	assert.equal(manifest.split.sourceSha256, "c5f2f5fa6b4fbf113eccc041703d41aafc1c94893ff8a71f52ab3b9acc3bda20");
 	assert.equal(sha256(wasm), manifest.sha256, "pdfium-modern.wasm sha256 mismatch");
 	assert.equal(sha256(Buffer.from(glue)), manifest.glueSha256, "pdfium-modern.js sha256 mismatch");
 	assert.doesNotMatch(glue, /\bimport\s*\(/, "pdfium-modern.js must not contain dynamic import()");
@@ -158,9 +172,9 @@ test("StandbyKey distinguishes modern vs legacy wasm and asset configs, and reso
 	);
 });
 
-test("pdfium-modern handles interactive AcroForm fill, save, and reload without lazy fetches", async () => {
+test("pdfium-modern handles interactive AcroForm fill, save, and capped reload with one cold load per instance", async () => {
 	const bytes: Uint8Array = await fillable();
-	const { P, em, doc, requests } = await openWithModern(bytes);
+	const { P, em, doc, requests, coldLoads } = await openWithModern(bytes);
 	assert.ok(doc !== 0, "form PDF should open");
 	const form = P.PDFiumExt_InitFormFillEnvironment(doc, P.PDFiumExt_OpenFormFillInfo());
 	assert.ok(form !== 0, "form fill environment should initialize");
@@ -188,9 +202,9 @@ test("pdfium-modern handles interactive AcroForm fill, save, and reload without 
 	assert.deepEqual(applyFormOp(ctx, { k: "text", page: 0, index: name.index, value: "Grace Hopper" }, true).changed, [{ name: "name", value: "Grace Hopper" }]);
 	const saved = saveDocument(ctx);
 	assert.ok(saved.length > bytes.length / 2, "saved PDF must be non-empty");
-	assert.deepEqual(requests, [], "standard Helvetica form PDF should trigger zero lazy asset loads");
+	assert.deepEqual(requests, [], "standard Helvetica form should need no extra fonts or CMaps");
 
-	// Reload saved bytes through the async `instantiateWasm` callback path (matching raster-worker.ts)
+	assert.equal(coldLoads(), 1);
 	const reloaded = await openWithModern(saved, undefined, true);
 	const form2 = reloaded.P.PDFiumExt_InitFormFillEnvironment(reloaded.doc, reloaded.P.PDFiumExt_OpenFormFillInfo());
 	const ctx2: FormContext = {
@@ -213,6 +227,7 @@ test("pdfium-modern handles interactive AcroForm fill, save, and reload without 
 	};
 	const w2 = ctx2.withPage(0, (p) => readWidgets(ctx2, 0, p)).find((w) => w.name === "name")!;
 	assert.equal(w2.value, "Grace Hopper");
+	assert.equal(reloaded.coldLoads(), 1);
 });
 
 test("pdfium-modern lazy-loads all 4 CJK CMap families and secondary Foxit fonts, and survives missing assets cleanly", async () => {
@@ -224,7 +239,7 @@ test("pdfium-modern lazy-loads all 4 CJK CMap families and secondary Foxit fonts
 		return readFileSync(new URL(`assets/${key}.bin`, dir));
 	};
 
-	const { P, em, doc, requests } = await openWithModern(pdf, loader);
+	const { P, em, doc, requests, coldLoads } = await openWithModern(pdf, loader);
 	assert.ok(doc !== 0);
 	const page = P.FPDF_LoadPage(doc, 0);
 	assert.ok(page !== 0);
@@ -254,6 +269,10 @@ test("pdfium-modern lazy-loads all 4 CJK CMap families and secondary Foxit fonts
 	em.wasmExports.free(pause);
 	const ptr = P.FPDFBitmap_GetBuffer(bmp);
 	const stride = P.FPDFBitmap_GetStride(bmp);
+	// Frozen RGBA and Unicode from the unsplit source recorded in the manifest.
+	assert.equal(sha256(em.HEAPU8.subarray(ptr, ptr + stride * 520)), "dd39ef2637cc07c7b8e0f29be45cfa0b325f34913f7a70467ff30f33da8bf0d0");
+	assert.equal(extracted, "中文\r\n繁體\r\n日本語\r\n한국어\r\n❁❂❃\r\nBold Heading");
+	assert.equal(coldLoads(), 1);
 	let nonWhite = 0;
 	for (let y = 0; y < 520; y++) {
 		for (let x = 0; x < 400; x++) {
@@ -299,6 +318,91 @@ test("pdfium-modern lazy-loads all 4 CJK CMap families and secondary Foxit fonts
 	degraded.P.FPDFBitmap_Destroy(b2);
 	degraded.P.FPDF_ClosePage(p2);
 	degraded.P.FPDF_CloseDocument(degraded.doc);
+});
+
+async function latinPdf() {
+	const latin = await PDFDocument.create();
+	const helv = await latin.embedFont(StandardFonts.Helvetica);
+	latin.addPage([612, 792]).drawText("Modern WASM Latin zero-lazy check", { x: 72, y: 700, size: 18, font: helv });
+	return latin.save();
+}
+
+test("Latin text and RGBA match unsplit PDFium with zero cold loads", async () => {
+	const { P, em, doc, requests, coldLoads } = await openWithModern(await latinPdf());
+	const page = P.FPDF_LoadPage(doc, 0);
+	const text = P.FPDFText_LoadPage(page);
+	let extracted = "";
+	for (let i = 0; i < P.FPDFText_CountChars(text); i++) extracted += String.fromCodePoint(P.FPDFText_GetUnicode(text, i));
+	P.FPDFText_ClosePage(text);
+	const pause = em.wasmExports.malloc(12);
+	new Uint32Array(em.HEAPU8.buffer, pause, 3).set([1, em.addFunction(() => 0, "ii"), 0]);
+	const bmp = P.FPDFBitmap_Create(400, 520, 1);
+	P.FPDFBitmap_FillRect(bmp, 0, 0, 400, 520, 0xffffffff);
+	assert.equal(P.FPDF_RenderPageBitmap_Start(bmp, page, 0, 0, 400, 520, 0, 0x11, pause), 2);
+	P.FPDF_RenderPage_Close(page);
+	const ptr = P.FPDFBitmap_GetBuffer(bmp);
+	const stride = P.FPDFBitmap_GetStride(bmp);
+	assert.equal(sha256(em.HEAPU8.subarray(ptr, ptr + stride * 520)), "db3ae555f40a52fc75412dec229339a18bfe67a6976404bec07ff9df2ead11d9");
+	assert.equal(extracted, "Modern WASM Latin zero-lazy check");
+	P.FPDFBitmap_Destroy(bmp);
+	em.wasmExports.free(pause);
+	P.FPDF_ClosePage(page);
+	P.FPDF_CloseDocument(doc);
+	assert.equal(coldLoads(), 0);
+	assert.deepEqual(requests, []);
+});
+
+test("missing and corrupt cold modules surface as recoverable traps", async () => {
+	const module = await WebAssembly.compile(wasm);
+	await assert.rejects(instantiateMaybeSplit(module, {}), ColdWasmModuleError);
+	const missing = () => {
+		throw new Error("404");
+	};
+	for (const load of [missing, () => new WebAssembly.Module(cold.subarray(0, 12))]) {
+		let failure: unknown;
+		const P = await initModern({
+			async instantiateWasm(imports, receive) {
+				const instance = await instantiateMaybeSplit(module, imports, load, (err) => {
+					failure = err;
+				});
+				receive(instance, module);
+				return instance.exports;
+			},
+		});
+		P.PDFiumExt_Init();
+		assert.throws(() => P.PDFiumExt_OpenFileWriter(), (err) => {
+			assert.ok(err instanceof ColdWasmModuleError);
+			assert.equal(trapKind(err), "trap");
+			assert.ok(failure instanceof Error);
+			assert.equal(err.cause, failure);
+			return true;
+		});
+	}
+
+	// Preserve OOM classification when compiling or linking the cold module runs out of memory.
+	let oomCause: unknown;
+	const oomP = await initModern({
+		async instantiateWasm(imports, receive) {
+			const instance = await instantiateMaybeSplit(
+				module,
+				imports,
+				() => {
+					throw new RangeError("WebAssembly.Module(): Out of memory");
+				},
+				(err) => {
+					oomCause = err;
+				},
+			);
+			receive(instance, module);
+			return instance.exports;
+		},
+	});
+	oomP.PDFiumExt_Init();
+	assert.throws(() => oomP.PDFiumExt_OpenFileWriter(), (err) => {
+		assert.equal(err, oomCause);
+		assert.equal(trapKind(err), "oom");
+		return true;
+	});
 });
 
 const workerBundleUrl = new URL("../dist/raster-worker.js", import.meta.url);
@@ -452,7 +556,7 @@ function loadBuiltRasterWorker(opts: {
 }
 
 function readWorkerAsset(url: string): ArrayBuffer | null {
-	const m = url.match(/\/((?:cmap-(?:gb1|cns1|japan1|korea1)|font-\d+)\.bin)$/);
+	const m = url.match(/\/((?:pdfium-modern-cold|cmap-(?:gb1|cns1|japan1|korea1)|font-\d+)\.bin)$/);
 	if (!m) return null;
 	try {
 		const b = readFileSync(new URL(`assets/${m[1]}`, dir));
@@ -566,6 +670,7 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 		const w = loadBuiltRasterWorker({
 			onXhr: (url) => {
 				assetHits.push(url);
+				if (url.endsWith("/pdfium-modern-cold.bin")) return { status: 200, response: readWorkerAsset(url) };
 				if (mode === "throw") return "throw";
 				if (mode === "404") return { status: 404, response: null };
 				const body = readWorkerAsset(url);
@@ -617,6 +722,7 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 
 			mode = "ok";
 			const second = await openSession();
+			assert.equal(assetHits.filter((url) => url.endsWith("/pdfium-modern-cold.bin")).length, 1, "reuse the cold module across instances");
 			assert.equal(w.getInstances(), 2, "reset after lazy asset failure must drop poisoned WASM instance rather than recycling it");
 			assert.equal(second.tile.degraded, undefined, "recovered render must not be flagged degraded");
 			assert.match(second.decoded, /中文/);
@@ -631,6 +737,7 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 		const throwHits: string[] = [];
 		const w2 = loadBuiltRasterWorker({
 			onXhr: (url) => {
+				if (url.endsWith("/pdfium-modern-cold.bin")) return { status: 200, response: readWorkerAsset(url) };
 				throwHits.push(url);
 				return "throw";
 			},

@@ -130,11 +130,12 @@ async function makeTinyPdf(): Promise<Uint8Array<ArrayBuffer>> {
 /** Runs the built `dist/raster-worker.js` in the same V8 realm with controllable WASM instantiation, fetch, and port cleanup. */
 function spawnBuiltRasterWorker(opts: {
 	wasmBytes: Uint8Array<ArrayBuffer>;
+	onCompile?: (bytes: Uint8Array) => void;
 	onInstantiate: (
-		source: BufferSource | WebAssembly.Module,
+		source: WebAssembly.Module,
 		imports: WebAssembly.Imports,
 		real: typeof WebAssembly.instantiate,
-	) => Promise<WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance>;
+	) => Promise<WebAssembly.Instance>;
 	onFetch?: (
 		url: string,
 		init: RequestInit | undefined,
@@ -211,8 +212,11 @@ function spawnBuiltRasterWorker(opts: {
 		LinkError: WebAssembly.LinkError,
 		RuntimeError: WebAssembly.RuntimeError,
 		validate: WebAssembly.validate.bind(WebAssembly),
-		compile: WebAssembly.compile.bind(WebAssembly),
-		instantiate: (src: BufferSource | WebAssembly.Module, imports: WebAssembly.Imports = {}) =>
+		compile: (bytes: Uint8Array<ArrayBuffer> | ArrayBuffer) => {
+			opts.onCompile?.(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+			return WebAssembly.compile(bytes);
+		},
+		instantiate: (src: WebAssembly.Module, imports: WebAssembly.Imports = {}) =>
 			opts.onInstantiate(src, imports, WebAssembly.instantiate.bind(WebAssembly)),
 	};
 	const fakeTarget = new EventTarget();
@@ -347,12 +351,10 @@ test("built raster-worker steps down lowMemory caps on one fetch and triggers Ra
 			pool.replace(index, ch1.port2);
 			lowMemWorker = spawnBuiltRasterWorker({
 				wasmBytes,
+				onCompile: (bytes) => seenCaps.push(memoryLimits(bytes)[1]!),
 				onInstantiate: async (src, imports, real) => {
-					const buf = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
-					const [, max] = memoryLimits(buf);
-					seenCaps.push(max!);
-					if (max! > 4096) throw "out of memory";
-					return real(buf, imports);
+					if (seenCaps.at(-1)! > 4096) throw "out of memory";
+					return real(src, imports);
 				},
 			});
 			workers.push(lowMemWorker);
@@ -433,8 +435,7 @@ test("built raster-worker preserves trap: oom through attemptOpen and startOver 
 				if (mode === "startOver-oom" && instantiateCount === 2) {
 					throw "out of memory";
 				}
-				const res = await real(src as BufferSource, imports);
-				const inst = "instance" in res ? res.instance : res;
+				const inst = await real(src, imports);
 				const wrappedExports = Object.assign({}, inst.exports, {
 					FPDF_LoadCustomDocument: () => {
 						if (mode === "attemptOpen-oom") throw new RangeError("Array buffer allocation failed");
@@ -444,7 +445,7 @@ test("built raster-worker preserves trap: oom through attemptOpen and startOver 
 				const wrappedInstance = Object.create(WebAssembly.Instance.prototype, {
 					exports: { value: wrappedExports },
 				}) as WebAssembly.Instance;
-				return "instance" in res ? { instance: wrappedInstance, module: res.module } : wrappedInstance;
+				return wrappedInstance;
 			},
 		});
 
@@ -496,10 +497,8 @@ test("built raster-worker falls back to pdfiumFallbackJsUrl after exhausting eve
 
 	const worker = spawnBuiltRasterWorker({
 		wasmBytes,
-		onInstantiate: async (src) => {
-			const buf = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
-			const [, max] = memoryLimits(buf);
-			seenCaps.push(max!);
+		onCompile: (bytes) => seenCaps.push(memoryLimits(bytes)[1]!),
+		onInstantiate: async () => {
 			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
 		},
 	});
@@ -538,12 +537,12 @@ test("built raster-worker does not fall back to asm.js when recover() OOMs after
 		onInstantiate: async (src, imports, realInstantiate) => {
 			instantiateCalls++;
 			if (instantiateCalls === 1) {
-				const res = await realInstantiate(src as BufferSource, imports);
-				const exports = { ...res.instance.exports };
+				const res = await realInstantiate(src, imports);
+				const exports = { ...res.exports };
 				exports.FPDFText_LoadPage = () => {
 					throw new WebAssembly.RuntimeError("memory access out of bounds");
 				};
-				return { instance: { exports } as unknown as WebAssembly.Instance, module: res.module };
+				return { exports } as WebAssembly.Instance;
 			}
 			throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
 		},
@@ -623,18 +622,18 @@ test("RasterPool retries a fresh lowMemory worker when startOver() OOMs on the l
 				if (attemptNum === 1) {
 					if (instantiateCalls === 1) {
 						// First lowMemory worker boots capped WASM, then traps on FPDF_LoadCustomDocument.
-						const res = await realInstantiate(src as BufferSource, imports);
-						const exports = { ...res.instance.exports };
+						const res = await realInstantiate(src, imports);
+						const exports = { ...res.exports };
 						exports.FPDF_LoadCustomDocument = () => {
 							throw new WebAssembly.RuntimeError("memory access out of bounds");
 						};
-						return { instance: { exports } as unknown as WebAssembly.Instance, module: res.module };
+						return { exports } as WebAssembly.Instance;
 					}
 					// startOver() OOMs trying to re-instantiate the cached module while the trapped instance is still live.
 					throw new RangeError("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance");
 				}
 				// Second fresh lowMemory worker opens cleanly on capped WASM.
-				return realInstantiate(src as BufferSource, imports);
+				return realInstantiate(src, imports);
 			},
 		});
 		workers.push(worker);
@@ -712,7 +711,7 @@ test("built raster-worker retries transient pdfium.wasm drops, 503, and 429 with
 				arrayBuffer: async () => wasmBytes.slice().buffer,
 			};
 		},
-		onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+		onInstantiate: (src, imports, real) => real(src, imports),
 	});
 	worker.send({
 		t: "init",
@@ -761,7 +760,7 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 			onFetch: async () => {
 				throw new TypeError("Failed to fetch");
 			},
-			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onInstantiate: (src, imports, real) => real(src, imports),
 			onPostMessage: (m) => {
 				if (m && typeof m === "object" && (m as { t?: string; token?: number }).t === "reset-done" && (m as { token?: number }).token === 7) {
 					resolveReset();
@@ -819,7 +818,7 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 			onFetch: async () => {
 				throw new TypeError("Failed to fetch");
 			},
-			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onInstantiate: (src, imports, real) => real(src, imports),
 		});
 		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
 		worker.send({
@@ -870,7 +869,7 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 				}
 				throw new TypeError("Failed to fetch");
 			},
-			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onInstantiate: (src, imports, real) => real(src, imports),
 		});
 		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
 		await warmupSettled;
@@ -928,7 +927,7 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 					arrayBuffer: async () => wasmBytes.slice().buffer,
 				};
 			},
-			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onInstantiate: (src, imports, real) => real(src, imports),
 		});
 		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
 		await warmupSettled;
@@ -982,8 +981,8 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 				throw new TypeError("Failed to fetch");
 			},
 			onInstantiate: async (src, imports, real) => {
-				if (src instanceof WebAssembly.Module) usedCompiled++;
-				return real(src as BufferSource, imports);
+				if (src === compiled) usedCompiled++;
+				return real(src, imports);
 			},
 		});
 		worker.send({ t: "warmup", wasmUrl: "https://example.test/pdfium.wasm" });
@@ -1031,7 +1030,7 @@ test("built raster-worker aborts an offline pdfium.wasm wait immediately on rese
 				headers: new Headers({ "Content-Type": "application/wasm" }),
 				arrayBuffer: async () => wasmBytes.slice().buffer,
 			}),
-			onInstantiate: (src, imports, real) => real(src as BufferSource, imports),
+			onInstantiate: (src, imports, real) => real(src, imports),
 		});
 		const t0 = performance.now();
 		worker.send({

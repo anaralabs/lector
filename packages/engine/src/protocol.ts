@@ -63,7 +63,7 @@ export type SizeHint =
 			maxAll?: number;
 	  };
 
-/** Where the modern PDFium build loads lazy CJK CMap packs and secondary Foxit fallback fonts from: either a base directory URL or a per-asset URL map (`font-1`, `cmap-gb1`, ...). */
+/** Base URL or asset map for the modern PDFium build (`pdfium-modern-cold`, `font-1`, `cmap-gb1`, ...). */
 export type PdfiumAssets = string | Readonly<Record<string, string>>;
 
 export type ToRaster =
@@ -82,7 +82,7 @@ export type ToRaster =
 			pdfiumFallbackJsUrl?: string;
 			/** true when `wasmUrl` points at `pdfium-modern.wasm` (EH + SIMD128 + lazy assets) */
 			modernWasm?: boolean;
-			/** base directory URL or per-asset URL map for lazy CJK CMaps and secondary fallback fonts */
+			/** base directory URL or per-asset URL map for the cold module, CJK CMaps and secondary fallback fonts */
 			pdfiumAssets?: PdfiumAssets;
 			module?: WebAssembly.Module;
 			password?: string;
