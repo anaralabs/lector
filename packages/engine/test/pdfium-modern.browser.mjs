@@ -134,6 +134,53 @@ window.runCheck = async (mode) => {
 	if (mode === "warm") disposeWarmWorkers();
 	return { modernWasm: support.modernWasm, painted, pages: info.pageCount, text, thumbSize, tileCacheHits: loadTimings?.tileCacheHits ?? 0, errors };
 };
+window.runStalledAssetDestroyCheck = async () => {
+	const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
+	const pdfBytes = await (await fetch("/cjk.pdf")).arrayBuffer();
+	const latinBytes = await (await fetch("/latin.pdf")).arrayBuffer();
+	const v1 = await createViewer(document.getElementById("v"), pdfBytes, {
+		wasmUrl: "/assets/pdfium.wasm",
+		modernWasmUrl: "/assets/pdfium-modern.wasm",
+		workerUrls,
+		workers: 1,
+	});
+	// Wait for the server to confirm the worker entered its stalled sync lazy-asset XHR.
+	await fetch("/wait-stall-hit");
+	v1.destroy();
+
+	const t0 = performance.now();
+	let painted = false;
+	const errors = [];
+	const v2 = await new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("second viewer stalled behind parked worker; errors=" + JSON.stringify(errors))), 5000);
+		let inst;
+		createViewer(document.getElementById("v"), latinBytes, {
+			wasmUrl: "/assets/pdfium.wasm",
+			modernWasmUrl: "/assets/pdfium-modern.wasm",
+			workerUrls,
+			workers: 1,
+			onEvent: (e) => {
+				if (e.type === "error") errors.push(e.code + ": " + e.message);
+				if (e.type === "load") {
+					painted = true;
+					clearTimeout(timer);
+					const done = () => (inst ? resolve(inst) : setTimeout(done, 5));
+					done();
+				}
+			},
+		}).then((v) => {
+			inst = v;
+		}, (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+	});
+	const elapsedMs = Math.round(performance.now() - t0);
+	const text = await v2.pageText(0);
+	v2.destroy();
+	disposeWarmWorkers();
+	return { painted, elapsedMs, text, errors };
+};
 </script>`,
 	);
 
@@ -146,13 +193,30 @@ window.runCheck = async (mode) => {
 	};
 	let requested = [];
 	let assetFault = null;
+	let stallWaiters = [];
+	let stalledResponses = [];
+	let stallHit = false;
 	const server = createServer(async (req, res) => {
 		const p = new URL(req.url, "http://x").pathname.replace(/^\/+/, "");
 		if (p === "favicon.ico") {
 			res.writeHead(204).end();
 			return;
 		}
+		if (p === "wait-stall-hit") {
+			if (stallHit) {
+				res.writeHead(200).end("ok");
+			} else {
+				stallWaiters.push(res);
+			}
+			return;
+		}
 		requested.push(p);
+		if (assetFault === "stall" && p.endsWith(".bin")) {
+			stallHit = true;
+			for (const w of stallWaiters.splice(0)) w.writeHead(200).end("ok");
+			stalledResponses.push(res);
+			return;
+		}
 		if (assetFault === "404" && p.endsWith(".bin")) {
 			res.writeHead(404).end();
 			return;
@@ -267,7 +331,25 @@ window.runCheck = async (mode) => {
 			assert.match(warmRes.text, /한국어/);
 			assert.deepEqual(warmRes.errors, [], `${name}: warm errors`);
 
-			console.info(`pdfium-modern browser OK [${name}]: latin (0 lazy), cjk (6 lazy), default-dir, 404-recovery+tileCache, map, warmup`);
+			// 6. Destroying a blob viewer while a worker is blocked in a stalled sync lazy-asset XHR
+			//    must terminate that worker (never park it) so the next viewer paints immediately.
+			const stallPage = await browser.newPage();
+			stallPage.on("pageerror", (err) => console.error(`[${name} pageerror]`, err));
+			await stallPage.goto(url);
+			assetFault = "stall";
+			stallHit = false;
+			try {
+				const stallRes = await stallPage.evaluate(() => window.runStalledAssetDestroyCheck());
+				assert.equal(stallRes.painted, true, `${name}: viewer after stalled-asset destroy must paint`);
+				assert.match(stallRes.text, /Modern WASM Latin zero-lazy check/);
+				assert.deepEqual(stallRes.errors, [], `${name}: stalled-asset recovery errors`);
+			} finally {
+				assetFault = null;
+				for (const r of stalledResponses.splice(0)) r.destroy();
+				await stallPage.close();
+			}
+
+			console.info(`pdfium-modern browser OK [${name}]: latin (0 lazy), cjk (6 lazy), default-dir, 404-recovery+tileCache, map, warmup, stalled-asset-destroy`);
 		} finally {
 			await browser.close();
 		}

@@ -2307,8 +2307,9 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 		cleanups.push(() => {
 			let parked: Worker | null = null;
 			if (!pdfiumJsUrl && (!dead || dead.code === "destroyed") && livePdfiumWorkers - n < PAGE_PDFIUM_BUDGET) {
-				// Prefer an idle worker; for local Blob/memory sources a busy worker can still be
-				// cancelled cleanly via the reset barrier (unlike range XHR workers that may block on network).
+				// Prefer an idle worker; for local Blob/memory sources a busy legacy worker can still be
+				// cancelled cleanly via the reset barrier, whereas modern-WASM jobs can enter a blocking
+				// synchronous lazy-asset XHR before processing reset (and range XHR workers block on network).
 				let candidate: Worker | null = null;
 				for (const getW of rasterWorkers) {
 					const w = getW();
@@ -2318,7 +2319,7 @@ export async function createViewer(container: HTMLElement, source: ViewerSource,
 						candidate = w;
 						break;
 					}
-					if (blob && !candidate) candidate = w;
+					if (blob && !modernWasm && !candidate) candidate = w;
 				}
 				if (candidate) {
 					const token = nextResetToken++;
