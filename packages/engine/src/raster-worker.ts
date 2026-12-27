@@ -17,6 +17,8 @@ import type { DocSource, DocumentInfo, ErrorCode, FromRaster, Link, LoadFailureD
 import { blockVerdict, bodyComplete, HEADER_SCAN_BYTES, headerOffset, hintedPageIndices, looksCutOff, openErrorCode, PDFIUM_HEADER_WINDOW, RANGE_BLOCK, RANGE_GRANULE, RANGE_MAX_RUN, reopenWorthIt } from "./range";
 import { pageCacheLimit, rangeCacheLimit, URL_CACHE_MAX, WASM_CACHE_LOW_BYTES } from "./raster-pool";
 import { backoffMs, isNetworkError, ONLINE_WAIT_MS, retryableStatus, retryingSync, untilOnline, wait } from "./retry";
+import { WARMUP_PDF } from "./warmup-pdf";
+import { ColdWasmModuleError, instantiateMaybeSplit } from "./wasm-split";
 import { classifyOpenError, instantiateCappedWasm, isOutOfMemory, LOW_MEMORY_CAPS, type TrapKind, trapKind } from "./wasm-trap";
 import { retryUrl } from "./worker-start";
 
@@ -1076,6 +1078,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 		sizeBuf = 0;
 		destBuf = 0;
 		pause = 0;
+		failedAssets.clear();
 		try {
 			P = await loadPdfium(wasmUrl, wasmModule, pdfiumJsUrl, undefined, undefined, modernWasm);
 			initPdfiumInstance(P, modernWasm);
@@ -1295,7 +1298,7 @@ function readInfo(password: string | undefined): DocumentInfo {
 }
 
 /**
- * Compiles the wasm while it downloads (instantiateStreaming), falling back to
+ * Compiles the wasm while it downloads (compileStreaming), falling back to
  * a buffered compile when the server sends another Content-Type.
  */
 const WASM_FETCH_ATTEMPTS = 4;
@@ -1334,11 +1337,18 @@ async function instantiatePdfium(
 	compiled?: WebAssembly.Module,
 	fetchOpts: WasmFetchOptions = {},
 ): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+	const instantiate = async (module: WebAssembly.Module) => {
+		const instance = await instantiateMaybeSplit(module, imports, loadColdModule, () => {
+			failedAssets.add(COLD_MODULE);
+			instanceHasAssetFailure = true;
+		});
+		return { module, instance };
+	};
 	if (compiled) {
 		try {
-			const instance = await WebAssembly.instantiate(compiled, imports);
+			const source = await instantiate(compiled);
 			sharedModuleUsed = true;
-			return { instance, module: compiled };
+			return source;
 		} catch (err) {
 			// out of memory will not improve by compiling again (Firefox can throw a bare string, not RangeError)
 			if (isOutOfMemory(err)) throw err;
@@ -1376,12 +1386,15 @@ async function instantiatePdfium(
 			});
 			if (!res.ok) throw retryableStatus(res.status) ? new RetryableHttpError(`HTTP ${res.status}`) : new Error(`HTTP ${res.status}`);
 			if (memoryCap) {
-				const { source, cap } = await instantiateCappedWasm(new Uint8Array(await res.arrayBuffer()), imports, memoryCap);
+				const { source, cap } = await instantiateCappedWasm(new Uint8Array(await res.arrayBuffer()), imports, memoryCap, async (bytes) =>
+					instantiate(await WebAssembly.compile(bytes)),
+				);
 				memoryCap = cap;
 				return source;
 			}
-			const streaming = typeof WebAssembly.instantiateStreaming === "function" && res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
-			return streaming ? await WebAssembly.instantiateStreaming(res, imports) : await WebAssembly.instantiate(await res.arrayBuffer(), imports);
+			const streaming = typeof WebAssembly.compileStreaming === "function" && res.headers.get("Content-Type")?.split(";")[0].trim() === "application/wasm";
+			const module = streaming ? await WebAssembly.compileStreaming(res) : await WebAssembly.compile(await res.arrayBuffer());
+			return await instantiate(module);
 		} catch (err) {
 			if (fetchOpts.signal?.aborted || budget.attemptsLeft <= 0 || !isRetryable(err)) throw err;
 		}
@@ -1411,12 +1424,14 @@ function newWasmFetchSignal(): AbortSignal {
 
 /** set where WebAssembly is off (or after a lowMemory worker falls back on OOM): PDFium runs from this plain-JS build */
 let pdfiumJsUrl: string | undefined;
-/** true when `wasmUrl` points at `pdfium-modern.wasm` (EH + SIMD128 + lazy CJK/font assets) */
+/** true when `wasmUrl` points at `pdfium-modern.wasm` (EH + SIMD128 + lazy code, CJK and font assets) */
 let modernWasm = false;
-/** base URL or per-asset URL map for lazy CJK CMaps and secondary Foxit fallback fonts */
+/** base URL or per-asset URL map for the cold module, CJK CMaps and secondary fallback fonts */
 let pdfiumAssets: PdfiumAssets | undefined;
 /** worker-local cache of fetched lazy asset bytes, keyed by resolved URL */
-const assetBytesCache = new Map<string, Uint8Array>();
+const assetBytesCache = new Map<string, Uint8Array<ArrayBuffer>>();
+const coldModuleCache = new Map<string, WebAssembly.Module>();
+const COLD_MODULE = "pdfium-modern-cold";
 /** lazy asset keys that failed in this WASM instance (if non-empty, renders are marked `degraded` so persistent TileCache skips them and `reset` drops the instance instead of recycling poisoned native CMap/font state) */
 const failedAssets = new Set<string>();
 let instanceHasAssetFailure = false;
@@ -1446,6 +1461,11 @@ function resolveAssetUrl(key: string): string | null {
 		const base = pdfiumAssets.endsWith("/") ? pdfiumAssets : `${pdfiumAssets}/`;
 		return `${base}${key}.bin`;
 	}
+	// Pre-split maps may specify only fonts and CMaps.
+	if (key === COLD_MODULE && !pdfiumAssets[key]) {
+		const base = defaultPdfiumAssets(wasmUrl);
+		return base ? `${base}${key}.bin` : null;
+	}
 	return pdfiumAssets[key] ?? null;
 }
 
@@ -1471,7 +1491,7 @@ function isValidLazyAsset(key: string, bytes: Uint8Array): boolean {
 	return bytes.byteLength === expected[0] && crc32Bytes(bytes) === expected[1];
 }
 
-function fetchLazyAssetSync(key: string): Uint8Array | null {
+function fetchLazyAssetSync(key: string): Uint8Array<ArrayBuffer> | null {
 	const url = resolveAssetUrl(key);
 	if (!url) return null;
 	const cacheKey = `${key}\0${url}`;
@@ -1494,6 +1514,19 @@ function fetchLazyAssetSync(key: string): Uint8Array | null {
 	if (!isValidLazyAsset(key, bytes)) return null;
 	assetBytesCache.set(cacheKey, bytes);
 	return bytes;
+}
+
+function loadColdModule(): WebAssembly.Module {
+	const url = resolveAssetUrl(COLD_MODULE);
+	if (!url) throw new Error("Missing PDFium cold module URL");
+	const cached = coldModuleCache.get(url);
+	if (cached) return cached;
+	const bytes = fetchLazyAssetSync(COLD_MODULE);
+	if (!bytes) throw new Error("Missing or corrupt PDFium cold module");
+	assetBytesCache.delete(`${COLD_MODULE}\0${url}`);
+	const module = new WebAssembly.Module(bytes);
+	coldModuleCache.set(url, module);
+	return module;
 }
 
 function isModernPdfium(instance: Pdfium): instance is ModernPdfium {
@@ -1542,7 +1575,8 @@ function initPdfiumInstance(instance: Pdfium, modern: boolean): void {
 				} finally {
 					em.wasmExports.free(ptr);
 				}
-			} catch {
+			} catch (error) {
+				if (error instanceof ColdWasmModuleError || isOutOfMemory(error)) throw error;
 				recordFailure();
 				return 0;
 			}
@@ -1561,37 +1595,6 @@ interface WarmedPdfium {
 }
 /** PDFium pre-instantiated during standby warmup before any document arrived */
 let warmed: WarmedPdfium | null = null;
-
-// A one-point rectangle. Keep the xref byte offsets and 20-byte entries intact.
-const WARMUP_PDF = new TextEncoder().encode(`%PDF-1.4
-1 0 obj
-<</Type/Catalog/Pages 2 0 R>>
-endobj
-2 0 obj
-<</Type/Pages/Count 1/Kids[3 0 R]>>
-endobj
-3 0 obj
-<</Type/Page/Parent 2 0 R/MediaBox[0 0 64 64]/Resources<<>>/Contents 4 0 R>>
-endobj
-4 0 obj
-<</Length 13>>
-stream
-0 0 1 1 re f
-endstream
-endobj
-xref
-0 5
-0000000000 65535 f\r
-0000000009 00000 n\r
-0000000054 00000 n\r
-0000000105 00000 n\r
-0000000197 00000 n\r
-trailer
-<</Size 5/Root 1 0 R>>
-startxref
-257
-%%EOF
-`);
 
 /** Exercise the first open and render while idle. Only the reusable worker
  * callbacks survive; the page and document never enter the viewer caches. */

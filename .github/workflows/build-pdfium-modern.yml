@@ -33,8 +33,24 @@ jobs:
       - name: Snapshot committed manifest before rebuild
         run: cp packages/engine/src/pdfium/pdfium-modern.json /tmp/committed-pdfium-modern.json
 
+      - name: Install pinned wasmshake
+        run: |
+          curl -fsSL -o /tmp/wasmshake.tar.gz \
+            https://github.com/sudo-kw/wasmshake/releases/download/v0.10.0/wasmshake-v0.10.0-linux-x64.tar.gz
+          echo "6743a0b4d285a5d03cc0cb064be7d847334d5a9146dfccdabd5c3afd014e1397  /tmp/wasmshake.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/wasmshake
+          tar -xzf /tmp/wasmshake.tar.gz -C /tmp/wasmshake wasmshake
+          chmod +x /tmp/wasmshake/wasmshake
+
       - name: Build pdfium-modern.wasm and lazy assets
         run: bash packages/engine/scripts/build-pdfium-modern.sh /tmp/pdfium-modern-build
+
+      - name: Split pdfium-modern.wasm into hot primary and lazy cold module
+        working-directory: packages/engine
+        env:
+          WASMSHAKE: /tmp/wasmshake/wasmshake
+          WASMSHAKE_VERSION: "0.10.0"
+        run: node --experimental-strip-types --no-warnings scripts/split-pdfium-modern.mjs
 
       - name: Build engine package and verify manifest and unit tests
         working-directory: packages/engine
@@ -48,6 +64,7 @@ jobs:
           fi
 
       - name: Upload built artifacts
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: pdfium-modern

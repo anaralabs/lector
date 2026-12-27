@@ -49,6 +49,7 @@
 		"./pdfium-assets/font-13.bin": "./dist/pdfium-assets/font-13.bin",
 		"./pdfium-assets/font-14.bin": "./dist/pdfium-assets/font-14.bin",
 		"./pdfium-assets/font-15.bin": "./dist/pdfium-assets/font-15.bin",
+		"./pdfium-assets/pdfium-modern-cold.bin": "./dist/pdfium-assets/pdfium-modern-cold.bin",
 		"./pdfium.asm.js": "./dist/pdfium.asm.js",
 		"./package.json": "./package.json"
 	},

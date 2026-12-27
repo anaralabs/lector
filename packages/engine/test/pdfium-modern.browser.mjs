@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { chromium, webkit } from "playwright-core";
+import { fillable } from "../bench/fixtures/make-form.mjs";
 
 function buildCjkAndLazyFontPdf() {
 	const objects = [
@@ -69,19 +70,26 @@ try {
 	latinPdf.addPage([612, 792]).drawText("Modern WASM Latin zero-lazy check", { x: 72, y: 700, size: 18, font: helv });
 	await writeFile(join(root, "latin.pdf"), await latinPdf.save());
 	await writeFile(join(root, "cjk.pdf"), buildCjkAndLazyFontPdf());
+	await writeFile(join(root, "form.pdf"), await fillable());
+	await copyFile(join(dist, "pdfium-assets", "pdfium-modern-cold.bin"), join(root, "mapped-cold.bin"));
+	for (const file of ["attention-is-all-you-need.pdf", "links.pdf", "2506.13188v1.pdf"]) {
+		await copyFile(new URL(`../../docs/public/pdf/${file}`, import.meta.url), join(root, file));
+	}
+	await copyFile(new URL("../../../examples/basic/public/sample.pdf", import.meta.url), join(root, "sample.pdf"));
 
 	await writeFile(
 		join(root, "index.html"),
 		`<!doctype html><body style="margin:0"><div id="v" style="width:800px;height:600px"></div><script type="module">
 import { createViewer, disposeWarmWorkers, getEngineSupport, warmupWorkers } from "/app/index.js";
-window.runCheck = async (mode) => {
+window.runCheck = async (mode, cacheKey) => {
 	const support = getEngineSupport();
 	const errors = [];
 	const workerUrls = { raster: "/assets/raster-worker.js", core: "/assets/core-worker.js" };
 	const pdfiumAssets = mode === "default"
 		? undefined
-		: mode === "map"
+		: mode === "map" || mode === "legacyMap"
 		? {
+			...(mode === "map" ? { "pdfium-modern-cold": "/mapped-cold.bin" } : {}),
 			"cmap-gb1": "/assets/pdfium-assets/cmap-gb1.bin",
 			"cmap-cns1": "/assets/pdfium-assets/cmap-cns1.bin",
 			"cmap-japan1": "/assets/pdfium-assets/cmap-japan1.bin",
@@ -94,7 +102,8 @@ window.runCheck = async (mode) => {
 		warmupWorkers({ wasmUrl: "/assets/pdfium.wasm", modernWasmUrl: "/assets/pdfium-modern.wasm", pdfiumAssets, workerUrls });
 		await new Promise((r) => setTimeout(r, 400));
 	}
-	const src = mode === "latin" ? "/latin.pdf" : "/cjk.pdf";
+	const src = ["latin", "form", "sample", "attention-is-all-you-need", "links", "2506.13188v1"].includes(mode) ? "/" + mode + ".pdf" : "/cjk.pdf";
+	let failure;
 	let painted = false;
 	let loadTimings = null;
 	let v;
@@ -104,11 +113,16 @@ window.runCheck = async (mode) => {
 			wasmUrl: "/assets/pdfium.wasm",
 			modernWasmUrl: "/assets/pdfium-modern.wasm",
 			...(pdfiumAssets !== undefined ? { pdfiumAssets } : {}),
-			...(mode === "cache404" || mode === "cacheOk" ? { tileCache: { key: "cjk-recovery" } } : {}),
+			...(cacheKey ? { tileCache: { key: cacheKey } } : {}),
 			workerUrls,
 			workers: 1,
 			onEvent: (e) => {
 				if (e.type === "error") errors.push(e.code + ": " + e.message);
+				if (e.type === "page-failed" && e.phase === "render") {
+					failure = e;
+					clearTimeout(timer);
+					resolve();
+				}
 				if (e.type === "load") {
 					painted = true;
 					loadTimings = e.timings;
@@ -125,6 +139,10 @@ window.runCheck = async (mode) => {
 	});
 	await ready;
 	while (!v) await new Promise((r) => setTimeout(r, 10));
+	if (failure) {
+		v.destroy();
+		return { failure, painted, errors };
+	}
 	const { info } = await v.loaded;
 	const text = await v.pageText(0);
 	const thumb = await v.thumbnail(0, 300);
@@ -153,14 +171,17 @@ window.runCheck = async (mode) => {
 			return;
 		}
 		requested.push(p);
-		if (assetFault === "404" && p.endsWith(".bin")) {
+		const cold = p.endsWith("pdfium-modern-cold.bin");
+		if ((assetFault === "404" && p.endsWith(".bin") && !cold) || (assetFault === "cold404" && cold)) {
 			res.writeHead(404).end();
 			return;
 		}
 		try {
 			const file = p || "index.html";
 			let body = await readFile(join(root, file));
-			if (assetFault === "corrupt" && p.endsWith("font-9.bin")) {
+			if (assetFault === "coldCorrupt" && cold) {
+				body[body.length >> 1] ^= 0xff;
+			} else if (assetFault === "corrupt" && p.endsWith("font-9.bin")) {
 				// Valid CFF 01 00 04 header, truncated mid-stream
 				body = body.subarray(0, Math.floor(body.length / 2));
 			} else if (assetFault === "corrupt" && p.endsWith("cmap-gb1.bin")) {
@@ -223,7 +244,7 @@ window.runCheck = async (mode) => {
 			assert.match(cjk.text, /Bold Heading/);
 			assert.ok(cjk.thumbSize && cjk.thumbSize[0] > 0 && cjk.thumbSize[1] > 0);
 			assert.deepEqual(cjk.errors, [], `${name}: cjk errors`);
-			for (const asset of ["cmap-gb1.bin", "cmap-cns1.bin", "cmap-japan1.bin", "cmap-korea1.bin", "font-9.bin", "font-13.bin"]) {
+			for (const asset of ["pdfium-modern-cold.bin", "cmap-gb1.bin", "cmap-cns1.bin", "cmap-japan1.bin", "cmap-korea1.bin", "font-9.bin", "font-13.bin"]) {
 				assert.ok(requested.includes(`assets/pdfium-assets/${asset}`), `${name}: expected lazy fetch ${asset}, got ${requested.filter((r) => r.endsWith(".bin")).join(", ")}`);
 			}
 
@@ -237,16 +258,25 @@ window.runCheck = async (mode) => {
 
 			// 4. Temporary 404 or corrupted 200-OK asset (truncated font-9 / zero-header cmap-gb1) ->
 			//    destroy/recycle -> restored 200 recovers cleanly without poisoning worker or TileCache.
-			for (const faultMode of ["404", "corrupt"]) {
+			for (const faultMode of ["404", "corrupt", "cold404", "coldCorrupt"]) {
 				const recoveryPage = await browser.newPage();
 				recoveryPage.on("pageerror", (err) => console.error(`[${name} pageerror]`, err));
 				await recoveryPage.goto(url);
 				assetFault = faultMode;
-				const degradedRes = await recoveryPage.evaluate(() => window.runCheck("cache404"));
-				assert.equal(degradedRes.painted, true, `${name}: degraded ${faultMode} painted`);
-				assert.doesNotMatch(degradedRes.text, /中文/, `${name}: ${faultMode} should degrade Chinese text`);
+				requested = [];
+				const check = () => recoveryPage.evaluate((key) => window.runCheck("cjk", key), faultMode);
+				const degradedRes = await check();
+				if (faultMode.startsWith("cold")) {
+					assert.ok(requested.some((url) => url.endsWith("pdfium-modern-cold.bin")));
+					assert.equal(degradedRes.painted, false);
+					assert.equal(degradedRes.failure.code, "wasm-trap");
+					assert.match(degradedRes.failure.message, /cold module/);
+				} else {
+					assert.equal(degradedRes.painted, true, `${name}: degraded ${faultMode} painted`);
+					assert.doesNotMatch(degradedRes.text, /中文/, `${name}: ${faultMode} should degrade Chinese text`);
+				}
 				assetFault = null;
-				const recoveredRes = await recoveryPage.evaluate(() => window.runCheck("cacheOk"));
+				const recoveredRes = await check();
 				assert.equal(recoveredRes.painted, true, `${name}: recovered after ${faultMode} painted`);
 				assert.equal(recoveredRes.tileCacheHits, 0, `${name}: degraded ${faultMode} render must not poison persistent tileCache`);
 				assert.match(recoveredRes.text, /中文/, `${name}: recovered after ${faultMode} should restore Chinese`);
@@ -257,17 +287,41 @@ window.runCheck = async (mode) => {
 			}
 
 			// 5. CJK PDF with explicit Record<string, string> map + warmupWorkers
-			const mapRes = await page.evaluate(() => window.runCheck("map"));
-			assert.equal(mapRes.painted, true, `${name}: map painted`);
-			assert.match(mapRes.text, /日本語/);
-			assert.deepEqual(mapRes.errors, [], `${name}: map errors`);
+			for (const mode of ["map", "legacyMap"]) {
+				requested = [];
+				const mapRes = await page.evaluate((mode) => window.runCheck(mode), mode);
+				assert.equal(mapRes.painted, true, `${name}: ${mode} painted`);
+				assert.match(mapRes.text, /日本語/);
+				assert.deepEqual(mapRes.errors, [], `${name}: ${mode} errors`);
+				assert.ok(requested.includes(mode === "map" ? "mapped-cold.bin" : "assets/pdfium-assets/pdfium-modern-cold.bin"));
+			}
 
 			const warmRes = await page.evaluate(() => window.runCheck("warm"));
 			assert.equal(warmRes.painted, true, `${name}: warm painted`);
 			assert.match(warmRes.text, /한국어/);
 			assert.deepEqual(warmRes.errors, [], `${name}: warm errors`);
 
-			console.info(`pdfium-modern browser OK [${name}]: latin (0 lazy), cjk (6 lazy), default-dir, 404-recovery+tileCache, map, warmup`);
+			const formPage = await browser.newPage();
+			await formPage.goto(url);
+			requested = [];
+			const form = await formPage.evaluate(() => window.runCheck("form"));
+			assert.equal(form.painted, true);
+			assert.match(form.text, /Fillable form/);
+			assert.deepEqual(form.errors, []);
+			assert.ok(requested.some((url) => url.endsWith("pdfium-modern-cold.bin")));
+			await formPage.close();
+
+			for (const doc of ["sample", "attention-is-all-you-need", "links", "2506.13188v1"]) {
+				const paper = await browser.newPage();
+				await paper.goto(url);
+				requested = [];
+				const opened = await paper.evaluate((mode) => window.runCheck(mode), doc);
+				assert.equal(opened.painted, true);
+				assert.deepEqual(opened.errors, []);
+				assert.ok(!requested.some((url) => url.endsWith("pdfium-modern-cold.bin")), `${name}: cold load for ${doc}`);
+				await paper.close();
+			}
+			console.info(`pdfium-modern browser OK [${name}]: Latin, CJK, forms, papers, recovery + TileCache, map, warmup`);
 		} finally {
 			await browser.close();
 		}

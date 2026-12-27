@@ -22,9 +22,9 @@
 		5,
 		8
 	],
-	"wasmBytes": 3162892,
-	"sha256": "c5f2f5fa6b4fbf113eccc041703d41aafc1c94893ff8a71f52ab3b9acc3bda20",
-	"glueSha256": "b3ef8815d6c897b574c05d42bcd0bf82118b05d269c7cd370d1c5d6f3a2c7ed4",
+	"wasmBytes": 1625431,
+	"sha256": "4c4983c8b13092260d284d1e01957d29f7e107b06f4f3fc3d0c718eaf9666f07",
+	"glueSha256": "08c3a99eacb8c37b275fdd6b47855ebf9d3de8cc129b478ccf1380fb4c30817e",
 	"api": [
 		"EPDFAnnot_GetColor",
 		"EPDFAnnot_GetObjectNumber",
@@ -232,6 +232,21 @@
 			"bytes": 113417,
 			"crc32": 248726258,
 			"sha256": "24b32eaeaf795e341e3818665062d3fdc2e06787686618a877944b6515746a46"
+		},
+		"pdfium-modern-cold": {
+			"file": "pdfium-modern-cold.bin",
+			"bytes": 1594150,
+			"crc32": 803534497,
+			"sha256": "3680e3f73ab5031a328d87e25421f43102ccfb797a4a1bd15b0331cd61a8449a"
 		}
+	},
+	"split": {
+		"wasmshake": "0.10.0",
+		"sourceSha256": "c5f2f5fa6b4fbf113eccc041703d41aafc1c94893ff8a71f52ab3b9acc3bda20",
+		"origBytes": 3162892,
+		"primaryBytes": 1625431,
+		"coldBytes": 1594150,
+		"hotFuncs": 1182,
+		"coldFuncs": 2687
 	}
 }

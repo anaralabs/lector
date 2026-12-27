@@ -25,7 +25,7 @@ export const PDFIUM_MODERN_UPSTREAM = {
 };
 
 /** Lazy asset keys bundled alongside pdfium-modern.wasm (4 core Latin fonts 0,4,5,8 are inlined). */
-export const PDFIUM_MODERN_ASSETS = [
+const FONT_AND_CMAP_ASSETS = [
 	"cmap-gb1",
 	"cmap-cns1",
 	"cmap-japan1",
@@ -43,6 +43,9 @@ export const PDFIUM_MODERN_ASSETS = [
 	"font-14",
 	"font-15",
 ];
+
+// The separate split step adds the cold module after the Emscripten build.
+export const PDFIUM_MODERN_ASSETS = [...FONT_AND_CMAP_ASSETS, "pdfium-modern-cold"];
 
 /** The 6 used PDFium functions with a UTF-8 `const char*` parameter (at arg index 1). */
 const STRING_ARG_API = new Set([
@@ -134,7 +137,7 @@ function main() {
 	}
 	if (args.assets) {
 		mkdirSync(assetsOutDir, { recursive: true });
-		for (const key of PDFIUM_MODERN_ASSETS) {
+		for (const key of FONT_AND_CMAP_ASSETS) {
 			copyFileSync(join(args.assets, `${key}.bin`), join(assetsOutDir, `${key}.bin`));
 		}
 	}
@@ -182,7 +185,7 @@ function main() {
 	const assetManifest = {};
 	const assetIntegrity = {};
 	const filesOnDisk = new Set(readdirSync(assetsOutDir));
-	for (const key of PDFIUM_MODERN_ASSETS) {
+	for (const key of FONT_AND_CMAP_ASSETS) {
 		const file = `${key}.bin`;
 		if (!filesOnDisk.has(file)) throw new Error(`scripts/pdfium-modern.mjs: missing ${file} in ${assetsOutDir}`);
 		const bytes = readFileSync(join(assetsOutDir, file));
@@ -279,7 +282,7 @@ export declare function init(moduleOverrides: Partial<PdfiumModule>): Promise<Mo
 		assets: assetManifest,
 	};
 	writeFileSync(join(outDir, "pdfium-modern.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
-	console.info(`pdfium-modern: ${used.length} API + ${ANARA_EXT_API.length} ext hooks, wasm=${wasm.length} bytes, assets=${PDFIUM_MODERN_ASSETS.length}`);
+	console.info(`pdfium-modern: ${used.length} API + ${ANARA_EXT_API.length} ext hooks, wasm=${wasm.length} bytes, assets=${FONT_AND_CMAP_ASSETS.length}`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main();

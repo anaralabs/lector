@@ -72,6 +72,7 @@ export default defineConfig({
 `@anaralabs/lector-engine/vite-wasm` is Vite-only. It resolves to:
 
 - `default`: the URL of `pdfium.wasm`, emitted as a same-origin asset.
+- `modernWasmUrl` and `pdfiumAssets` opt supported browsers into the split PDFium build. Pass both alongside `wasmUrl` to let Vite resolve all asset URLs.
 - `workerUrls`: `{ raster, core }`, the URLs of the two worker scripts, bundled by Vite.
 
 ### Workers and the wasm
@@ -93,7 +94,9 @@ const createWorker = (url: URL, name: string, options?: { type: "module" | "clas
 
 Without Vite, serve `@anaralabs/lector-engine/pdfium.wasm` and the worker files yourself (the package exports `./raster-worker`, `./core-worker` and `./pdfium.wasm`), and pass their URLs as `wasmUrl` and `workerUrls`. Those three files are all you need: each worker is a single self-contained script (no shared chunks), so they can live in any directory or on a CDN.
 
-Serve `pdfium.wasm` as `Content-Type: application/wasm`, compressed (brotli: 4.1MB raw, 1.5MB over the wire): the raster workers then compile it while it downloads (`WebAssembly.instantiateStreaming`). With another content type they wait for the whole file first. It is PDFium trimmed to the functions the engine calls, so `@embedpdf/pdfium`'s own `pdfium.wasm` (a superset) works too, only larger.
+To self-host the optional modern build, also serve `pdfium-modern.wasm` and its sibling `pdfium-assets/` directory from the same package version. Workers fetch `pdfium-modern-cold.bin` on demand for features such as interactive forms and CJK text. For hashed filenames, include `"pdfium-modern-cold"` in the `pdfiumAssets` URL map. Without that key, the worker looks in the sibling directory.
+
+Serve `pdfium.wasm` as `Content-Type: application/wasm`, compressed (brotli: 4.1MB raw, 1.5MB over the wire): the raster workers then compile it while it downloads (`WebAssembly.compileStreaming`). With another content type they wait for the whole file first. It is PDFium trimmed to the functions the engine calls, so `@embedpdf/pdfium`'s own `pdfium.wasm` (a superset) works too, only larger.
 
 ## API reference
 
