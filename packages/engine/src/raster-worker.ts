@@ -1078,6 +1078,7 @@ async function startOver(failure: OpenFailure): Promise<boolean> {
 		sizeBuf = 0;
 		destBuf = 0;
 		pause = 0;
+		failedAssets.clear();
 		try {
 			P = await loadPdfium(wasmUrl, wasmModule, pdfiumJsUrl, undefined, undefined, modernWasm);
 			initPdfiumInstance(P, modernWasm);

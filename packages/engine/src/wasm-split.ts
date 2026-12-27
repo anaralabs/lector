@@ -29,7 +29,10 @@ export async function instantiateMaybeSplit(
 			loaded.value = 1;
 		} catch (cause) {
 			onColdLoadFailed?.(cause);
-			if (/out of memory|could not allocate|allocation failed/i.test(String((cause as Error)?.message ?? cause))) throw cause;
+			const message = String((cause as Error)?.message ?? cause);
+			if (/out of memory|could not allocate|allocation failed/i.test(message)) {
+				throw cause instanceof RangeError ? cause : new RangeError(message);
+			}
 			throw new ColdWasmModuleError("Could not load the PDFium cold module", cause);
 		}
 	};

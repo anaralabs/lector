@@ -379,30 +379,34 @@ test("missing and corrupt cold modules surface as recoverable traps", async () =
 		});
 	}
 
-	// Preserve OOM classification when compiling or linking the cold module runs out of memory.
-	let oomCause: unknown;
-	const oomP = await initModern({
-		async instantiateWasm(imports, receive) {
-			const instance = await instantiateMaybeSplit(
-				module,
-				imports,
-				() => {
-					throw new RangeError("WebAssembly.Module(): Out of memory");
-				},
-				(err) => {
-					oomCause = err;
-				},
-			);
-			receive(instance, module);
-			return instance.exports;
-		},
-	});
-	oomP.PDFiumExt_Init();
-	assert.throws(() => oomP.PDFiumExt_OpenFileWriter(), (err) => {
-		assert.equal(err, oomCause);
-		assert.equal(trapKind(err), "oom");
-		return true;
-	});
+	// Preserve OOM classification (including Firefox bare-string OOM) when compiling or linking the cold module runs out of memory.
+	for (const oomThrown of [new RangeError("WebAssembly.Module(): Out of memory"), "out of memory"]) {
+		let oomCause: unknown;
+		const oomP = await initModern({
+			async instantiateWasm(imports, receive) {
+				const instance = await instantiateMaybeSplit(
+					module,
+					imports,
+					() => {
+						throw oomThrown;
+					},
+					(err) => {
+						oomCause = err;
+					},
+				);
+				receive(instance, module);
+				return instance.exports;
+			},
+		});
+		oomP.PDFiumExt_Init();
+		assert.throws(() => oomP.PDFiumExt_OpenFileWriter(), (err) => {
+			assert.equal(oomCause, oomThrown);
+			assert.ok(err instanceof RangeError);
+			if (oomThrown instanceof RangeError) assert.equal(err, oomThrown);
+			assert.equal(trapKind(err), "oom");
+			return true;
+		});
+	}
 });
 
 const workerBundleUrl = new URL("../dist/raster-worker.js", import.meta.url);
@@ -941,6 +945,61 @@ test("built raster-worker re-registers lazy loader after open trap, drops poison
 		} finally {
 			chOom.port2.close();
 			wOom.close();
+		}
+
+		// Verify a transient cold-module 404 during form open recovers via startOver() and renders non-degraded tiles.
+		const formBytes: Uint8Array = await fillable();
+		let coldAttempts = 0;
+		const wColdRetry = loadBuiltRasterWorker({
+			onXhr: (url) => {
+				if (url.endsWith("/pdfium-modern-cold.bin")) {
+					coldAttempts++;
+					if (coldAttempts === 1) return { status: 404, response: null };
+				}
+				const body = readWorkerAsset(url);
+				return body ? { status: 200, response: body } : { status: 404, response: null };
+			},
+		});
+		const chColdRetry = new MessageChannel();
+		try {
+			const msgsColdRetry: Record<string, unknown>[] = [];
+			chColdRetry.port2.onmessage = (ev) => msgsColdRetry.push(ev.data as Record<string, unknown>);
+			wColdRetry.sendToWorker({
+				t: "init",
+				source: { kind: "blob", blob: new wColdRetry.SyncBlob([formBytes]) },
+				port: chColdRetry.port1,
+				wasmUrl: "https://example.test/assets/pdfium-modern.wasm",
+				modernWasm: true,
+				sizes: { all: true },
+			});
+			await new Promise<void>((resolve, reject) => {
+				const deadline = Date.now() + 5000;
+				const tick = () => {
+					if (msgsColdRetry.some((m) => m.t === "opened")) return resolve();
+					const err = msgsColdRetry.find((m) => m.t === "error");
+					if (err) return reject(new Error(`cold retry open failed: ${JSON.stringify(err)}`));
+					if (Date.now() > deadline) return reject(new Error("timed out waiting for cold retry opened"));
+					setTimeout(tick, 5);
+				};
+				tick();
+			});
+			assert.equal(coldAttempts, 2, "form open must retry cold module on startOver");
+			assert.equal(wColdRetry.getInstances(), 2, "startOver must spawn a fresh WASM instance");
+			chColdRetry.port2.postMessage({ t: "tile", id: 1, page: 0, scale: 0.5, x: 0, y: 0, w: 306, h: 396 });
+			await new Promise<void>((resolve, reject) => {
+				const deadline = Date.now() + 5000;
+				const tick = () => {
+					if (msgsColdRetry.some((m) => m.t === "tile")) return resolve();
+					if (Date.now() > deadline) return reject(new Error("timed out waiting for cold retry tile"));
+					setTimeout(tick, 5);
+				};
+				tick();
+			});
+			const recoveredTile = msgsColdRetry.find((m) => m.t === "tile")!;
+			assert.equal(recoveredTile.degraded, undefined, "tiles rendered after startOver cold-module recovery must not stay marked degraded");
+		} finally {
+			chColdRetry.port2.close();
+			wColdRetry.close();
 		}
 	}
 });
