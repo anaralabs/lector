@@ -304,3 +304,48 @@ test("the first paint replenishes a standby pair for hosts that never warmed one
 	touch = false;
 	fresh.disposeWarmWorkers();
 });
+
+test("destroying a modern-WASM blob viewer terminates a busy raster worker instead of parking it, while still parking an idle one", async () => {
+	const modernBase = { ...base, modernWasmUrl: "/pdfium-modern.wasm" };
+	workers.length = 0;
+	warmupWorkers({ ...modernBase, offscreen: true });
+	await preloadPdfium(modernBase.modernWasmUrl);
+	const [busyRaster, busyCore] = workers as [FakeWorker, FakeWorker];
+	for (const w of [busyRaster, busyCore]) w.emit({ t: "boot" });
+	await settle();
+
+	const first = await createViewer(container() as unknown as HTMLElement, new Uint8Array(8), modernBase);
+	await settle();
+	busyRaster.emit({ t: "opened" });
+	busyCore.emit({ t: "core-started", glInitMs: 0 });
+	busyRaster.emit({ t: "busy", on: true });
+	first.destroy();
+
+	assert.equal(busyRaster.terminated, true, "busy modern-WASM worker must be terminated, not parked");
+	assert.equal(busyRaster.sent("reset").length, 0);
+
+	// A subsequent open must spawn a fresh raster worker instead of claiming the terminated one.
+	const afterBusy = await createViewer(container() as unknown as HTMLElement, new Uint8Array(8), modernBase);
+	const freshRaster = workers.filter((w) => w.name.startsWith("lector-raster-") && w !== busyRaster);
+	assert.equal(freshRaster.length, 1);
+	assert.equal(freshRaster[0]!.terminated, false);
+	afterBusy.destroy();
+
+	// Once idle, a modern-WASM worker is still parked cleanly for the next open.
+	workers.length = 0;
+	warmupWorkers({ ...modernBase, offscreen: true });
+	const [idleRaster, idleCore] = workers as [FakeWorker, FakeWorker];
+	for (const w of [idleRaster, idleCore]) w.emit({ t: "boot" });
+	await settle();
+
+	const second = await createViewer(container() as unknown as HTMLElement, new Uint8Array(8), modernBase);
+	await settle();
+	idleRaster.emit({ t: "opened" });
+	idleCore.emit({ t: "core-started", glInitMs: 0 });
+	idleRaster.emit({ t: "busy", on: true });
+	idleRaster.emit({ t: "busy", on: false });
+	second.destroy();
+
+	assert.equal(idleRaster.terminated, false, "idle modern-WASM worker should still be parked");
+	assert.equal(idleRaster.sent("reset").length, 1);
+});
