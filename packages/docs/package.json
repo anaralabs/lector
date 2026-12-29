@@ -26,7 +26,7 @@
     "lucide-react": "^0.469.0",
     "next": "15.5.29",
     "next-themes": "^0.4.4",
-    "pdfjs-dist": "^5.5.207",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "shiki": "^1.24.4",
