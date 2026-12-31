@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire, register } from "node:module";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { HEAD_BYTES, RACE_FILE_MAX } from "../src/range.ts";
+import { HEAD_BYTES, RACE_FILE_MAX, RANGE_GRANULE } from "../src/range.ts";
 
 // viewer.ts and its DOM helpers use extensionless imports and TS parameter properties;
 // transpile them via the installed TypeScript compiler so this test exercises the real openUrl().
@@ -307,8 +307,8 @@ test("openUrl prefetches coalesced Page-1 Form XObject figure spans and cancels 
 			assert.equal(coveringReqs.length, 1, `expected 1 coalesced range request for all 16 images, got ${JSON.stringify(rangeRequests)}`);
 			// Verify the image bytes are actually seeded in opened.seeds (coalesced into contiguous runs)!
 			const hasGranule = (off: number) => {
-				const g = Math.floor(off / 16384) * 16384;
-				return opened.seeds.some(([s, b]) => s <= g && s + b.length >= g + 16384);
+				const g = Math.floor(off / RANGE_GRANULE) * RANGE_GRANULE;
+				return opened.seeds.some(([s, b]) => s <= g && s + b.length >= g + RANGE_GRANULE);
 			};
 			assert.ok(hasGranule(imgStart), "first image granule seeded");
 			assert.ok(hasGranule(imgEnd), "last image granule seeded");
@@ -440,7 +440,7 @@ test("openUrl lets fast whole-file FileStream win without duplicate figure range
 });
 
 test("filterMissingSpans, coalesceGranuleRuns, and markKnownGranules track worker cache window cleanly", () => {
-	const G = 16384;
+	const G = RANGE_GRANULE;
 	const known = new Set<number>([G, 2 * G]);
 	const missing = filterMissingSpans(
 		[
@@ -486,8 +486,9 @@ test("filterMissingSpans, coalesceGranuleRuns, and markKnownGranules track worke
 	// Exceeding the 24 MiB worker LRU granule cap evicts oldest granules and clears prefetched pages.
 	const lru = new Set<number>();
 	const pages = new Set<number>([0, 5]);
-	markKnownGranules(lru, 0, 1537 * G, 2000 * G, pages);
-	assert.equal(lru.size, 1536);
+	const knownCap = Math.floor((24 * 1024 * 1024) / G);
+	markKnownGranules(lru, 0, (knownCap + 1) * G, (knownCap + 100) * G, pages);
+	assert.equal(lru.size, knownCap);
 	assert.equal(lru.has(0), false, "oldest granule evicted");
 	assert.equal(pages.size, 0, "prefetched page set cleared once worker LRU starts evicting");
 });
@@ -942,10 +943,10 @@ test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans 
 	put(3, 600, "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 8 0 R] >>");
 	put(4, 1 * 1024 * 1024, "<< /Length 120 >>\nstream\n" + "c".repeat(120) + "\nendstream");
 	put(7, 1 * 1024 * 1024 + 4096, "<< /Filler 1 >>");
-	// Page 1 at 2 MiB and Page 2 at 2 MiB + 48 KiB -> gap is [2MiB+16K, 2MiB+48K) = 32 KiB (exact maxGap -> MUST bridge!)
+	// Page 1 at 2 MiB and Page 2 at 2 MiB + 36 KiB -> gap from Page 1 granule end (2MiB+4K) is 32 KiB (exact maxGap -> MUST bridge!)
 	put(5, 2 * 1024 * 1024, "<< /Type /Page /Parent 2 0 R >>");
-	put(6, 2 * 1024 * 1024 + 48 * 1024, "<< /Type /Page /Parent 2 0 R >>");
-	// Second /Contents at 2 MiB + 112 KiB -> gap from Page 2 end (2MiB+64K) is 48 KiB (> maxGap -> MUST NOT bridge!)
+	put(6, 2 * 1024 * 1024 + 36 * 1024, "<< /Type /Page /Parent 2 0 R >>");
+	// Second /Contents at 2 MiB + 112 KiB -> gap from Page 2 granule end (2MiB+40K) is 72 KiB (> maxGap -> MUST NOT bridge!)
 	put(8, 2 * 1024 * 1024 + 112 * 1024, "<< /Length 120 >>\nstream\n" + "d".repeat(120) + "\nendstream");
 	put(9, 2 * 1024 * 1024 + 116 * 1024, "<< /Filler 2 >>");
 	let xref = `xref\n0 10\n0000000000 65535 f \n`;
@@ -983,17 +984,18 @@ test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans 
 			// All 3 runs (1 MiB /Contents[0], coalesced 2 MiB Page 1+2, and separate 2 MiB+112 KiB /Contents[1]) issued concurrently in one wave!
 			assert.equal(maxMidInFlight, 3, `pageSpans and path.spans must be fetched in parallel, got maxMidInFlight=${maxMidInFlight} reqs=${JSON.stringify(midReqs)}`);
 			const page2MBReqs = midReqs.filter(([s]) => s >= 2 * 1024 * 1024).sort((a, b) => a[0] - b[0]);
-			assert.equal(page2MBReqs.length, 2, `32 KiB gap bridges while 48 KiB gap stays separate, got ${JSON.stringify(page2MBReqs)}`);
-			assert.deepEqual(page2MBReqs[0], [2 * 1024 * 1024, 2 * 1024 * 1024 + 64 * 1024 - 1]);
-			assert.deepEqual(page2MBReqs[1], [2 * 1024 * 1024 + 112 * 1024, 2 * 1024 * 1024 + 128 * 1024 - 1]);
+			assert.equal(page2MBReqs.length, 2, `32 KiB gap bridges while 72 KiB gap stays separate, got ${JSON.stringify(page2MBReqs)}`);
+			assert.deepEqual(page2MBReqs[0], [2 * 1024 * 1024, 2 * 1024 * 1024 + 40 * 1024 - 1]);
+			// Filler obj 9 sits on the exact 116 KiB boundary, so +512B endstream padding extends obj 8 into [112 KiB, 120 KiB).
+			assert.deepEqual(page2MBReqs[1], [2 * 1024 * 1024 + 112 * 1024, 2 * 1024 * 1024 + 120 * 1024 - 1]);
 			// Neighbor page dicts are cached in dictCache after ensure().
 			assert.equal(opened.rangeXref!.dictCache.has(2 * 1024 * 1024), true, "Page 1 granule recorded in dictCache");
-			assert.equal(opened.rangeXref!.dictCache.has(2 * 1024 * 1024 + 48 * 1024), true, "Page 2 granule recorded in dictCache");
+			assert.equal(opened.rangeXref!.dictCache.has(2 * 1024 * 1024 + 36 * 1024), true, "Page 2 granule recorded in dictCache");
 		},
 	);
 
-	// Race-mode check: when pageSpans (~384 KiB across scattered pages) + path.spans (~256 KiB) together exceed
-	// HEAVY_RESOURCE_BYTES (512 KiB) while path.spans alone is < 512 KiB, raceResourcePlan stops the slow FileStream!
+	// Race-mode check: when pageSpans (~272 KiB across scattered 4 KiB pages) + path.spans (~256 KiB) together exceed
+	// HEAVY_RESOURCE_BYTES (512 KiB) while path.spans alone is < 512 KiB, raceResourcePlan stops the slow FileStream immediately!
 	const raceLen = 12 * 1024 * 1024;
 	const raceBuf = new Uint8Array(raceLen);
 	const rOffs = new Map<number, number>();
@@ -1002,18 +1004,20 @@ test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans 
 		raceBuf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), off);
 	};
 	raceBuf.set(enc("%PDF-1.7\n"), 0);
-	const kidCount = 26;
+	const kidCount = 70;
+	const targetRacePage = 68;
 	const kidList = Array.from({ length: kidCount }, (_, i) => `${10 + i} 0 R`).join(" ");
 	rPut(1, 200, "<< /Type /Catalog /Pages 2 0 R >>");
 	rPut(2, 400, `<< /Type /Pages /Count ${kidCount} /Kids [${kidList}] >>`);
-	// Scatter 26 page dicts 64 KiB apart starting at 2 MiB -> target=24 requires 26 * 16 KiB = 416 KiB of pageSpans!
+	rPut(3, 4096, "<< /Filler 0 >>");
+	// Scatter 70 page dicts 64 KiB apart starting at 2 MiB -> target=68 requires 69 * 4 KiB = 276 KiB of pageSpans!
 	for (let i = 0; i < kidCount; i++) {
-		const extra = i === 24 ? " /Contents 4 0 R" : "";
+		const extra = i === targetRacePage ? " /Contents 4 0 R" : "";
 		rPut(10 + i, 2 * 1024 * 1024 + i * 64 * 1024, `<< /Type /Page /Parent 2 0 R${extra} >>`);
 	}
-	// Target page /Contents is 256 KiB (< 512 KiB alone, but 416 KiB + 256 KiB = 672 KiB >= 512 KiB!).
-	rPut(4, 6 * 1024 * 1024, `<< /Length ${256 * 1024} >>\nstream\n`);
-	rPut(5, 6 * 1024 * 1024 + 256 * 1024 + 64, "<< /Filler 1 >>");
+	// Target page /Contents is 256 KiB (< 512 KiB alone, but 276 KiB + 256 KiB = 532 KiB >= 512 KiB!).
+	rPut(4, 8 * 1024 * 1024, `<< /Length ${256 * 1024} >>\nstream\n`);
+	rPut(5, 8 * 1024 * 1024 + 256 * 1024 + 64, "<< /Filler 1 >>");
 	const rMax = 10 + kidCount - 1;
 	let rXref = `xref\n0 ${rMax + 1}\n0000000000 65535 f \n`;
 	for (let i = 1; i <= rMax; i++) {
@@ -1054,9 +1058,12 @@ test("openUrl coalesces <=32 KiB granule gaps (not >=48 KiB), fetches pageSpans 
 		},
 		async () => {
 			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
-			const opened = await openUrl("https://example.test/race-pagespans.pdf", true, false, 24, new AbortController().signal, net);
+			const t0 = performance.now();
+			const opened = await openUrl("https://example.test/race-pagespans.pdf", true, false, targetRacePage, new AbortController().signal, net);
+			const elapsed = performance.now() - t0;
 			assert.ok("seeds" in opened && opened.stream);
 			assert.equal(opened.stream!.stopped, true, "combined pageSpans + path.spans >= 512 KiB must trigger stop-stream in raceResourcePlan");
+			assert.ok(elapsed < 2000, `stop-stream must abort immediately instead of waiting on 4s stream timeout (took ${elapsed.toFixed(0)}ms)`);
 		},
 	);
 });
@@ -1460,7 +1467,7 @@ test("openUrl and prefetchPageFromXref fetch the /SMask and /Mask streams of ima
 	assert.ok(pdfBytes.length > RACE_FILE_MAX);
 	const covered = (blocks: [number, Uint8Array][], num: number) => {
 		const start = offsets.get(num)!;
-		for (let g = Math.floor(start / 16384) * 16384; g < start + 8 * 1024; g += 16384) if (!blocks.some(([s, b]) => s <= g && s + b.length >= Math.min(pdfBytes.length, g + 16384))) return false;
+		for (let g = Math.floor(start / RANGE_GRANULE) * RANGE_GRANULE; g < start + 8 * 1024; g += RANGE_GRANULE) if (!blocks.some(([s, b]) => s <= g && s + b.length >= Math.min(pdfBytes.length, g + RANGE_GRANULE))) return false;
 		return true;
 	};
 	const requests: [number, number][] = [];
@@ -1939,6 +1946,93 @@ test("openUrl lets a racing FileStream deliver contiguous prefix spans without i
 			ac.abort();
 			assert.ok("seeds" in opened, "opened via ranges");
 			assert.deepEqual(extraRanges, [], "contiguous prefix within STREAM_SEED_MAX must come from the stream without a competing Range split");
+		},
+	);
+});
+
+test("openUrl avoids 16 KiB read amplification on scattered multi-page jumps while covering PDFium's 512-byte syntax chunks", async () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const totalLen = 36 * 1024 * 1024;
+	const buf = new Uint8Array(totalLen).fill(0x20);
+	buf.set(enc("%PDF-1.7\n"), 0);
+	const offsets = new Map<number, number>();
+	const put = (num: number, at: number, body: string) => {
+		offsets.set(num, at);
+		buf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), at);
+	};
+	const pages = 200;
+	const firstPageObj = 4;
+	const kidsStr = Array.from({ length: pages }, (_, i) => `${firstPageObj + i} 0 R`).join(" ");
+	put(1, 200, "<< /Type /Catalog /Pages 2 0 R >>");
+	put(2, 400, `<< /Type /Pages /Count ${pages} /Kids [${kidsStr}] >>`);
+	// Target page /Contents ends 60 bytes before a 4 KiB granule boundary (1 MiB + 4036) so PDFium's
+	// trailing 512-byte `endstream` read crosses into [1 MiB + 4096, 1 MiB + 8192).
+	const contentsStart = 128 * 1024 + 4096 - 260;
+	const contentsBody = "<< /Length 120 >>\nstream\n" + "c".repeat(120) + "\nendstream";
+	put(3, contentsStart, contentsBody);
+	const contentsEnd = contentsStart + enc(`3 0 obj\n${contentsBody}\nendobj\n`).length;
+	const nextBounds = new Map<number, number>();
+	// Place 200 /Page dicts spaced 128 KiB apart (mimicking scanned-book image gaps):
+	// - i % 4 === 0: short (~260B) dict ending 150B before a 4 KiB boundary (exact <= 4096, 1st 512B chunk crosses 4096)
+	// - i % 4 === 2: >512B (~640B) dict ending 60B before a 4 KiB boundary (exact <= 4096, 2nd 512B chunk [off+512, off+1024) crosses 4096)
+	const padComment = "a".repeat(520);
+	for (let i = 0; i < pages; i++) {
+		const baseOff = 256 * 1024 + i * 128 * 1024;
+		let off: number;
+		let nextOff: number;
+		if (i % 4 === 0) {
+			off = baseOff + 4096 - 450;
+			put(firstPageObj + i, off, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>");
+			nextOff = off + 300; // baseOff + 3946 <= 4096, while off + 512 = baseOff + 4158 > 4096
+		} else if (i % 4 === 2) {
+			off = baseOff + 4096 - 710;
+			put(firstPageObj + i, off, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R /AnaraNote (${padComment}) >>`);
+			nextOff = off + 650; // baseOff + 4036 <= 4096, while off + 1024 = baseOff + 4410 > 4096
+		} else {
+			off = baseOff + 128;
+			put(firstPageObj + i, off, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>");
+			nextOff = off + 300;
+		}
+		nextBounds.set(firstPageObj + i, nextOff);
+		put(firstPageObj + pages + i, nextOff, "<< /Length 16 >>\nstream\n0123456789abcdef\nendstream");
+	}
+	const maxObj = firstPageObj + pages * 2 - 1;
+	let xref = `xref\n0 ${maxObj + 1}\n0000000000 65535 f \n`;
+	for (let i = 1; i <= maxObj; i++) xref += `${String(offsets.get(i)!).padStart(10, "0")} 00000 n \n`;
+	const tailTpl = `${xref}trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n00000000\n%%EOF\n`;
+	let xrefAt = totalLen - tailTpl.length;
+	const xrefFinal = enc(`${xref}trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`);
+	xrefAt = totalLen - xrefFinal.length;
+	buf.set(enc(`${xref}trailer\n<< /Size ${maxObj + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`), xrefAt);
+
+	await withMockFetch(
+		async (_url, init) => {
+			const [start, last] = parseRange(new Headers(init?.headers).get("Range"))!;
+			const end = Math.min(last, totalLen - 1);
+			return new Response(buf.subarray(start, end + 1), {
+				status: 206,
+				headers: { "Content-Range": `bytes ${start}-${end}/${totalLen}`, "Content-Length": String(end - start + 1) },
+			});
+		},
+		async () => {
+			const net = { requests: 0, firstByteAt: 0, bytes: 0 };
+			const target = 180;
+			const opened = await openUrl("https://example.test/scattered-pages.pdf", true, false, target, new AbortController().signal, net, totalLen);
+			assert.ok("seeds" in opened);
+			const seedBytes = opened.seeds.reduce((sum, [, b]) => sum + b.length, 0);
+			// With 4 KiB granules, 183 scattered /Page dicts + head + tail stay well under 1.6 MiB (16 KiB granules fetched >3.5 MiB).
+			assert.ok(seedBytes < 1.6 * 1024 * 1024, `expected <1.6 MiB seeded for 180 scattered pages, got ${(seedBytes / 1048576).toFixed(2)} MiB`);
+			// Every preceding + target /Page dict's full 512-byte PDFium chunk window is covered across 4 KiB boundaries (both <512B and >512B dicts).
+			for (let i = 0; i <= target; i++) {
+				const off = offsets.get(firstPageObj + i)!;
+				const nextOff = nextBounds.get(firstPageObj + i)!;
+				const chunkEnd = off + Math.ceil((nextOff - off + 1) / 512) * 512;
+				const covered = opened.seeds.some(([s, b]) => s <= off && s + b.length >= chunkEnd);
+				assert.equal(covered, true, `page ${i} 512-byte chunk window [${off}, ${chunkEnd}) must be seeded`);
+			}
+			// Target /Contents stream's trailing 512-byte endstream read across a 4 KiB boundary is also seeded.
+			const contentsCovered = opened.seeds.some(([s, b]) => s <= contentsStart && s + b.length >= contentsEnd + 512);
+			assert.equal(contentsCovered, true, `target /Contents trailing 512-byte window [${contentsStart}, ${contentsEnd + 512}) must be seeded`);
 		},
 	);
 });
