@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { abandonWhole, abandonWholeSearch, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, planMissingRuns, raceResourcePlan, RANGE_FREE_BRIDGE_GAP, RANGE_MAX_BRIDGE_GAP, RANGES_BESIDE_AFTER_MS, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS, WHOLE_SEARCH_MAX_WAIT_MS } from "../src/range.ts";
+import { abandonWhole, abandonWholeSearch, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, PDFIUM_SYNTAX_CHUNK, planMissingRuns, raceResourcePlan, RANGE_FREE_BRIDGE_GAP, RANGE_MAX_BRIDGE_GAP, RANGES_BESIDE_AFTER_MS, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS, WHOLE_SEARCH_MAX_WAIT_MS } from "../src/range.ts";
 
 test("Content-Range total, including when CORS hides it", () => {
 	assert.equal(totalFromContentRange("bytes 0-1023/52428800"), 52428800);
@@ -37,7 +37,9 @@ test("probe read: the head block, or through page 1's section for a linearized f
 	assert.equal(probeReadBytes(null, true, 50 * MB), HEAD_BYTES);
 	assert.equal(probeReadBytes(null, true, 1000), 1000);
 	const lin = { firstPageEnd: 300_000 };
-	assert.equal(probeReadBytes(lin, true, 50 * MB), Math.ceil(300_000 / RANGE_GRANULE) * RANGE_GRANULE);
+	assert.equal(probeReadBytes(lin, true, 50 * MB), Math.ceil((300_000 + PDFIUM_SYNTAX_CHUNK) / RANGE_GRANULE) * RANGE_GRANULE);
+	// A linearized /E ending within 512 bytes of a 4 KiB granule boundary still includes the trailing PDFium endstream read.
+	assert.equal(probeReadBytes({ firstPageEnd: 256 * 1024 - 100 }, true, 50 * MB), 256 * 1024 + RANGE_GRANULE);
 	assert.equal(probeReadBytes(lin, false, 50 * MB), HEAD_BYTES);
 	// never past the file or the probed range
 	assert.equal(probeReadBytes({ firstPageEnd: 20 * MB }, true, 50 * MB), WHOLE_FILE_MAX);

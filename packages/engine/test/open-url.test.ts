@@ -1961,26 +1961,34 @@ test("openUrl avoids 16 KiB read amplification on scattered multi-page jumps whi
 		buf.set(enc(`${num} 0 obj\n${body}\nendobj\n`), at);
 	};
 	const pages = 200;
-	const firstPageObj = 4;
+	const firstPageObj = 5;
 	const kidsStr = Array.from({ length: pages }, (_, i) => `${firstPageObj + i} 0 R`).join(" ");
 	put(1, 200, "<< /Type /Catalog /Pages 2 0 R >>");
 	put(2, 400, `<< /Type /Pages /Count ${pages} /Kids [${kidsStr}] >>`);
-	// Target page /Contents ends 60 bytes before a 4 KiB granule boundary (1 MiB + 4036) so PDFium's
-	// trailing 512-byte `endstream` read crosses into [1 MiB + 4096, 1 MiB + 8192).
+	// Target page /Contents ends 60 bytes before a 4 KiB granule boundary with an immediately following
+	// filler object (obj 4) inside the same granule, so PDFium's trailing 512-byte `endstream` read
+	// only crosses into [132 KiB, 136 KiB) when `padStreamSpans` extends `path.spans` by +512B.
 	const contentsStart = 128 * 1024 + 4096 - 260;
 	const contentsBody = "<< /Length 120 >>\nstream\n" + "c".repeat(120) + "\nendstream";
 	put(3, contentsStart, contentsBody);
 	const contentsEnd = contentsStart + enc(`3 0 obj\n${contentsBody}\nendobj\n`).length;
+	put(4, contentsEnd, "<< /Filler 1 >>");
 	const nextBounds = new Map<number, number>();
 	// Place 200 /Page dicts spaced 128 KiB apart (mimicking scanned-book image gaps):
 	// - i % 4 === 0: short (~260B) dict ending 150B before a 4 KiB boundary (exact <= 4096, 1st 512B chunk crosses 4096)
 	// - i % 4 === 2: >512B (~640B) dict ending 60B before a 4 KiB boundary (exact <= 4096, 2nd 512B chunk [off+512, off+1024) crosses 4096)
+	// - i === 5: large 10.4 KiB /Page dict (between 4 KiB and 16 KiB, spanning 3 granules) to verify exact bounds up to 16 KiB are fully seeded without inflating wide gaps
 	const padComment = "a".repeat(520);
+	const largePagePad = "b".repeat(10_000);
 	for (let i = 0; i < pages; i++) {
 		const baseOff = 256 * 1024 + i * 128 * 1024;
 		let off: number;
 		let nextOff: number;
-		if (i % 4 === 0) {
+		if (i === 5) {
+			off = baseOff + 128;
+			put(firstPageObj + i, off, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R /LargeAnnots (${largePagePad}) >>`);
+			nextOff = off + 10_400; // 10.4 KiB dict (spans 3 granules within 16 KiB maxSize -> must seed full dict + 512B chunk)
+		} else if (i % 4 === 0) {
 			off = baseOff + 4096 - 450;
 			put(firstPageObj + i, off, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>");
 			nextOff = off + 300; // baseOff + 3946 <= 4096, while off + 512 = baseOff + 4158 > 4096
