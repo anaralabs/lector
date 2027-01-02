@@ -29,7 +29,7 @@ import { FailedPages } from "./failed-pages";
 import { FormLayer, modifiers, type FormHit } from "./form-layer";
 import type { DocSource, DocumentInfo, OpenTiming, OutlineItem, PageSize, PdfiumAssets, SizeHint, ToRaster } from "./protocol";
 import { budgetedWorkerCount, defaultTextureBudgetMB, PAGE_PDFIUM_BUDGET, rangeCacheLimit, rasterWorkerCount, WASM_CACHE_LOW_BYTES } from "./raster-pool";
-import { abandonWhole, abandonWholeSearch, EAGER_RACE_MIN, HEAD_BYTES, headerOffset, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
+import { abandonWhole, abandonWholeSearch, EAGER_RACE_MIN, HEAD_BYTES, headerOffset, PDFIUM_SYNTAX_CHUNK, planMissingRuns, rangesBeside, probeReadBytes, probeVerdict, RACE_FILE_MAX, raceResourcePlan, RANGE_GRANULE, RANGE_MAX_RUN, readLinearization, WHOLE_FILE_MAX } from "./range";
 import { fetchRetrying, isNetworkError, retrying, retryableStatus } from "./retry";
 import { buildSortedBounds, findStartxref, imageMaskSpans, mergeXref, nextBoundAfter, type PagePathResources, pagePathResources, parseXrefAsyncDetailed, type ParsedXref } from "./xref";
 import type { CompositorKind } from "./gl";
@@ -713,6 +713,8 @@ class SeedBlocks {
 
 /** bytes read at an object's offset: a page dictionary, or a page tree node with its /Kids */
 const OBJECT_BYTES = 4 * 1024;
+/** neighborhood read-ahead for small header/resource batches, matching prior 16 KiB granule density */
+const HEADER_BYTES = 16 * 1024;
 const NODE_BYTES = 64 * 1024;
 const latin1Decoder = new TextDecoder("latin1");
 /** maximum bytes read for a single PDF 1.5+ /ObjStm container when its exact span is known */
@@ -721,22 +723,36 @@ const MAX_OBJSTM_BYTES = 1024 * 1024;
 const MAX_XREF_BYTES = 4 * 1024 * 1024;
 /** maximum combined /Prev and /XRefStm hops followed when assembling a RangeXref */
 const MAX_XREF_HOPS = 16;
-/** matches single-worker URL_CACHE_MAX (24 MiB / 16 KiB granules) */
-const KNOWN_GRANULES_MAX = 1536;
-/** small bounded cache of page-tree / resource dictionary granules (2 MiB) */
-const DICT_CACHE_MAX_GRANULES = 128;
+/** matches single-worker URL_CACHE_MAX (24 MiB / RANGE_GRANULE) */
+const KNOWN_GRANULES_MAX = Math.floor((24 * 1024 * 1024) / RANGE_GRANULE);
+/** small bounded cache of page-tree / resource dictionary granules (2 MiB / RANGE_GRANULE) */
+const DICT_CACHE_MAX_GRANULES = Math.floor((2 * 1024 * 1024) / RANGE_GRANULE);
 
-function boundedObjectEnd(store: SeedBlocks, offset: number, defaultSize: number, maxSize: number, sortedBounds: number[] | undefined, length: number): number {
+function boundedObjectEnd(store: SeedBlocks, offset: number, defaultSize: number, maxSize: number, sortedBounds: number[] | undefined, length: number, pad = true): number {
 	const exact = sortedBounds?.length ? nextBoundAfter(sortedBounds, offset, length) : null;
 	if (exact !== null) {
+		// For unpadded scattered dicts (`pad = false`), honor exact bounds up to `maxSize` (e.g. 5-16 KiB page
+		// dicts with inline annotations/resources) without inflating wide >maxSize gaps past `defaultSize` (4 KiB).
+		if (!pad && exact - offset > maxSize) return Math.min(length, offset + defaultSize);
 		const exactClamped = Math.min(length, Math.min(exact, offset + maxSize));
-		// If the complete object already sits in cached granules, never spill past its end into an uncached neighbor granule.
-		if (store.hasSpan(offset, exactClamped)) return exactClamped;
+		// PDFium's syntax parser refills in fixed 512-byte chunks from `offset` (e.g. [offset, offset+512),
+		// [offset+512, offset+1024), ...); cover the full chunk containing `exactClamped` (+1 byte for
+		// exact multiples of 512 without trailing whitespace) so worker sync reads never miss across a 4 KiB edge.
+		const chunkEnd = offset + Math.ceil((Math.max(1, exactClamped - offset) + 1) / PDFIUM_SYNTAX_CHUNK) * PDFIUM_SYNTAX_CHUNK;
+		const minEnd = Math.min(length, Math.max(exactClamped, Math.min(chunkEnd, offset + Math.max(defaultSize, maxSize))));
+		// If the complete read window already sits in cached granules, never spill past it into an uncached neighbor granule.
+		if (store.hasSpan(offset, minEnd)) return minEnd;
+		if (!pad) return minEnd;
 		// Otherwise we must go to the network anyway: keep at least `defaultSize` for neighborhood read-ahead,
 		// while expanding up to `exactClamped` when a larger /ObjStm exceeds `defaultSize`.
-		return Math.min(length, Math.max(Math.min(length, offset + defaultSize), exactClamped));
+		return Math.min(length, Math.max(Math.min(length, offset + defaultSize), minEnd));
 	}
 	return Math.min(length, offset + defaultSize);
+}
+
+/** Extends stream spans by one 512-byte PDFium syntax-parser tail chunk so `endstream` reads never miss across a 4 KiB boundary. */
+function padStreamSpans(spans: [number, number][], length: number): [number, number][] {
+	return spans.map(([s, e]) => [s, Math.min(length, e + PDFIUM_SYNTAX_CHUNK)]);
 }
 
 /** Returns already-cached contiguous bytes starting at `offset` when they already hold a complete non-stream object (`endobj`). */
@@ -870,7 +886,7 @@ function recordPathDictGranules(dictCache: Map<number, Uint8Array>, store: SeedB
 	// Record in reverse order so the root /Pages node (offsets[0]) stays most recently used in the LRU dictCache.
 	for (let i = offsets.length - 1; i >= 0; i--) {
 		const off = offsets[i]!;
-		const end = Math.min(store.length, off + (objStmOffsets.has(off) ? NODE_BYTES : OBJECT_BYTES));
+		const end = Math.min(store.length, off + (i === 0 || objStmOffsets.has(off) ? NODE_BYTES : OBJECT_BYTES));
 		for (let s = Math.floor(off / RANGE_GRANULE) * RANGE_GRANULE; s < end; s += RANGE_GRANULE) {
 			const b = store.blocks.get(s);
 			if (b) putDictGranule(dictCache, s, b);
@@ -925,16 +941,17 @@ export async function prefetchPageFromXref(
 		{
 			read: (num, offset) => read(num, offset),
 			readMany: async (objects) => {
+				const pad = objects.length <= 16;
 				const spans: [number, number][] = objects.map(([id, o]) => {
 					const isObjStm = rangeXref.objStmNums.has(id);
-					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, rangeXref.length)];
+					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : pad ? HEADER_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : HEADER_BYTES, sortedBounds, rangeXref.length, isObjStm || pad)];
 				});
 				await store.ensure(spans);
 				for (const [s, e] of spans) touchSpan(s, e, true);
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 			readHeaders: async (objects) => {
-				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, RANGE_GRANULE, RANGE_GRANULE, sortedBounds, rangeXref.length)]);
+				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, HEADER_BYTES, HEADER_BYTES, sortedBounds, rangeXref.length)]);
 				await store.ensure(spans);
 				for (const [s, e] of spans) touchSpan(s, e, false);
 				return spans.map(([s, e]) => store.bytes(s, e));
@@ -947,17 +964,17 @@ export async function prefetchPageFromXref(
 	const unique = new Set(path.offsets);
 	for (const o of unique) {
 		const isObjStm = rangeXref.objStmOffsets.has(o);
-		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, rangeXref.length)]);
+		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : HEADER_BYTES, sortedBounds, rangeXref.length, isObjStm)]);
 	}
 	const missingDicts = filterMissingSpans(pageSpans, rangeXref.known, rangeXref.length);
-	const missingRes = filterMissingSpans(path.spans, rangeXref.known, rangeXref.length);
+	const missingRes = filterMissingSpans(padStreamSpans(path.spans, rangeXref.length), rangeXref.known, rangeXref.length);
 	const toFetch = [...missingDicts, ...missingRes];
 	if (toFetch.length) {
 		await store.ensure(toFetch);
 		for (const [s, e] of missingDicts) touchSpan(s, e, false);
 		for (const [s, e] of missingRes) touchSpan(s, e, false);
 		if (!signal.aborted) {
-			const masks = filterMissingSpans(imageMasks(store, rangeXref, path, rangeXref.known, touched), rangeXref.known, rangeXref.length);
+			const masks = filterMissingSpans(padStreamSpans(imageMasks(store, rangeXref, path, rangeXref.known, touched), rangeXref.length), rangeXref.known, rangeXref.length);
 			if (masks.length && !signal.aborted) {
 				await store.ensure(masks);
 				for (const [s, e] of masks) touchSpan(s, e, false);
@@ -966,7 +983,7 @@ export async function prefetchPageFromXref(
 		}
 	}
 	// Re-record page-path granules in reverse order so the root /Pages and path ancestors stay MRU
-	// in the 128-granule dictCache instead of being evicted by preceding-subtree leaf pages.
+	// in the 512-granule (2 MiB) dictCache instead of being evicted by preceding-subtree leaf pages.
 	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, rangeXref.objStmOffsets);
 	if (signal.aborted) return { runs: [], complete: false };
 	let complete = true;
@@ -1205,15 +1222,16 @@ async function prefetchPagePath(
 		{
 			read: (num, offset) => read(num, offset),
 			readMany: async (objects) => {
+				const pad = objects.length <= 16;
 				const spans: [number, number][] = objects.map(([id, o]) => {
 					const isObjStm = objStmNums.has(id);
-					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, store.length)];
+					return [o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : pad ? HEADER_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : HEADER_BYTES, sortedBounds, store.length, isObjStm || pad)];
 				});
 				await store.ensure(spans);
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
 			readHeaders: async (objects) => {
-				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, RANGE_GRANULE, RANGE_GRANULE, sortedBounds, store.length)]);
+				const spans: [number, number][] = objects.map(([, o]) => [o, boundedObjectEnd(store, o, HEADER_BYTES, HEADER_BYTES, sortedBounds, store.length)]);
 				await store.ensure(spans);
 				return spans.map(([s, e]) => store.bytes(s, e));
 			},
@@ -1226,9 +1244,9 @@ async function prefetchPagePath(
 	const unique = new Set(path.offsets);
 	for (const o of unique) {
 		const isObjStm = objStmOffsets.has(o);
-		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : OBJECT_BYTES, sortedBounds, store.length)]);
+		pageSpans.push([o, boundedObjectEnd(store, o, isObjStm ? NODE_BYTES : OBJECT_BYTES, isObjStm ? MAX_OBJSTM_BYTES : HEADER_BYTES, sortedBounds, store.length, isObjStm)]);
 	}
-	const fetchSpans = path.spans.length ? [...pageSpans, ...path.spans] : pageSpans;
+	const fetchSpans = path.spans.length ? [...pageSpans, ...padStreamSpans(path.spans, store.length)] : pageSpans;
 	if (fetchSpans.length && stream && !stream.stopped) {
 		const ready = Math.floor(Math.min(stream.received, STREAM_SEED_MAX) / RANGE_GRANULE) * RANGE_GRANULE;
 		if (ready > 0) store.add(0, stream.buf.slice(0, ready));
@@ -1251,7 +1269,7 @@ async function prefetchPagePath(
 	}
 	await store.ensure(fetchSpans);
 	if (!store.aborted) {
-		const masks = imageMasks(store, rangeXref, path);
+		const masks = padStreamSpans(imageMasks(store, rangeXref, path), store.length);
 		if (masks.length && !store.aborted) await store.ensure(masks);
 	}
 	recordPathDictGranules(rangeXref.dictCache, store, path.offsets, objStmOffsets);

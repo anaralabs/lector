@@ -48,11 +48,11 @@ export function probeVerdict(
 	return { kind: "need-length" };
 }
 
-/** How much of the probe's body to read before cancelling it: the head block, or through page 1's section for a linearized file opening there. */
+/** How much of the probe's body to read before cancelling it: the head block, or through page 1's section (+512 B PDFium endstream read) for a linearized file opening there. */
 export function probeReadBytes(lin: { firstPageEnd: number } | null, firstPage: boolean, length: number): number {
 	const head = Math.min(length, HEAD_BYTES);
 	if (!lin || !firstPage) return head;
-	return Math.max(head, Math.min(length, WHOLE_FILE_MAX, Math.ceil(lin.firstPageEnd / RANGE_GRANULE) * RANGE_GRANULE));
+	return Math.max(head, Math.min(length, WHOLE_FILE_MAX, Math.ceil((lin.firstPageEnd + PDFIUM_SYNTAX_CHUNK) / RANGE_GRANULE) * RANGE_GRANULE));
 }
 
 export type BlockVerdict = "ok" | "full" | "error";
@@ -182,7 +182,13 @@ export function abandonWholeSearch(s: { elapsedMs: number; received: number; len
 /** the least a worker's range read fetches (fewer round trips; costs some bytes on slow links) */
 export const RANGE_BLOCK = 256 * 1024;
 /** unit of a worker's block cache and of the main thread's seeds, so scattered objects cost little */
-export const RANGE_GRANULE = 16 * 1024;
+export const RANGE_GRANULE = 4 * 1024;
+/** PDFium's CPDF_SyntaxParser refills in 512-byte GetBlock chunks (and reads 512 bytes after a stream to verify endstream) */
+export const PDFIUM_SYNTAX_CHUNK = 512;
+/** tiny gaps at or below this size bridge without consuming the cumulative gap budget (preserves dense 16 KiB coalescing) */
+export const RANGE_FREE_BRIDGE_GAP = 12 * 1024;
+/** maximum non-pending gap bridged between two missing granules in one HTTP Range request */
+export const RANGE_MAX_BRIDGE_GAP = 32 * 1024;
 /** the file's first bytes read from the probe: header and linearization dictionary */
 export const HEAD_BYTES = 64 * 1024;
 /** the most one range read fetches as read-ahead grows */
@@ -234,11 +240,12 @@ export function planMissingRuns(
 	sorted: number[],
 	length: number,
 	isPending: (granule: number) => boolean,
-	maxGap = 2 * RANGE_GRANULE,
+	maxGap = RANGE_MAX_BRIDGE_GAP,
 	maxTotalGap = 512 * 1024,
 	maxRun = RANGE_MAX_RUN,
 ): [number, number][] {
 	const runs: [number, number][] = [];
+	const freeGap = Math.min(maxGap, maxTotalGap, RANGE_FREE_BRIDGE_GAP);
 	let totalGap = 0;
 	let lastBridged = false;
 	for (const s of sorted) {
@@ -249,7 +256,7 @@ export function planMissingRuns(
 			continue;
 		}
 		const gap = last ? s - last[1] : Infinity;
-		let merge = !!last && gap <= maxGap && totalGap + gap <= maxTotalGap && e - last[0] <= maxRun;
+		let merge = !!last && gap <= maxGap && (gap <= freeGap || totalGap + gap <= maxTotalGap) && e - last[0] <= maxRun;
 		if (merge) {
 			for (let g = last![1]; g < s; g += RANGE_GRANULE) {
 				if (isPending(g)) {
@@ -260,7 +267,7 @@ export function planMissingRuns(
 		}
 		if (merge) {
 			last![1] = e;
-			totalGap += gap;
+			if (gap > freeGap) totalGap += gap;
 			lastBridged = true;
 		} else {
 			runs.push([s, e]);

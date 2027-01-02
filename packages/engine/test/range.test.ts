@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { abandonWhole, abandonWholeSearch, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, raceResourcePlan, RANGES_BESIDE_AFTER_MS, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS, WHOLE_SEARCH_MAX_WAIT_MS } from "../src/range.ts";
+import { abandonWhole, abandonWholeSearch, blockVerdict, bodyComplete, headerOffset, HEAVY_RESOURCE_BYTES, looksCutOff, openErrorCode, PDFIUM_SYNTAX_CHUNK, planMissingRuns, raceResourcePlan, RANGE_FREE_BRIDGE_GAP, RANGE_MAX_BRIDGE_GAP, RANGES_BESIDE_AFTER_MS, reopenWorthIt, HEAD_BYTES, probeReadBytes, probeVerdict, RACE_FILE_MAX, RANGE_GRANULE, rangesBeside, readLinearization, totalFromContentRange, WHOLE_FILE_MAX, WHOLE_PATIENCE_MS, WHOLE_SEARCH_MAX_WAIT_MS } from "../src/range.ts";
 
 test("Content-Range total, including when CORS hides it", () => {
 	assert.equal(totalFromContentRange("bytes 0-1023/52428800"), 52428800);
@@ -37,7 +37,9 @@ test("probe read: the head block, or through page 1's section for a linearized f
 	assert.equal(probeReadBytes(null, true, 50 * MB), HEAD_BYTES);
 	assert.equal(probeReadBytes(null, true, 1000), 1000);
 	const lin = { firstPageEnd: 300_000 };
-	assert.equal(probeReadBytes(lin, true, 50 * MB), Math.ceil(300_000 / RANGE_GRANULE) * RANGE_GRANULE);
+	assert.equal(probeReadBytes(lin, true, 50 * MB), Math.ceil((300_000 + PDFIUM_SYNTAX_CHUNK) / RANGE_GRANULE) * RANGE_GRANULE);
+	// A linearized /E ending within 512 bytes of a 4 KiB granule boundary still includes the trailing PDFium endstream read.
+	assert.equal(probeReadBytes({ firstPageEnd: 256 * 1024 - 100 }, true, 50 * MB), 256 * 1024 + RANGE_GRANULE);
 	assert.equal(probeReadBytes(lin, false, 50 * MB), HEAD_BYTES);
 	// never past the file or the probed range
 	assert.equal(probeReadBytes({ firstPageEnd: 20 * MB }, true, 50 * MB), WHOLE_FILE_MAX);
@@ -187,4 +189,40 @@ test("abandonWholeSearch releases slow whole-file search waits based on live bod
 	// Exact boundary at WHOLE_SEARCH_MAX_WAIT_MS: <= stays paused, > abandons.
 	assert.equal(abandonWholeSearch({ elapsedMs: 1000, received: 1000, length: 1000 + WHOLE_SEARCH_MAX_WAIT_MS }), false);
 	assert.equal(abandonWholeSearch({ elapsedMs: 1000, received: 1000, length: 1001 + WHOLE_SEARCH_MAX_WAIT_MS }), true);
+});
+
+test("planMissingRuns uses 4 KiB granules, bridges <=12 KiB gaps without burning maxTotalGap, honors maxTotalGap=0, and handles 30k scattered granules quickly", () => {
+	assert.equal(RANGE_GRANULE, 4 * 1024);
+	assert.equal(RANGE_FREE_BRIDGE_GAP, 12 * 1024);
+	assert.equal(RANGE_MAX_BRIDGE_GAP, 32 * 1024);
+	// 120 granules spaced 12 KiB apart (8 KiB gap each -> 960 KiB cumulative gap > 512 KiB maxTotalGap):
+	// free bridging keeps them coalesced into <= 2 maxRun requests instead of 60+ tiny requests.
+	const clustered: number[] = [];
+	for (let i = 0; i < 120; i++) clustered.push(i * 12 * 1024);
+	const clusteredRuns = planMissingRuns(clustered, 4 * MB, () => false);
+	assert.ok(clusteredRuns.length <= 2, `expected <=2 coalesced runs for clustered dicts, got ${clusteredRuns.length}`);
+	// Explicit maxTotalGap=0 disables bridging even for <=12 KiB gaps.
+	assert.deepEqual(
+		planMissingRuns([0, 12 * 1024], MB, () => false, RANGE_MAX_BRIDGE_GAP, 0),
+		[
+			[0, 4 * 1024],
+			[12 * 1024, 16 * 1024],
+		],
+	);
+	// Gaps > 32 KiB stay separate so 72 KiB-spaced scanned-book /Page dicts stay 4 KiB each.
+	const scattered = [0, 72 * 1024, 144 * 1024];
+	const scatteredRuns = planMissingRuns(scattered, 4 * MB, () => false);
+	assert.deepEqual(scatteredRuns, [
+		[0, 4 * 1024],
+		[72 * 1024, 76 * 1024],
+		[144 * 1024, 148 * 1024],
+	]);
+	// Adversarial stress: 30,000 scattered granules in <=250ms (CI-safe bound; <50ms unloaded local).
+	const huge: number[] = [];
+	for (let i = 0; i < 30_000; i++) huge.push(i * 40 * 1024);
+	const t0 = performance.now();
+	const hugeRuns = planMissingRuns(huge, 30_000 * 40 * 1024 + 4096, () => false);
+	const dt = performance.now() - t0;
+	assert.equal(hugeRuns.length, 30_000);
+	assert.ok(dt <= 250, `planMissingRuns(30k) took ${dt.toFixed(1)}ms, expected <=250ms`);
 });
